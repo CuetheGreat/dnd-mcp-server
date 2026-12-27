@@ -17,4 +17,11 @@ describe("slugifyName", () => {
     assert.equal(slugifyName("山田", "Character"), "山田");
     assert.notEqual(slugifyName("Ægir", "Character"), slugifyName("Gir", "Character"));
   });
+
+  test("trims surrounding whitespace and rejects whitespace-only or symbol-only names", () => {
+    assert.equal(slugifyName("  Mira  ", "Character"), "mira");
+    assert.throws(() => slugifyName("   ", "Character"), /doesn't produce a usable slug/);
+    assert.throws(() => slugifyName("___", "Character"), /doesn't produce a usable slug/);
+    assert.throws(() => slugifyName("---", "Campaign"), /doesn't produce a usable slug/);
+  });
 });

@@ -86,8 +86,9 @@ describe("save / load", () => {
 });
 
 describe("exists", () => {
-  test("false before save, true after", () => {
+  test("false before save, true after, and false for unsluggable names", () => {
     assert.equal(exists("Vax"), false);
+    assert.equal(exists("???"), false);
     save(makeCharacter("Vax"));
     assert.equal(exists("Vax"), true);
   });

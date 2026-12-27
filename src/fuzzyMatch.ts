@@ -37,7 +37,17 @@ export function fuzzyMatch(query: string, candidates: string[]): string | undefi
   const normalizedQuery = query.trim().toLowerCase()
   if (!normalizedQuery || candidates.length === 0) return undefined
 
-  const containing = candidates.filter(c => c.toLowerCase().includes(normalizedQuery))
+  // Deduplicate case-insensitively so duplicate entries in `candidates` never cause a false tie.
+  const uniqueCandidates: string[] = []
+  const seenLower = new Set<string>()
+  for (const c of candidates) {
+    const lower = c.toLowerCase()
+    if (seenLower.has(lower)) continue
+    seenLower.add(lower)
+    uniqueCandidates.push(c)
+  }
+
+  const containing = uniqueCandidates.filter(c => c.toLowerCase().includes(normalizedQuery))
   if (containing.length > 0) {
     containing.sort((a, b) => a.length - b.length)
     return containing.length === 1 || containing[0].length < containing[1].length
@@ -49,7 +59,7 @@ export function fuzzyMatch(query: string, candidates: string[]): string | undefi
   let best: string | undefined
   let bestDistance = Infinity
   let tied = false
-  for (const candidate of candidates) {
+  for (const candidate of uniqueCandidates) {
     const distance = levenshtein(normalizedQuery, candidate.toLowerCase())
     if (distance < bestDistance) {
       best = candidate

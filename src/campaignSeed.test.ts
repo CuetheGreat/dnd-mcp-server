@@ -468,10 +468,14 @@ describe("rollBBEGForSeed / rollCampaignSeed", () => {
     }
   });
 
-  test("bbegOverride names the villain as is, even off-tone; \"random\" rolls", () => {
+  test("bbegOverride names the villain as is, even off-tone; \"random\" or whitespace rolls", () => {
     assert.equal(rollCampaignSeed("blackthorns-secret", "ashkar vell").bbeg, "Ashkar Vell");
     const rolled = rollCampaignSeed("blackthorns-secret", "random").bbeg;
     assert.ok(seedVillains("blackthorns-secret").some(b => b.name === rolled));
+    const rolledBlank = rollCampaignSeed("blackthorns-secret", "   ").bbeg;
+    assert.ok(seedVillains("blackthorns-secret").some(b => b.name === rolledBlank));
+    assert.deepEqual(randomCampaignSeeds(0), []);
+    assert.deepEqual(randomCampaignSeeds(Number.NaN), []);
   });
 });
 

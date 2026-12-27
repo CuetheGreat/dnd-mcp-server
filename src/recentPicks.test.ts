@@ -11,7 +11,7 @@ import { dataDir } from "./paths.js";
 import { loadRecentPicks, rememberPicks, saveRecentPicks, section, withSection } from "./recentPicks.js";
 import { encounterCheckPicks, runEncounterCheck } from "./threats.js";
 
-const hazards: { text: string; mood: string }[] = readJson(path.join(import.meta.dirname, "../lore/encounter-tables.json")).hazards;
+const hazards: { text: string; mood: string }[] = readJson<{ hazards: { text: string; mood: string }[] }>(path.join(import.meta.dirname, "../lore/encounter-tables.json")).hazards;
 // d20 1 (no fight), d8 3 (hazard), then the hazard pick.
 const hazardRolls = (pick = 0) => { const seq = [0, 2.5 / 8, pick]; return () => seq.shift() ?? 0; };
 const reset = () => { for (const f of ["recent-picks.json", "mcguffin-history.json"]) fs.rmSync(path.join(dataDir, f), { force: true }); };
@@ -62,5 +62,16 @@ describe("recentPicks", () => {
     assert.deepEqual(seedPicks(["Blackthorns-Secret"]).map(p => [p.table, p.value]), [["seeds", "blackthorns-secret"]]);
     const all = randomCampaignSeeds(1000).map(s => s.id);
     assert.equal(randomCampaignSeeds(5, Math.random, all).length, 5, "with every seed recent, any seed is fine");
+  });
+
+  test("recovers from non-object/malformed JSON shapes and treats keep <= 0 as empty", () => {
+    reset();
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, "recent-picks.json"), "null");
+    assert.deepEqual(loadRecentPicks(), {});
+    fs.writeFileSync(path.join(dataDir, "recent-picks.json"), JSON.stringify({ seeds: "bad", ok: ["x", 42] }));
+    assert.deepEqual(loadRecentPicks(), { ok: ["x"] });
+    rememberPicks([{ table: "ok", value: "y", keep: 0 }]);
+    assert.deepEqual(loadRecentPicks().ok, []);
   });
 });

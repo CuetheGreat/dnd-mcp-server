@@ -163,6 +163,15 @@ function normalizeWaypoints(raw: unknown): MapWaypoint[] | undefined {
   return pts.length ? pts : undefined
 }
 
+function safeSlug(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined
+  try {
+    return slugifyAtlasId(raw)
+  } catch {
+    return undefined
+  }
+}
+
 /** Makes a saved CampaignAtlas safe to use; returns undefined when empty or invalid. */
 export function normalizeAtlas(raw: Partial<CampaignAtlas> | undefined): CampaignAtlas | undefined {
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.maps) || raw.maps.length === 0) return undefined
@@ -171,39 +180,29 @@ export function normalizeAtlas(raw: Partial<CampaignAtlas> | undefined): Campaig
 
   for (const m of raw.maps) {
     if (!m || typeof m !== "object" || typeof m.name !== "string" || !m.name.trim()) continue
-    let id: string
-    try {
-      id = typeof m.id === "string" && m.id.trim() ? slugifyAtlasId(m.id) : slugifyAtlasId(m.name)
-    } catch {
-      continue
-    }
-    if (seenMapIds.has(id)) continue
+    const id = safeSlug(m.id) ?? safeSlug(m.name)
+    if (!id || seenMapIds.has(id)) continue
     seenMapIds.add(id)
 
     const scope: MapScope = MAP_SCOPES.includes(m.scope as MapScope) ? (m.scope as MapScope) : "region"
     const theme: MapTheme | undefined = MAP_THEMES.includes(m.theme as MapTheme) ? (m.theme as MapTheme) : undefined
     const scaleLabel = typeof m.scaleLabel === "string" && m.scaleLabel.trim() ? m.scaleLabel.trim() : undefined
     const backgroundImage = typeof m.backgroundImage === "string" && m.backgroundImage.trim() ? m.backgroundImage.trim() : undefined
-    const parentMapId = typeof m.parentMapId === "string" && m.parentMapId.trim() ? slugifyAtlasId(m.parentMapId) : undefined
+    const parentMapId = safeSlug(m.parentMapId)
 
     const pins: MapPin[] = []
     const seenPinIds = new Set<string>()
     for (const p of Array.isArray(m.pins) ? m.pins : []) {
       if (!p || typeof p !== "object" || typeof p.name !== "string" || !p.name.trim()) continue
-      let pid: string
-      try {
-        pid = typeof p.id === "string" && p.id.trim() ? slugifyAtlasId(p.id) : slugifyAtlasId(p.name)
-      } catch {
-        continue
-      }
-      if (seenPinIds.has(pid)) continue
+      const pid = safeSlug(p.id) ?? safeSlug(p.name)
+      if (!pid || seenPinIds.has(pid)) continue
       seenPinIds.add(pid)
       const x = typeof p.x === "number" && Number.isFinite(p.x) ? Math.round(Math.min(100, Math.max(0, p.x)) * 100) / 100 : 50
       const y = typeof p.y === "number" && Number.isFinite(p.y) ? Math.round(Math.min(100, Math.max(0, p.y)) * 100) / 100 : 50
       const kind: MapPinKind = MAP_PIN_KINDS.includes(p.kind as MapPinKind) ? (p.kind as MapPinKind) : "landmark"
       const status: PinDiscovery = PIN_DISCOVERY_STATES.includes(p.status as PinDiscovery) ? (p.status as PinDiscovery) : "known"
       const summary = typeof p.summary === "string" && p.summary.trim() ? p.summary.trim() : undefined
-      const childMapId = typeof p.childMapId === "string" && p.childMapId.trim() ? slugifyAtlasId(p.childMapId) : undefined
+      const childMapId = safeSlug(p.childMapId)
       pins.push({
         id: pid,
         name: p.name.trim(),
@@ -220,8 +219,10 @@ export function normalizeAtlas(raw: Partial<CampaignAtlas> | undefined): Campaig
     const seenRouteIds = new Set<string>()
     for (const r of Array.isArray(m.routes) ? m.routes : []) {
       if (!r || typeof r !== "object" || typeof r.from !== "string" || typeof r.to !== "string") continue
-      if (!seenPinIds.has(r.from) || !seenPinIds.has(r.to) || r.from === r.to) continue
-      const rid = typeof r.id === "string" && r.id.trim() ? r.id.trim() : routeKey(r.from, r.to, r.bidirectional !== false)
+      const fromId = seenPinIds.has(r.from) ? r.from : safeSlug(r.from)
+      const toId = seenPinIds.has(r.to) ? r.to : safeSlug(r.to)
+      if (!fromId || !toId || !seenPinIds.has(fromId) || !seenPinIds.has(toId) || fromId === toId) continue
+      const rid = typeof r.id === "string" && r.id.trim() ? r.id.trim() : routeKey(fromId, toId, r.bidirectional !== false)
       if (seenRouteIds.has(rid)) continue
       seenRouteIds.add(rid)
       const kind: RouteKind = ROUTE_KINDS.includes(r.kind as RouteKind) ? (r.kind as RouteKind) : "trail"
@@ -231,8 +232,8 @@ export function normalizeAtlas(raw: Partial<CampaignAtlas> | undefined): Campaig
       const waypoints = normalizeWaypoints(r.waypoints)
       routes.push({
         id: rid,
-        from: r.from,
-        to: r.to,
+        from: fromId,
+        to: toId,
         kind,
         ...(travelHours !== undefined ? { travelHours } : {}),
         ...(label ? { label } : {}),
@@ -257,9 +258,10 @@ export function normalizeAtlas(raw: Partial<CampaignAtlas> | undefined): Campaig
   }
 
   if (maps.length === 0) return undefined
+  const rawActiveSlug = safeSlug(raw.activeMapId)
   const activeMapId =
-    typeof raw.activeMapId === "string" && maps.some(m => m.id === raw.activeMapId)
-      ? raw.activeMapId
+    rawActiveSlug && maps.some(m => m.id === rawActiveSlug)
+      ? rawActiveSlug
       : maps[0].id
 
   let partyLocation: CampaignAtlas["partyLocation"]
@@ -326,12 +328,14 @@ export function upsertAtlasMap(
   atlas: CampaignAtlas | undefined,
   input: UpsertMapInput,
 ): { atlas: CampaignAtlas; map: ExplorationMap; created: boolean } {
-  const id = input.id ? slugifyAtlasId(input.id) : slugifyAtlasId(input.name)
+  const cleanName = input.name.trim()
+  if (!cleanName) throw new Error("Map name can't be empty.")
+  const id = input.id ? slugifyAtlasId(input.id) : slugifyAtlasId(cleanName)
   const existingAtlas: CampaignAtlas = atlas ?? { activeMapId: id, maps: [] }
-  const existing = existingAtlas.maps.find(m => m.id === id || m.name.toLowerCase() === input.name.trim().toLowerCase())
+  const existing = existingAtlas.maps.find(m => m.id === id || m.name.toLowerCase() === cleanName.toLowerCase())
 
   if (existing) {
-    existing.name = input.name.trim()
+    existing.name = cleanName
     if (input.scope !== undefined) existing.scope = input.scope
     if (input.theme !== undefined) existing.theme = input.theme
     if (input.scaleLabel !== undefined) {
@@ -393,12 +397,14 @@ export function upsertAtlasPin(
   input: UpsertPinInput,
 ): { atlas: CampaignAtlas; map: ExplorationMap; pin: MapPin; created: boolean } {
   if (!atlas) throw new Error("No exploration maps exist yet. Create a map with upsert_map first.")
+  const cleanName = input.name.trim()
+  if (!cleanName) throw new Error("Pin name can't be empty.")
   const map = findMap(atlas, input.mapId)
-  const wantedId = input.id ? slugifyAtlasId(input.id) : slugifyAtlasId(input.name)
-  const existing = map.pins.find(p => p.id === wantedId || p.name.toLowerCase() === input.name.trim().toLowerCase())
+  const wantedId = input.id ? slugifyAtlasId(input.id) : slugifyAtlasId(cleanName)
+  const existing = map.pins.find(p => p.id === wantedId || p.name.toLowerCase() === cleanName.toLowerCase())
 
   if (existing) {
-    existing.name = input.name.trim()
+    existing.name = cleanName
     if (input.x !== undefined) existing.x = clampCoord(input.x, "x")
     if (input.y !== undefined) existing.y = clampCoord(input.y, "y")
     if (input.kind !== undefined) existing.kind = input.kind
@@ -416,7 +422,9 @@ export function upsertAtlasPin(
     if (input.setPartyHere) {
       atlas.partyLocation = { mapId: map.id, pinId: existing.id }
       atlas.activeMapId = map.id
-      if (existing.status === "rumored" || existing.status === "hidden") existing.status = "visited"
+      if (input.status === undefined || existing.status === "rumored" || existing.status === "hidden") {
+        existing.status = "visited"
+      }
     }
     return { atlas, map, pin: existing, created: false }
   }
@@ -475,7 +483,7 @@ export function upsertAtlasRoute(
   const existing = map.routes.find(
     r =>
       (r.from === fromPin.id && r.to === toPin.id) ||
-      (r.bidirectional !== false && input.bidirectional !== false && r.from === toPin.id && r.to === fromPin.id),
+      (r.bidirectional !== false && r.from === toPin.id && r.to === fromPin.id),
   )
 
   if (existing) {
@@ -491,7 +499,14 @@ export function upsertAtlasRoute(
       if (n) existing.notes = n
       else delete existing.notes
     }
-    if (input.bidirectional !== undefined) existing.bidirectional = input.bidirectional
+    if (input.bidirectional !== undefined) {
+      existing.bidirectional = input.bidirectional
+      if (input.bidirectional === false) {
+        existing.from = fromPin.id
+        existing.to = toPin.id
+      }
+      existing.id = routeKey(existing.from, existing.to, existing.bidirectional !== false)
+    }
     if (input.discovered !== undefined) existing.discovered = input.discovered
     if (input.waypoints !== undefined) {
       const wp = normalizeWaypoints(input.waypoints)
@@ -540,7 +555,7 @@ export function removeAtlasRoute(
 
 /** Human-readable travel duration ("30 min", "2h 30m", "2 days"). */
 export function formatTravelHours(hours: number | undefined): string {
-  if (hours === undefined) return ""
+  if (hours === undefined || !Number.isFinite(hours) || hours < 0) return ""
   const totalMin = Math.round(hours * 60)
   if (totalMin < 60) return `${totalMin} min`
   if (totalMin % (24 * 60) === 0) {

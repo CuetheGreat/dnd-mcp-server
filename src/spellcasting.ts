@@ -53,7 +53,8 @@ interface ClassData {
 
 /** The class's value in a class-table column at this level (the latest row at or below it). */
 function tableValue(classData: ClassData, column: string, level: number): string | undefined {
-  const rows = classData.features.find(f => f.name === column)?.data_for_class_table ?? []
+  const rows =
+    classData.features.find(f => f.name === column && (f.data_for_class_table?.length ?? 0) > 0)?.data_for_class_table ?? []
   return rows.filter(r => r.level <= level).sort((a, b) => b.level - a.level)[0]?.column_value
 }
 
@@ -65,7 +66,12 @@ function tableValue(classData: ClassData, column: string, level: number): string
 export function rollSpells(character: Character, rng: Rng = Math.random): string[] {
   const className = character.characterClass
   if (!className) return []
-  const classData = findClass2024(className) as ClassData
+  let classData: ClassData
+  try {
+    classData = findClass2024(className) as ClassData
+  } catch {
+    return []
+  }
   const level = character.level ?? 1
   const count = (column: string) => Number(tableValue(classData, column, level) ?? 0)
   const maxSlot = Math.max(0, ...spellSlotsFor(character).slots.keys())
@@ -125,7 +131,20 @@ export function syncSpellSlots(character: Character): void {
  * scales with the first unless fixed), Ice Knife's hit (its cold burst is a separate save the DM
  * resolves), and the Prismatic spells' 12d6 (the cache has the colour roll's 1d8).
  */
-const SPELL_DAMAGE_FIXES: Record<string, { dice?: string; type?: string; types?: string[]; second?: (dice: string) => string; heal?: (slot: number) => string }> = {
+const SPELL_DAMAGE_FIXES: Record<
+  string,
+  {
+    dice?: string
+    type?: string
+    types?: string[]
+    second?: (dice: string) => string
+    heal?: (slot: number) => string
+    attackRoll?: boolean
+    addMod?: boolean
+    noDamage?: boolean
+    noSave?: boolean
+  }
+> = {
   "Flame Strike": { second: dice => `${dice} radiant` },
   "Meteor Swarm": { second: dice => `${dice} bludgeoning` },
   "Ice Storm": { second: () => "4d6 cold" },
@@ -134,8 +153,26 @@ const SPELL_DAMAGE_FIXES: Record<string, { dice?: string; type?: string; types?:
   "Prismatic Wall": { dice: "12d6" },
   // The cache lists no damage types or healing for these; taken from each spell's text.
   "Chromatic Orb": { types: ["acid", "cold", "fire", "lightning", "poison", "thunder"] },
+  "Conjure Elemental": { types: ["cold", "fire", "lightning", "thunder"] },
   "Dragon's Breath": { types: ["acid", "cold", "fire", "lightning", "poison"] },
   "Sorcerous Burst": { types: ["acid", "cold", "fire", "lightning", "poison", "psychic", "thunder"] },
+  // Open5e 2024 cache omits attack_roll on Spiritual Weapon & Conjure Fey and never embeds "+ spellcasting ability modifier".
+  "Spiritual Weapon": { attackRoll: true, addMod: true },
+  "Conjure Fey": { attackRoll: true, addMod: true },
+  "Arcane Sword": { addMod: true },
+  "Flame Blade": { addMod: true },
+  // Rider / aura setup spells deal no immediate damage on cast (their dice apply to later hits/retaliation).
+  "Hex": { noDamage: true },
+  "Hunter's Mark": { noDamage: true },
+  "Fire Shield": { noDamage: true },
+  "Shining Smite": { noDamage: true },
+  "Bestow Curse": { noDamage: true },
+  // Ally buff spells erroneously tagged with saving_throw_ability (or corrupt damage on Freedom of Movement) in Open5e cache.
+  "Haste": { noSave: true },
+  "Sanctuary": { noSave: true },
+  "Beacon of Hope": { noSave: true },
+  "Gaseous Form": { noSave: true },
+  "Freedom of Movement": { noDamage: true, noSave: true },
   "Heal": { heal: slot => String(70 + 10 * (slot - 6)) },
   // "all": castSpell heals the target to its maximum.
   "Power Word Heal": { heal: () => "all" },
@@ -156,6 +193,7 @@ interface SpellData {
   range?: number
   shape_type?: string | null
   shape_size?: number | null
+  homebrew?: boolean
 }
 
 export interface PreparedSpell {
@@ -210,12 +248,19 @@ export function prepareSpell(character: Character, spellName: string, slotLevel?
 
   const level = spell.level
   const slot = level === 0 ? 0 : (slotLevel ?? level)
-  if (level > 0 && (slot < level || slot > 9)) throw new Error(`${spell.name} is a level ${level} spell: cast it with a slot of level ${level} to 9, not ${slot}.`)
+  if (level > 0 && (!Number.isInteger(slot) || slot < level || slot > 9)) {
+    throw new Error(`${spell.name} is a level ${level} spell: cast it with a slot of level ${level} to 9, not ${slot}.`)
+  }
 
-  // Scaled dice: a cantrip by character level ("player_level_5"), a leveled spell by slot ("slot_level_4").
-  const scaled = spell.casting_options
+  // Scaled dice: a cantrip by character level ("player_level_5"), a leveled spell by highest slot threshold <= slot ("slot_level_4").
+  const scaled = (spell.casting_options ?? [])
     .map(o => ({ o, at: Number(/^(?:player|slot)_level_(\d+)$/.exec(o.type)?.[1]) }))
-    .filter(({ o, at }) => o.damage_roll && (level === 0 ? o.type.startsWith("player") && at <= (character.level ?? 1) : o.type === `slot_level_${slot}`))
+    .filter(
+      ({ o, at }) =>
+        o.damage_roll &&
+        Number.isFinite(at) &&
+        (level === 0 ? o.type.startsWith("player") && at <= (character.level ?? 1) : o.type.startsWith("slot") && at <= slot),
+    )
     .sort((a, b) => b.at - a.at)[0]?.o.damage_roll
   const fix = SPELL_DAMAGE_FIXES[spell.name] ?? {}
   const dice = (fix.dice ?? scaled ?? spell.damage_roll ?? "").replace(/\s+/g, "")
@@ -224,18 +269,27 @@ export function prepareSpell(character: Character, spellName: string, slotLevel?
   const attackBonus = character.proficiencyBonus + modifier
   const saveDC = 8 + character.proficiencyBonus + modifier
   // A spell offering a choice of types (Spirit Guardians' radiant or necrotic) needs the caster's pick.
-  const types = (fix.types ?? spell.damage_types).map(t => t.toLowerCase())
+  const types = fix.noDamage ? [] : (fix.types ?? spell.damage_types ?? []).map(t => t.toLowerCase())
   const picked = damageType?.trim().toLowerCase()
-  if (picked && !types.includes(picked)) throw new Error(`${spell.name} deals ${types.join(" or ") || "no"} damage, not ${picked}.`)
-  if (!picked && !fix.type && !fix.second && types.length > 1) throw new Error(`${spell.name} deals ${types.join(" or ")} damage: pass damageType with the one this casting uses.`)
-  const mainType = fix.type ?? picked ?? types[0]
-  // Agonizing Blast (an invocation kept as a trait) adds the casting modifier to each beam of Eldritch Blast, or of the cantrip its trait name names.
+  if (picked && !fix.noDamage && !types.includes(picked)) throw new Error(`${spell.name} deals ${types.join(" or ") || "no"} damage, not ${picked}.`)
+  if (!picked && !fix.noDamage && !fix.type && !fix.second && types.length > 1) throw new Error(`${spell.name} deals ${types.join(" or ")} damage: pass damageType with the one this casting uses.`)
+  const mainType = fix.noDamage ? undefined : (fix.type ?? picked ?? types[0])
+  // Agonizing Blast (an invocation kept as a trait) adds the casting modifier to each beam of Eldritch Blast, or of the cantrip its trait name names;
+  // spells like Spiritual Weapon / Flame Blade / Arcane Sword / Conjure Fey add the casting modifier directly per their text.
   const agonizing = level === 0 && modifier !== 0 && character.traits.some(t => /agonizing blast/i.test(t.name) && (spell.name === "Eldritch Blast" || t.name.toLowerCase().includes(spell.name.toLowerCase())))
-  const firstDice = agonizing ? `${dice}${modifier > 0 ? "+" : ""}${modifier}` : dice
-  const damage = dice && mainType ? [`${firstDice} ${mainType}`, ...(fix.second ? [fix.second(dice)] : [])] : []
-  // Fixed healing (Regenerate's "4d8 + 15") already carries its bonus; the rest add the casting modifier.
-  const healing = fix.heal?.(slot) ?? (!mainType && dice && /regains? .*hit points/i.test(spell.desc) ? (dice.includes("+") ? dice : `${dice}${modifier >= 0 ? "+" : ""}${modifier}`) : undefined)
-  const saveAbility = spell.saving_throw_ability?.slice(0, 3).toLowerCase()
+  const addsDamageMod = (agonizing || Boolean(fix.addMod)) && modifier !== 0 && !/[+-]/.test(dice)
+  const firstDice = addsDamageMod ? `${dice}${modifier > 0 ? "+" : ""}${modifier}` : dice
+  const damage = !fix.noDamage && dice && mainType ? [`${firstDice} ${mainType}`, ...(fix.second ? [fix.second(dice)] : [])] : []
+  // Only healing spells whose text adds the spellcasting ability modifier get +modifier (Prayer of Healing & Regenerate do not).
+  const addsHealMod = /spellcasting ability modifier/i.test(spell.desc)
+  const healModSuffix = addsHealMod && modifier !== 0 ? `${modifier > 0 ? "+" : ""}${modifier}` : ""
+  const healing = fix.heal?.(slot) ?? (!fix.noDamage && !mainType && dice && /regains? .*hit points/i.test(spell.desc) ? (dice.includes("+") ? dice : `${dice}${healModSuffix}`) : undefined)
+  const saveAbility = fix.noSave ? "" : spell.saving_throw_ability?.slice(0, 3).toLowerCase()
+  // Open5e 2024 erroneously sets attack_roll: true on non-attack spells mentioning attacks in prose (Vicious Mockery, Phantasmal Killer, Heat Metal, Bestow Curse, etc.).
+  const isSpellAttack =
+    Boolean(fix.attackRoll) ||
+    /\b(?:melee|ranged)\s+spell\s+attack\b/i.test(spell.desc) ||
+    (Boolean(spell.homebrew) && Boolean(spell.attack_roll))
   const rawShape = (spell.shape_type ?? "").toLowerCase()
   const aoeShape: PreparedSpell["aoeShape"] =
     rawShape === "cone"
@@ -258,8 +312,8 @@ export function prepareSpell(character: Character, spellName: string, slotLevel?
     action: {
       name: spell.name,
       desc: spell.desc,
-      // The cache marks a few buff spells (Bless) as attacks: only a damaging spell makes an attack roll.
-      ...(spell.attack_roll && damage.length ? { toHit: attackBonus } : {}),
+      // Only a damaging spell that actually makes a melee/ranged spell attack gets toHit.
+      ...(isSpellAttack && damage.length ? { toHit: attackBonus } : {}),
       damage,
       ...(saveAbility ? { dc: { ability: saveAbility, value: saveDC, onSave: /half as much damage/i.test(spell.desc) ? "half" : "none" } } : {}),
     },
@@ -269,7 +323,7 @@ export function prepareSpell(character: Character, spellName: string, slotLevel?
     ...(typeof spell.range === "number" && spell.range > 0 ? { rangeFt: spell.range } : {}),
     ...(aoeShape ? { aoeShape } : {}),
     ...(aoeSizeFt ? { aoeSizeFt } : {}),
-    offList: !sheet && !spell.classes.some(c => c.name.toLowerCase() === className),
+    offList: !sheet && !(spell.classes ?? []).some(c => c.name.toLowerCase() === className),
     ...(sheet ? { sheet } : {}),
   }
 }

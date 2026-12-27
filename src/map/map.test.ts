@@ -9,9 +9,14 @@ import {
 import {
   aoePolygonVertices,
   combatantsInAoe,
+  computeVisibleCells,
   isCellRevealed,
+  lineOfSightAndCover,
   moveDistanceFeet,
   normalizeTokenSize,
+  opportunityAttackThreats,
+  pathMovementCostFt,
+  rayGridCells,
   tokenDistanceFeet,
   tokenInAoe,
   tokenOccupiedSpan,
@@ -191,5 +196,102 @@ describe("battle map geometry, distances & AoE hit-testing", () => {
     assert.equal(isCellRevealed(7, 7, enabled), true)
     assert.equal(isCellRevealed(8, 7, enabled), false)
     assert.equal(isCellRevealed(2, 4, enabled), false)
+  })
+
+  test("diagonal wall pinches block both Fog LOS (computeVisibleCells) and attack LOS (lineOfSightAndCover)", () => {
+    // 4x4 grid where (2,1) and (1,2) are solid walls forming a diagonal seal between (1,1) and (2,2):
+    // 0 0 0 0
+    // 0 1 0 0
+    // 0 0 1 0
+    // 0 0 0 0
+    const grid = {
+      w: 4,
+      h: 4,
+      cells: [
+        0, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 0,
+      ],
+    }
+    const visible = computeVisibleCells(grid, [], [{ position: { x: 1, y: 1 }, radiusCells: 4 }])
+    assert.equal(visible.has("1,1"), true)
+    assert.equal(visible.has("2,2"), false, "diagonal wall pinch must not leak visibility into (2,2)")
+
+    const los = lineOfSightAndCover(grid, [], { x: 1.5, y: 1.5 }, { x: 2.5, y: 2.5 }, {
+      fromPos: { x: 1, y: 1 },
+      toPos: { x: 2, y: 2 },
+    })
+    assert.equal(los.blocked, true)
+    assert.equal(los.cover, "total")
+  })
+
+  test("lineOfSightAndCover checks target corners so a partially exposed Large creature gets Half Cover instead of false Total Cover", () => {
+    // 8x5 open room with a wall at x=4, y=2..4; shooter at (1,2) shoots Large Ogre at (5,1) (occupying 5..6, 1..2).
+    // All rays from (1,2) to Ogre center (6,2) hit the wall at (4,2), while the Ogre's exposed top-left corner (5,1) is visible.
+    const w = 8
+    const h = 5
+    const cells = new Array<number>(w * h).fill(1)
+    cells[2 * w + 4] = 0
+    cells[3 * w + 4] = 0
+    cells[4 * w + 4] = 0
+    const grid = { w, h, cells }
+    const los = lineOfSightAndCover(grid, [], { x: 1.5, y: 2.5 }, { x: 6, y: 2 }, {
+      fromPos: { x: 1, y: 2 },
+      fromSize: "Medium",
+      toPos: { x: 5, y: 1 },
+      toSize: "Large",
+    })
+    assert.equal(los.blocked, false)
+    assert.equal(los.cover, "half")
+  })
+
+  test("tokenInAoe rejects NaN coordinates and non-positive line widths", () => {
+    assert.equal(tokenInAoe({ x: 5, y: 5 }, "Medium", { id: "bad1", shape: "circle", x: Number.NaN, y: 5, sizeFt: 20, angleDeg: 0 }), false)
+    assert.equal(tokenInAoe({ x: 5, y: 5 }, "Medium", { id: "bad2", shape: "line", x: 5, y: 5, sizeFt: 20, angleDeg: 0, widthFt: 0 }), false)
+  })
+
+  test("pathMovementCostFt checks full Large 2x2 footprint against difficult terrain", () => {
+    const mud = [{ id: "m1", kind: "difficult_terrain" as const, x: 5, y: 4, widthCells: 1, heightCells: 1 }]
+    // Large token moves from (3,4) -> (4,4): top-left cell (4,4) is clear, but east footprint cell (5,4) enters mud!
+    const cost = pathMovementCostFt(mud, { x: 3, y: 4 }, { x: 4, y: 4 }, 5, "5e", "Large")
+    assert.equal(cost.baseFt, 5)
+    assert.equal(cost.difficultCells, 1)
+    assert.equal(cost.effectiveFt, 10)
+  })
+
+  test("opportunityAttackThreats enforces sight (Blinded/Invisible), Slowed (no reactions), case-insensitive teams, and 10 ft Reach", () => {
+    const base = { hp: 20, sizeCategory: "Medium" }
+    const hero = { ...base, name: "Hero", team: "Party", position: { x: 5, y: 5 }, conditions: [] as { name: string }[] }
+    const blindFoe = { ...base, name: "BlindFoe", team: "enemies", position: { x: 6, y: 5 }, conditions: [{ name: "Blinded" }] }
+    const slowFoe = { ...base, name: "SlowFoe", team: "enemies", position: { x: 5, y: 6 }, conditions: [{ name: "Slowed" }] }
+    const ally = { ...base, name: "Ally", team: "party", position: { x: 4, y: 5 }, conditions: [] }
+    const reachFoe = { ...base, name: "Giant", team: "enemies", position: { x: 7, y: 5 }, conditions: [] }
+
+    // Leaving (5,5) -> (3,5): 10 ft away from Giant (was 10 ft, now 20 ft -> triggers 10 ft reach OA); BlindFoe/SlowFoe/Ally do not!
+    const reachByName = new Map([["Giant", 10]])
+    const threats = opportunityAttackThreats(hero, { x: 5, y: 5 }, { x: 3, y: 5 }, [hero, blindFoe, slowFoe, ally, reachFoe], 5, { reachByName })
+    assert.deepEqual(threats, ["Giant"])
+
+    // Invisible mover does not provoke OAs
+    const invisHero = { ...hero, conditions: [{ name: "Invisible" }] }
+    assert.deepEqual(opportunityAttackThreats(invisHero, { x: 5, y: 5 }, { x: 3, y: 5 }, [invisHero, reachFoe], 5, { reachByName }), [])
+  })
+
+  test("generateBattleMap sanitizes double-hyphens in SVG comments and handles NaN complexity/gridScale", () => {
+    const res = generateBattleMap({ kind: "dungeon", size: "small", seed: "crypt--floor-2--", complexity: Number.NaN, gridScale: -5 })
+    const comment = res.svg.match(/<!--([\s\S]*?)-->/)?.[1] ?? ""
+    assert.equal(comment.includes("--"), false, `SVG comment must not contain "--": ${comment}`)
+    assert.equal(res.config.complexity, 0.5)
+    assert.equal(res.config.gridScale, 5)
+  })
+
+  test("rayGridCells, pathMovementCostFt, and computeVisibleCells guard non-finite coordinates and radiusCells", () => {
+    assert.deepEqual(rayGridCells({ x: 0, y: 0 }, { x: Number.POSITIVE_INFINITY, y: 1 }), [])
+    assert.deepEqual(pathMovementCostFt([], { x: 0, y: 0 }, { x: Number.NaN, y: 1 }), { baseFt: 0, effectiveFt: 0, difficultCells: 0 })
+    const open = { w: 10, h: 10, cells: new Array(100).fill(1) }
+    const vis = computeVisibleCells(open, [], [{ position: { x: 5, y: 5 }, radiusCells: Number.NaN }])
+    assert.equal(vis.has("5,5"), true)
+    assert.equal(vis.has("6,5"), true)
   })
 })

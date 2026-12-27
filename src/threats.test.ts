@@ -374,3 +374,35 @@ describe("lines and veils on encounter checks", () => {
     for (let i = 0; i < 10; i++) assert.deepEqual(runEncounterCheck(campaign, [5], {}, seededRng(i)).constraints, campaign.linesAndVeils);
   });
 });
+
+describe("Round 1 threat engine edge-case regressions", () => {
+  test("a held threat at its final stage (pre-climax) returns its final stage text for gathering instead of undefined", () => {
+    const campaign = new Campaign({
+      name: "LastStageHeld",
+      quests: [threat("Final Omen", { escalationStage: 4, movedThisSession: true })],
+    });
+    const res = advanceThreats(campaign, party, () => 0);
+    assert.equal(res?.kind, "gathering");
+    assert.equal(res?.text, "four");
+  });
+
+  test("a failed villain quest with unset quest.villain resolves villain name without injecting undefined, and empty partyLevels throws", () => {
+    const campaign = new Campaign({ name: "UnnamedWinner", tone: "mystery" });
+    const arc = villainArc(findBBEG("Ashkar Vell"));
+    campaign.addArc(arc);
+    const q = campaign.quests.find(x => x.name === arc.quest.name)!;
+    delete q.villain;
+    q.status = "failed";
+    const res = advanceThreats(campaign, [6], () => 0);
+    assert.equal(res?.kind, "new_threat");
+    assert.equal(res?.kind === "new_threat" && res.source, "villain_won");
+    const sequel = campaign.quests.find(x => x.name === res!.quest)!;
+    assert.ok(!sequel.notes.includes("undefined"));
+    assert.ok(sequel.notes.includes("Ashkar Vell"));
+
+    const empty = new Campaign({ name: "NoParty", tone: "mystery" });
+    assert.throws(() => advanceThreats(empty, [], () => 0), /at least one level/);
+    assert.throws(() => advanceThreats(empty, [Number.NaN], () => 0), /at least one level/);
+    assert.throws(() => advanceThreats(empty, [0], () => 0), /at least one level/);
+  });
+});

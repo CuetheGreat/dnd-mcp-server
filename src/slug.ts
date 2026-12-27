@@ -6,13 +6,14 @@
  */
 export function slugifyName(name: string, kind: string): string {
   const slug = name
+    .trim()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/\s+/g, "_")
     .replace(/[^\p{L}\p{M}\p{N}_-]+/gu, "")
 
-  if (!slug) {
+  if (!slug || !/[\p{L}\p{N}]/u.test(slug)) {
     throw new Error(`${kind} name "${name}" doesn't produce a usable slug`)
   }
 

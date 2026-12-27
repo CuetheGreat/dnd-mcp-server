@@ -73,8 +73,23 @@ describe("readAllJson", () => {
     fs.writeFileSync(path.join(dir, "good.json"), '{"name":"Bob"}');
     fs.writeFileSync(path.join(dir, "null.json"), "null");
     fs.writeFileSync(path.join(dir, "noname.json"), '{"title":"x"}');
+    fs.writeFileSync(path.join(dir, "blank.json"), '{"name":"   "}');
+    fs.mkdirSync(path.join(dir, "folder.json"));
     const { items, skipped } = readAllJson<{ name: string }>(dir);
     assert.deepEqual(items, [{ name: "Bob" }]);
-    assert.equal(skipped.length, 2);
+    assert.equal(skipped.length, 3);
+  });
+});
+
+describe("atomicWriteFileSync binary and rapid writes", () => {
+  test("writes binary Uint8Array atomically and handles rapid successive writes without temp-file collisions", () => {
+    const dir = newScratchDir();
+    const binPath = path.join(dir, "img.bin");
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    for (let i = 0; i < 10; i++) {
+      atomicWriteFileSync(binPath, bytes);
+    }
+    assert.deepEqual(fs.readFileSync(binPath), Buffer.from(bytes));
+    assert.deepEqual(fs.readdirSync(dir), ["img.bin"]);
   });
 });

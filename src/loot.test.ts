@@ -19,6 +19,8 @@ describe("generateMagicItemLoot", () => {
   test("throws for a partyLevel outside 1-20", () => {
     assert.throws(() => generateMagicItemLoot(0), /partyLevel must be between 1 and 20/);
     assert.throws(() => generateMagicItemLoot(21), /partyLevel must be between 1 and 20/);
+    assert.throws(() => generateMagicItemLoot(Number.NaN), /partyLevel must be between 1 and 20/);
+    assert.throws(() => generateHoard(Number.NaN), /partyLevel must be between 1 and 20/);
   });
 
   test("always returns a real cached magic item name and a real rarity", () => {
@@ -461,5 +463,23 @@ describe("loot picks for recentPicks", () => {
 
   test("only trinkets are remembered from a search", () => {
     assert.deepEqual(trinketPicks([{ name: "Longsword" }, { name: "a bent spoon", trinket: true }]).map(p => p.value), ["a bent spoon"]);
+  });
+
+  test("lootCreature drops coins for capitalized Humanoid/Giant types and handles missing armor_class; useProfile parses plain proficiencies without substring false matches", () => {
+    mock.method(Math, "random", () => 0.99);
+    try {
+      const capHumanoid = lootCreature({ name: "Noble", type: "Humanoid", challenge_rating: 1, armor_class: 12, actions: [] });
+      assert.ok(capHumanoid.gp > 0, "capitalized Humanoid should drop coins");
+    } finally {
+      mock.restoreAll();
+    }
+
+    const prof = useProfile({
+      characterClass: "Fighter",
+      proficiencies: ["Light armor", "Shields", "Greatclub"],
+    });
+    assert.deepEqual(prof.armor.sort(), ["light", "shield"]);
+    assert.deepEqual(prof.weapons, ["greatclub"]);
+    assert.equal(prof.weapons.includes("club"), false);
   });
 });

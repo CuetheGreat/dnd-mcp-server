@@ -24,10 +24,15 @@ describe("rollNPC", () => {
 });
 
 describe("rollNPC taken names", () => {
-  test("never reuses a word of a name already in play", () => {
+  test("never reuses a word of a name already in play, even with punctuation or possessives", () => {
     const first = rollNPC(() => 0);
+    const [firstWord, lastWord] = first.name.split(" ");
     const again = rollNPC(() => 0, {}, [first.name]);
     for (const word of first.name.split(" ")) assert.ok(!again.name.split(" ").includes(word));
+
+    const punctuated = rollNPC(() => 0, {}, [`${firstWord}, the Miller`, `${lastWord}'s Mill`]);
+    assert.ok(!punctuated.name.split(" ").includes(firstWord));
+    assert.ok(!punctuated.name.split(" ").includes(lastWord));
   });
 });
 

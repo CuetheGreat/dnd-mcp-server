@@ -8,18 +8,18 @@ export interface ParsedNotation {
   modifier: number
 }
 
-const NOTATION_RE = /^(\d*)d(\d+)([+-]\d+)?$/i
+const NOTATION_RE = /^(\d*)d(\d+)(?:\s*([+-])\s*(\d+))?$/i
 
-/** Parses standard dice notation, e.g. "2d6+3", "d20", "4d8-1". */
+/** Parses standard dice notation, e.g. "2d6+3", "2d6 + 3", "d20", "4d8-1". */
 export function parseNotation(notation: string): ParsedNotation {
   const match = NOTATION_RE.exec(notation.trim())
   if (!match) {
     throw new DiceNotationError(`Invalid dice notation: "${notation}"`)
   }
-  const [, countStr, sidesStr, modifierStr] = match
+  const [, countStr, sidesStr, signStr, modNumStr] = match
   const count = countStr ? parseInt(countStr, 10) : 1
   const sides = parseInt(sidesStr, 10)
-  const modifier = modifierStr ? parseInt(modifierStr, 10) : 0
+  const modifier = modNumStr ? (signStr === "-" ? -parseInt(modNumStr, 10) : parseInt(modNumStr, 10)) : 0
 
   if (count < 1 || count > 100) {
     throw new DiceNotationError(
@@ -33,7 +33,7 @@ export function parseNotation(notation: string): ParsedNotation {
   }
   if (Math.abs(modifier) > 1000) {
     throw new DiceNotationError(
-      `Modifier must be between -1000 and +1000, got ${modifierStr}`,
+      `Modifier must be between -1000 and +1000, got ${signStr}${modNumStr}`,
     )
   }
   return { count, sides, modifier }
@@ -41,6 +41,9 @@ export function parseNotation(notation: string): ParsedNotation {
 
 /** Rolls a single die with the given number of sides. */
 export function rollDie(sides: number, rng: Rng = Math.random): number {
+  if (!Number.isInteger(sides) || sides < 1) {
+    throw new DiceNotationError(`Die sides must be a positive integer, got ${sides}`)
+  }
   return Math.floor(rng() * sides) + 1
 }
 
@@ -154,7 +157,14 @@ export function makeImmune(damage: DamageRollResult): DamageRollResult {
 /** Damage notation: dice ("1d6+2") or a fixed amount ("1", as some SRD creatures deal), which has no dice to roll or double. */
 export function parseDamageNotation(notation: string): ParsedNotation {
   const fixed = /^\s*(\d+)\s*$/.exec(notation)
-  return fixed ? { count: 0, sides: 1, modifier: parseInt(fixed[1], 10) } : parseNotation(notation)
+  if (fixed) {
+    const amount = parseInt(fixed[1], 10)
+    if (!Number.isSafeInteger(amount) || amount > 1000) {
+      throw new DiceNotationError(`Fixed damage must be between 0 and 1000, got ${fixed[1]}`)
+    }
+    return { count: 0, sides: 1, modifier: amount }
+  }
+  return parseNotation(notation)
 }
 
 /** Rolls damage for an attack; on a critical hit the dice (not the modifier or flatBonus) are rolled twice. */
@@ -165,6 +175,9 @@ export function rollDamage(
   resistant: boolean = false,
   flatBonus: number = 0,
 ): DamageRollResult {
+  if (!Number.isFinite(flatBonus)) {
+    throw new DiceNotationError(`flatBonus must be a finite number, got ${flatBonus}`)
+  }
   const { count, sides, modifier } = parseDamageNotation(notation)
   const rolls = Array.from({ length: critical ? count * 2 : count }, () =>
     rollDie(sides),
@@ -208,14 +221,15 @@ export type Rng = () => number
 /** Draws `count` distinct entries (all of them, shuffled, when there are fewer). */
 export function pickDistinct<T>(entries: T[], count: number, rng: Rng = Math.random): T[] {
   const pool = [...entries]
-  return Array.from({ length: Math.min(count, pool.length) }, () => pool.splice(Math.floor(rng() * pool.length), 1)[0])
+  const n = Number.isFinite(count) ? Math.max(0, Math.min(Math.floor(count), pool.length)) : 0
+  return Array.from({ length: n }, () => pool.splice(Math.floor(rng() * pool.length), 1)[0])
 }
 
 /** Picks one entry with probability proportional to its weight (non-positive weights never win). Throws if nothing has weight. */
 export function weightedPick<T>(entries: T[], weight: (entry: T) => number, rng: Rng = Math.random): T {
   const weights = entries.map(e => Math.max(0, weight(e)))
   const total = weights.reduce((sum, w) => sum + w, 0)
-  if (!(total > 0)) {
+  if (!Number.isFinite(total) || !(total > 0)) {
     throw new Error("weightedPick called with no positively weighted entries.")
   }
   let r = rng() * total
@@ -307,6 +321,12 @@ export interface OracleRoll {
  * so the event chance is exactly chaos%.
  */
 export function oracleResult(roll: number, likelihood: OracleLikelihood, chaos: number = DEFAULT_CHAOS): OracleRoll {
+  if (!Number.isInteger(roll) || roll < 1 || roll > 100) {
+    throw new Error(`Oracle roll must be an integer from 1 to 100, got ${roll}.`)
+  }
+  if (!Number.isFinite(chaos)) {
+    throw new Error(`Oracle chaos must be a finite number, got ${chaos}.`)
+  }
   const yesChance = ORACLE_YES_CHANCE[likelihood]
   const yesFifth = yesChance / 5
   const noFifth = (100 - yesChance) / 5

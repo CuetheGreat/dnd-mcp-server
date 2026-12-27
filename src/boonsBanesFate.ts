@@ -38,32 +38,50 @@ export interface CampaignEffect {
 }
 
 const VALID_DURATIONS = new Set<EffectDuration>(["charges", "short_rest", "long_rest", "quest", "removable"])
+let effectSeq = 0
 
 function isBoonBaneSpec(item: unknown): item is BoonBaneSpec {
   if (!item || typeof item !== "object") return false
   const e = item as Record<string, unknown>
-  return (
-    typeof e.name === "string" &&
-    e.name.trim().length > 0 &&
-    typeof e.effect === "string" &&
-    e.effect.trim().length > 0 &&
-    typeof e.duration === "string" &&
-    VALID_DURATIONS.has(e.duration as EffectDuration)
-  )
+  if (
+    typeof e.name !== "string" ||
+    e.name.trim().length === 0 ||
+    typeof e.effect !== "string" ||
+    e.effect.trim().length === 0 ||
+    typeof e.duration !== "string" ||
+    !VALID_DURATIONS.has(e.duration as EffectDuration)
+  ) {
+    return false
+  }
+  if (e.charges !== undefined && (typeof e.charges !== "number" || !Number.isFinite(e.charges) || e.charges < 1)) {
+    return false
+  }
+  if (e.removal !== undefined && typeof e.removal !== "string") {
+    return false
+  }
+  return true
 }
 
 export function rollBoon(rng: Rng = Math.random, dataRoot?: string, partyLevel = 1): BoonBaneSpec {
   const pool = getToolboxList<BoonBaneSpec>("boons", "boons.json", { root: dataRoot, validate: isBoonBaneSpec })
   const picked = uniformPick(pool, rng)
   const tier = partyTierForLevel(partyLevel)
-  return { ...picked, effect: resolveTierFormulas(picked.effect, tier) }
+  return {
+    ...picked,
+    effect: resolveTierFormulas(picked.effect, tier),
+    ...(picked.removal ? { removal: resolveTierFormulas(picked.removal, tier) } : {}),
+  }
 }
 
 export function rollBane(rng: Rng = Math.random, dataRoot?: string, partyLevel = 1): BoonBaneSpec {
   const pool = getToolboxList<BoonBaneSpec>("banes", "banes.json", { root: dataRoot, validate: isBoonBaneSpec })
   const picked = uniformPick(pool, rng)
   const tier = partyTierForLevel(partyLevel)
-  return { ...picked, effect: resolveTierFormulas(picked.effect, tier) }
+  return {
+    ...picked,
+    effect: resolveTierFormulas(picked.effect, tier),
+    ...(picked.removal ? { removal: resolveTierFormulas(picked.removal, tier) } : {}),
+  }
 }
 
 export function createCampaignEffect(
@@ -72,15 +90,23 @@ export function createCampaignEffect(
   target: string,
   existingCount = 0,
 ): CampaignEffect {
+  const safeCount = Number.isFinite(existingCount) ? Math.max(0, Math.round(existingCount)) : 0
+  const chargesLeft =
+    spec.duration === "charges"
+      ? typeof spec.charges === "number" && Number.isFinite(spec.charges)
+        ? Math.max(1, Math.round(spec.charges))
+        : 1
+      : undefined
+  const removal = typeof spec.removal === "string" && spec.removal.trim() ? spec.removal.trim() : undefined
   return {
-    id: `${kind}_${Date.now().toString(36)}_${existingCount + 1}`,
+    id: `${kind}_${Date.now().toString(36)}_${safeCount + 1}_${++effectSeq}`,
     kind,
-    name: spec.name,
-    effect: spec.effect,
+    name: spec.name.trim(),
+    effect: spec.effect.trim(),
     target: target.trim() || "Party",
     duration: spec.duration,
-    ...(spec.duration === "charges" ? { chargesLeft: Math.max(1, spec.charges ?? 1) } : {}),
-    ...(spec.removal ? { removal: spec.removal } : {}),
+    ...(chargesLeft !== undefined ? { chargesLeft } : {}),
+    ...(removal ? { removal } : {}),
     addedAt: new Date().toISOString(),
   }
 }
@@ -116,24 +142,61 @@ export function expireCampaignEffectsOnRest(
 
 export function normalizeCampaignEffects(raw: unknown): CampaignEffect[] | undefined {
   if (!Array.isArray(raw)) return undefined
+  const usedIds = new Set<string>()
+  const maxNum: Record<"boon" | "bane", number> = { boon: 0, bane: 0 }
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue
+    const e = item as Record<string, unknown>
+    if (typeof e.id === "string" && e.id.trim()) {
+      const id = e.id.trim()
+      usedIds.add(id)
+      const m = /^(boon|bane)_(\d+)$/.exec(id)
+      if (m) maxNum[m[1] as "boon" | "bane"] = Math.max(maxNum[m[1] as "boon" | "bane"], Number(m[2]))
+    }
+  }
+  const assignedIds = new Set<string>()
+  const nextId = (kind: "boon" | "bane") => {
+    let candidate: string
+    do {
+      candidate = `${kind}_${++maxNum[kind]}`
+    } while (usedIds.has(candidate) || assignedIds.has(candidate))
+    return candidate
+  }
   const out: CampaignEffect[] = []
   for (const item of raw) {
     if (!item || typeof item !== "object") continue
     const e = item as Record<string, unknown>
-    if ((e.kind !== "boon" && e.kind !== "bane") || typeof e.name !== "string" || typeof e.effect !== "string") continue
-    const duration = (["charges", "short_rest", "long_rest", "quest", "removable"].includes(String(e.duration))
+    if (
+      (e.kind !== "boon" && e.kind !== "bane") ||
+      typeof e.name !== "string" ||
+      !e.name.trim() ||
+      typeof e.effect !== "string" ||
+      !e.effect.trim()
+    ) {
+      continue
+    }
+    const duration = (VALID_DURATIONS.has(e.duration as EffectDuration)
       ? e.duration
       : "quest") as EffectDuration
+    const chargesLeft =
+      duration === "charges"
+        ? typeof e.chargesLeft === "number" && Number.isFinite(e.chargesLeft) && e.chargesLeft >= 1
+          ? Math.round(e.chargesLeft)
+          : 1
+        : undefined
+    const explicitId = typeof e.id === "string" && e.id.trim() ? e.id.trim() : undefined
+    const id = explicitId && !assignedIds.has(explicitId) ? explicitId : nextId(e.kind)
+    assignedIds.add(id)
     out.push({
-      id: typeof e.id === "string" && e.id.trim() ? e.id.trim() : `${e.kind}_${out.length + 1}`,
+      id,
       kind: e.kind,
       name: e.name.trim(),
       effect: e.effect.trim(),
       target: typeof e.target === "string" && e.target.trim() ? e.target.trim() : "Party",
       duration,
-      ...(typeof e.chargesLeft === "number" && e.chargesLeft >= 1 ? { chargesLeft: Math.round(e.chargesLeft) } : {}),
+      ...(chargesLeft !== undefined ? { chargesLeft } : {}),
       ...(typeof e.removal === "string" && e.removal.trim() ? { removal: e.removal.trim() } : {}),
-      addedAt: typeof e.addedAt === "string" ? e.addedAt : new Date().toISOString(),
+      addedAt: typeof e.addedAt === "string" && e.addedAt.trim() ? e.addedAt.trim() : new Date().toISOString(),
     })
   }
   return out.length ? out : undefined
@@ -204,16 +267,17 @@ export function rollDailyFate(
   options: { forceKind?: Exclude<FateKind, "nothing">; dataRoot?: string; partyLevel?: number } = {},
   rng: Rng = Math.random,
 ): FateRollResult {
+  const who = character.trim() || "Party"
   const roll = rollDie(100, rng)
   const kind: FateKind = options.forceKind
     ?? (roll <= 2 ? "cataclysm" : roll >= 50 && roll <= 52 ? "neutral" : roll >= 99 ? "miracle" : "nothing")
 
   if (kind === "nothing") {
     return {
-      character,
+      character: who,
       roll,
       kind,
-      summaryLine: `Daily Fate (${character}): d100 ${roll} -> quiet morning`,
+      summaryLine: `Daily Fate (${who}): d100 ${roll} -> quiet morning`,
     }
   }
 
@@ -224,12 +288,12 @@ export function rollDailyFate(
   const occurredWhen = NEWS_LAG.find(([max]) => lagRoll <= max)![1]
   const deliveryMethod = uniformPick(DELIVERY_METHODS, rng)
   return {
-    character,
+    character: who,
     roll,
     kind,
     event,
     occurredWhen,
     deliveryMethod,
-    summaryLine: `Daily Fate (${character}): d100 ${roll} -> ${kind.toUpperCase()} (${occurredWhen}, via ${deliveryMethod.toLowerCase()})`,
+    summaryLine: `Daily Fate (${who}): d100 ${roll} -> ${kind.toUpperCase()} (${occurredWhen}, via ${deliveryMethod.toLowerCase()})`,
   }
 }

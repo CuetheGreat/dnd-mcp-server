@@ -6,6 +6,8 @@
  * and app-only MCP handlers in `index.ts`.
  */
 
+import fs from "fs"
+import path from "path"
 import {
   Character,
   abilityModifier,
@@ -18,6 +20,7 @@ import { loadOrThrow, save } from "./characterStore.js"
 import { parseDamageNotation } from "./dice.js"
 import type { Encounter } from "./encounter.js"
 import { syncEncounterCombatant } from "./encounterService.js"
+import { homebrewDir } from "./srd.js"
 import { findArmor2024, findWeapon2024, weaponProfile, type WeaponProfile } from "./srd2024.js"
 
 export type EquipSlot = "armor" | "shield" | "weapon" | "accessory"
@@ -150,8 +153,41 @@ interface RawWeaponDoc {
 
 const armorDocCache = new Map<string, RawArmorDoc | null>()
 const weaponInfoCache = new Map<string, { profile: WeaponProfile; raw?: RawWeaponDoc } | null>()
+let lastHomebrewToken = ""
+
+/** Invalidates armor/weapon lookup caches whenever homebrew equipment/magic-items directories change on disk. */
+function syncHomebrewCaches(): void {
+  const token = ["equipment", "magic-items"]
+    .map(sub => {
+      const dir = path.join(homebrewDir, sub)
+      const st = fs.statSync(dir, { throwIfNoEntry: false })
+      if (!st) return `${sub}:none`
+      let filesToken = ""
+      try {
+        filesToken = fs
+          .readdirSync(dir)
+          .filter(f => f.endsWith(".json"))
+          .sort()
+          .map(f => {
+            const fst = fs.statSync(path.join(dir, f), { throwIfNoEntry: false })
+            return fst ? `${f}:${fst.mtimeMs}:${fst.size}` : f
+          })
+          .join(",")
+      } catch {
+        // ignore transient read failure
+      }
+      return `${sub}:${st.mtimeMs}:${filesToken}`
+    })
+    .join("|")
+  if (token !== lastHomebrewToken) {
+    armorDocCache.clear()
+    weaponInfoCache.clear()
+    lastHomebrewToken = token
+  }
+}
 
 function lookupArmorDoc(item: InventoryItem): RawArmorDoc | null {
+  syncHomebrewCaches()
   const key = `${item.baseArmor ?? ""}::${item.name}`.toLowerCase()
   if (armorDocCache.has(key)) return armorDocCache.get(key)!
   const candidates = [item.baseArmor, item.name, item.name.replace(/^\s*\+\d+\s*|\s*\(?\+\d+\)?\s*$/g, "").trim()].filter(
@@ -173,6 +209,7 @@ function lookupArmorDoc(item: InventoryItem): RawArmorDoc | null {
 }
 
 function lookupWeaponInfo(item: InventoryItem): { profile: WeaponProfile; raw?: RawWeaponDoc } | null {
+  syncHomebrewCaches()
   const key = `${item.baseWeapon ?? ""}::${item.name}`.toLowerCase()
   if (weaponInfoCache.has(key)) return weaponInfoCache.get(key)!
   const candidates = [
@@ -344,33 +381,42 @@ export function buildItemSpec(item: InventoryItem): ItemSpec {
 /* -- Proficiency & rule checks -- */
 
 function hasArmorProficiency(character: Character, category: "light" | "medium" | "heavy" | "shield"): boolean {
-  const joined = (character.proficiencies ?? []).join(" | ").toLowerCase()
-  if (/\ball armor\b/.test(joined) && category !== "shield") return true
-  if (category === "shield") return /\bshields?\b/.test(joined)
-  if (category === "light") return /\blight\b.*\barmor\b|\blight and medium\b/.test(joined)
-  if (category === "medium") return /\bmedium\b.*\barmor\b|\blight and medium\b/.test(joined)
-  if (category === "heavy") return /\bheavy\b.*\barmor\b/.test(joined)
-  return false
+  const entries = (character.proficiencies ?? []).map(p => p.toLowerCase())
+  return entries.some(entry => {
+    if (category === "shield") return /\bshields?\b/.test(entry)
+    if (/\ball armor\b/.test(entry)) return true
+    if (category === "light") return /\blight\b.*\barmor\b|\blight and medium\b/.test(entry)
+    if (category === "medium") return /\bmedium\b.*\barmor\b|\blight and medium\b/.test(entry)
+    if (category === "heavy") return /\bheavy\b.*\barmor\b/.test(entry)
+    return false
+  })
 }
 
 function hasWeaponProficiency(character: Character, profile: WeaponProfile, raw?: RawWeaponDoc): boolean {
-  const joined = (character.proficiencies ?? []).join(" | ").toLowerCase()
-  if (raw?.is_simple === true && /\bsimple weapons?\b/.test(joined)) return true
-  if (raw?.is_simple === false) {
-    if (/\bmartial weapons?\b/.test(joined)) {
-      // Rogue 2024: "Martial weapons that have the Finesse or Light property"
-      if (/\bmartial weapons?\s+that\s+have\s+the\s+finesse\s+or\s+light\b/.test(joined)) {
-        const props = (raw.properties ?? []).map(p => (p.property?.name ?? "").toLowerCase())
-        if (profile.finesse || props.includes("finesse") || props.includes("light")) return true
-      } else {
+  const entries = (character.proficiencies ?? []).map(p => p.toLowerCase())
+  const props = (raw?.properties ?? []).map(p => (p.property?.name ?? "").toLowerCase())
+  const isFinesse = profile.finesse || props.includes("finesse")
+  const isLight = props.includes("light")
+
+  for (const entry of entries) {
+    // Handles both "Simple weapons" and "Simple and Martial weapons"
+    if (raw?.is_simple === true && /\bsimple(?:\s+and\s+martial)?\s+weapons?\b/.test(entry)) return true
+    if (raw?.is_simple === false) {
+      if (/\bmartial weapons?\s+that\s+have\s+the\s+finesse\s+or\s+light\b/.test(entry)) {
+        if (isFinesse || isLight) return true
+      } else if (/\bmartial weapons?\s+that\s+have\s+the\s+light\b/.test(entry)) {
+        if (isLight) return true
+      } else if (/\bmartial weapons?\s+that\s+have\s+the\s+finesse\b/.test(entry)) {
+        if (isFinesse) return true
+      } else if (/\bmartial\s+weapons?\b/.test(entry)) {
         return true
       }
     }
+    const baseName = profile.name.toLowerCase()
+    if (entry.includes(baseName)) return true
+    // Fallback when raw doc is missing (e.g. homebrew weapon): treat simple/martial-proficient characters as proficient
+    if (raw === undefined && /\b(simple|martial)(?:\s+and\s+martial)?\s+weapons?\b/.test(entry)) return true
   }
-  const baseName = profile.name.toLowerCase()
-  if (joined.includes(baseName)) return true
-  // Fallback when raw doc is missing (e.g. homebrew weapon): treat simple-proficient characters as proficient if weapon is named
-  if (raw === undefined && /\b(simple|martial)\s+weapons?\b/.test(joined)) return true
   return false
 }
 
@@ -396,14 +442,22 @@ function isMasteredWeapon(character: Character, profile: WeaponProfile): boolean
 
 function weaponMetrics(character: Character, item: InventoryItem, info: { profile: WeaponProfile; raw?: RawWeaponDoc }, proficient: boolean) {
   const wp = info.profile
+  const weaponKind = wp.ranged ? ("ranged weapon" as const) : ("melee weapon" as const)
   const mod = (a: Ability) => character.abilityModifier(a)
   const ability: Ability = wp.finesse ? (mod("dex") > mod("str") ? "dex" : "str") : wp.ranged ? "dex" : "str"
   const magicAtk = item.attackBonus ?? wp.bonus
   const magicDmg = item.damageBonus ?? wp.bonus
-  const toHit = mod(ability) + (proficient ? character.proficiencyBonus : 0) + magicAtk
+  const toHit =
+    mod(ability) +
+    (proficient ? character.proficiencyBonus : 0) +
+    character.equipmentAttackBonus(weaponKind) +
+    magicAtk
   const baseDice = wp.damage[0]?.dice ?? "1d4"
   const extraAvg = wp.damage.slice(1).filter(d => !d.vs).reduce((sum, d) => sum + averageDiceNotation(d.dice), 0)
-  const avgDmg = Math.max(1, averageDiceNotation(baseDice) + mod(ability) + magicDmg + extraAvg)
+  const avgDmg = Math.max(
+    1,
+    averageDiceNotation(baseDice) + mod(ability) + character.equipmentDamageBonus(weaponKind) + magicDmg + extraAvg,
+  )
   const mastered = isMasteredWeapon(character, wp)
   return { ability, toHit, avgDmg, baseDice, magicAtk, magicDmg, mastered }
 }
@@ -781,6 +835,7 @@ export function proposePartyLoadout(party: Character[]): LoadoutProposal[] {
         if (!slot) continue
 
         for (const [targetName, targetSim] of sims.entries()) {
+          if (targetSim.isDead()) continue
           const cmp = evaluateItemForCharacter(targetSim, item)
           if (!cmp || cmp.verdict !== "upgrade" || cmp.scoreDelta <= 0.5) continue
           // Weapon slot sanity:
@@ -791,7 +846,8 @@ export function proposePartyLoadout(party: Character[]): LoadoutProposal[] {
             const cls = (targetSim.characterClass ?? "").toLowerCase()
             const isPureCaster = cls === "wizard" || cls === "sorcerer"
             if (isPureCaster && equippedWeapons.length >= 1) continue
-            if (equippedWeapons.length >= 1 && ownerName !== targetName && (item.attackBonus ?? 0) === 0) continue
+            const weaponMagicBonus = item.attackBonus ?? lookupWeaponInfo(item)?.profile.bonus ?? 0
+            if (equippedWeapons.length >= 1 && ownerName !== targetName && weaponMagicBonus === 0) continue
           }
           // Prefer keeping item on current owner on ties
           const weighted = cmp.scoreDelta + (ownerName === targetName ? 0.5 : 0)
@@ -827,28 +883,44 @@ export function proposePartyLoadout(party: Character[]): LoadoutProposal[] {
     // Apply onto cloned sims so subsequent proposals reflect the new state!
     const fromSim = sims.get(fromName)!
     const toSim = sims.get(toName)!
+    ensureSlotTagsOnEquipped(toSim)
     const normalized: InventoryItem = { ...item, slot: cmp.slot }
+    const simWeaponOpts =
+      cmp.slot === "weapon" ? resolveWeaponHandAndTwoHanded(toSim, normalized) : { hand: undefined, twoHanded: false }
+    const simEvictMain =
+      (cmp.slot === "shield" || (cmp.slot === "weapon" && simWeaponOpts.hand === "off")) &&
+      hasTwoHandedMainHandWeapon(toSim)
     if (fromName === toName) {
       const idx = toSim.inventory.findIndex(x => x.name === item.name && !x.equipped)
       if (idx >= 0) {
         toSim.inventory[idx].slot = cmp.slot
-        for (const it of toSim.inventory) {
-          if (it.equipped && !it.slot) {
-            const inf = inferEquipSlot(it)
-            if (inf) it.slot = inf
-          }
-        }
-        withArmorRefresh(toSim, item.name, () => toSim.equipItem(item.name))
+        withArmorRefresh(toSim, item.name, () =>
+          toSim.equipItem(item.name, {
+            index: idx,
+            hand: simWeaponOpts.hand,
+            twoHanded: simWeaponOpts.twoHanded,
+            evictMainHand: simEvictMain,
+          }),
+        )
       }
     } else {
       withArmorRefresh(fromSim, item.name, () => fromSim.removeItem(item.name, 1))
-      for (const it of toSim.inventory) {
-        if (it.equipped && !it.slot) {
-          const inf = inferEquipSlot(it)
-          if (inf) it.slot = inf
+      withArmorRefresh(toSim, item.name, () => {
+        const beforeLen = toSim.inventory.length
+        toSim.addItem({ ...normalized, quantity: undefined, hand: undefined, equipped: false })
+        const addedIdx =
+          toSim.inventory.length > beforeLen
+            ? toSim.inventory.length - 1
+            : toSim.inventory.findIndex(x => x.name.toLowerCase() === item.name.toLowerCase())
+        if (addedIdx >= 0) {
+          toSim.equipItem(toSim.inventory[addedIdx].name, {
+            index: addedIdx,
+            hand: simWeaponOpts.hand,
+            twoHanded: simWeaponOpts.twoHanded,
+            evictMainHand: simEvictMain,
+          })
         }
-      }
-      withArmorRefresh(toSim, item.name, () => toSim.addItem({ ...normalized, quantity: undefined, equipped: true }))
+      })
     }
   }
 
@@ -903,6 +975,15 @@ function resolveWeaponHandAndTwoHanded(
   return { hand: mainOccupied && !offOccupied ? "off" : "main", twoHanded: false }
 }
 
+function hasTwoHandedMainHandWeapon(character: Character, exclude?: InventoryItem): boolean {
+  const main = character.inventory.find(i => i !== exclude && i.equipped && i.slot === "weapon" && i.hand === "main")
+  if (!main) return false
+  const info = lookupWeaponInfo(main)
+  if (!info || info.profile.ranged) return false
+  const props = (info.raw?.properties ?? []).map(p => (p.property?.name ?? "").toLowerCase())
+  return props.includes("two-handed")
+}
+
 export function equipPartyItem(
   characterName: string,
   itemName: string,
@@ -931,6 +1012,10 @@ export function equipPartyItem(
   const weaponOpts = equipped && entry.slot === "weapon"
     ? resolveWeaponHandAndTwoHanded(character, entry, opts.hand)
     : { hand: undefined, twoHanded: false }
+  const evictMainHand =
+    equipped &&
+    (entry.slot === "shield" || (entry.slot === "weapon" && weaponOpts.hand === "off")) &&
+    hasTwoHandedMainHandWeapon(character, entry)
 
   let unequipped: string[] = []
   withArmorRefresh(character, entry.name, () => {
@@ -939,6 +1024,7 @@ export function equipPartyItem(
         index: fallbackIndex,
         hand: weaponOpts.hand,
         twoHanded: weaponOpts.twoHanded,
+        evictMainHand,
       }).unequipped
     } else {
       character.unequipItem(entry.name, fallbackIndex)
@@ -960,6 +1046,9 @@ export function transferPartyItem(
   options: { equip?: boolean; quantity?: number; itemIndex?: number; hand?: "main" | "off" | "ranged" } = {},
   encounter: Encounter | null = null,
 ): { line: string; from: string; to: string; item: string; equipped: boolean; unequipped: string[] } {
+  if (options.quantity !== undefined && (!Number.isInteger(options.quantity) || options.quantity < 1)) {
+    throw new Error(`quantity must be a positive integer, got ${options.quantity}.`)
+  }
   if (fromName.trim().toLowerCase() === toName.trim().toLowerCase()) {
     if (options.equip !== undefined) {
       const res = equipPartyItem(fromName, itemName, options.equip, encounter, { itemIndex: options.itemIndex, hand: options.hand })
@@ -982,7 +1071,7 @@ export function transferPartyItem(
   if (!sourceItem) throw new Error(`"${itemName}" is not in ${from.name}'s inventory.`)
 
   const available = sourceItem.quantity ?? 1
-  const moveQty = options.quantity !== undefined ? Math.min(available, Math.max(1, options.quantity)) : (options.equip ? 1 : available)
+  const moveQty = options.quantity !== undefined ? Math.min(available, options.quantity) : (options.equip ? 1 : available)
   const inferredSlot = inferEquipSlot(sourceItem)
   const { equipped: _oldEq, equippedAt: _oldAt, hand: _oldHand, quantity: _oldQty, ...itemPayload } = sourceItem
   ensureSlotTagsOnEquipped(from)
@@ -990,20 +1079,34 @@ export function transferPartyItem(
   const weaponOpts = options.equip && inferredSlot === "weapon"
     ? resolveWeaponHandAndTwoHanded(to, sourceItem, options.hand)
     : { hand: undefined, twoHanded: false }
+  const evictMainHand =
+    Boolean(options.equip) &&
+    (inferredSlot === "shield" || (inferredSlot === "weapon" && weaponOpts.hand === "off")) &&
+    hasTwoHandedMainHandWeapon(to)
+  const keepCounted = !options.equip && (moveQty > 1 || sourceItem.quantity !== undefined)
   const transferPayload: Omit<InventoryItem, "equipped"> = {
     ...itemPayload,
     ...(inferredSlot ? { slot: inferredSlot } : {}),
-    ...(weaponOpts.hand ? { hand: weaponOpts.hand } : {}),
-    ...(moveQty > 1 ? { quantity: moveQty } : {}),
+    ...(keepCounted ? { quantity: moveQty } : {}),
   }
 
   let unequipped: string[] = []
   withArmorRefresh(from, sourceItem.name, () => from.removeItem(sourceItem.name, moveQty, idx))
   withArmorRefresh(to, sourceItem.name, () => {
+    const beforeLen = to.inventory.length
     const added = to.addItem({ ...transferPayload, equipped: false })
     if (options.equip) {
-      const addedIdx = to.inventory.length - 1
-      unequipped = to.equipItem(sourceItem.name, { index: addedIdx, hand: weaponOpts.hand, twoHanded: weaponOpts.twoHanded }).unequipped
+      const targetIdx =
+        to.inventory.length > beforeLen
+          ? to.inventory.length - 1
+          : to.inventory.findIndex(i => i.name.toLowerCase() === sourceItem.name.toLowerCase())
+      const targetName = targetIdx >= 0 ? to.inventory[targetIdx].name : sourceItem.name
+      unequipped = to.equipItem(targetName, {
+        ...(targetIdx >= 0 ? { index: targetIdx } : {}),
+        hand: weaponOpts.hand,
+        twoHanded: weaponOpts.twoHanded,
+        evictMainHand,
+      }).unequipped
     } else {
       unequipped = added.unequipped
     }
@@ -1021,7 +1124,7 @@ export function transferPartyItem(
 }
 
 export function applyPartyLoadoutActions(
-  actions: Array<{ fromCharacter: string; toCharacter: string; itemName: string }>,
+  actions: Array<{ fromCharacter: string; toCharacter: string; itemName: string; itemIndex?: number }>,
   encounter: Encounter | null = null,
 ): { line: string; applied: string[]; skipped: string[] } {
   const applied: string[] = []
@@ -1029,10 +1132,16 @@ export function applyPartyLoadoutActions(
   for (const act of actions) {
     try {
       if (act.fromCharacter.trim().toLowerCase() === act.toCharacter.trim().toLowerCase()) {
-        const res = equipPartyItem(act.toCharacter, act.itemName, true, encounter)
+        const res = equipPartyItem(act.toCharacter, act.itemName, true, encounter, { itemIndex: act.itemIndex })
         applied.push(res.line)
       } else {
-        const res = transferPartyItem(act.fromCharacter, act.toCharacter, act.itemName, { equip: true, quantity: 1 }, encounter)
+        const res = transferPartyItem(
+          act.fromCharacter,
+          act.toCharacter,
+          act.itemName,
+          { equip: true, quantity: 1, itemIndex: act.itemIndex },
+          encounter,
+        )
         applied.push(res.line)
       }
     } catch (err) {

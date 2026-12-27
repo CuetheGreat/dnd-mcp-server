@@ -262,3 +262,77 @@ describe("spells on the sheet", () => {
     assert.match(castSpell(null, { caster: "Sheet Cleric", spell: "Bless" }).line, /isn't on Sheet Cleric's recorded spells/)
   })
 })
+
+describe("2024 spell edge cases & validation", () => {
+  test("Spiritual Weapon, Conjure Fey, Flame Blade, and Arcane Sword include spell attack and casting modifier", () => {
+    const cleric = caster("SW Cleric", "Cleric", 5)
+    const sw = prepareSpell(cleric, "Spiritual Weapon")
+    assert.equal(sw.action.toHit, 6)
+    assert.deepEqual(sw.action.damage, ["1d8+3 force"])
+    const druid = caster("Fey Druid", "Druid", 11)
+    const fey = prepareSpell(druid, "Conjure Fey")
+    assert.equal(fey.action.toHit, 6)
+    assert.deepEqual(fey.action.damage, ["3d12+3 psychic"])
+    assert.deepEqual(prepareSpell(druid, "Flame Blade").action.damage, ["3d6+3 fire"])
+    const wiz = caster("Sword Wiz", "Wizard", 13)
+    assert.deepEqual(prepareSpell(wiz, "Arcane Sword").action.damage, ["4d12+3 force"])
+  })
+
+  test("Prayer of Healing does not add casting modifier (2024 rules), Conjure Elemental requires element pick, and non-integer slotLevel is rejected", () => {
+    const cleric = caster("POH Cleric", "Cleric", 5)
+    assert.equal(prepareSpell(cleric, "Prayer of Healing").healing, "2d8")
+    const druid = caster("Elem Druid", "Druid", 9)
+    assert.throws(() => prepareSpell(druid, "Conjure Elemental"), /pass damageType/)
+    assert.deepEqual(prepareSpell(druid, "Conjure Elemental", 5, "fire").action.damage, ["8d8 fire"])
+    assert.throws(() => prepareSpell(cleric, "Cure Wounds", 2.5), /not 2\.5/)
+    assert.throws(() => prepareSpell(cleric, "Cure Wounds", Number.NaN), /not NaN/)
+  })
+
+  test("false-positive Open5e attack_roll, buff saving_throw_ability, and rider setup spells resolve cleanly", () => {
+    const bard = caster("Save Bard", "Bard", 5)
+    const vm = prepareSpell(bard, "Vicious Mockery")
+    assert.equal(vm.action.toHit, undefined)
+    assert.equal(vm.action.dc?.ability, "wis")
+    assert.deepEqual(vm.action.damage, ["2d6 psychic"])
+
+    const wiz = caster("Save Wiz", "Wizard", 7)
+    const pk = prepareSpell(wiz, "Phantasmal Killer")
+    assert.equal(pk.action.toHit, undefined)
+    assert.equal(pk.action.dc?.ability, "wis")
+    const hm = prepareSpell(bard, "Heat Metal")
+    assert.equal(hm.action.toHit, undefined)
+    assert.equal(hm.action.dc?.ability, "con")
+
+    // Buff spells must not force allies to roll saving throws or take corrupt cache damage
+    for (const [cls, spell] of [
+      ["Wizard", "Haste"],
+      ["Cleric", "Sanctuary"],
+      ["Cleric", "Beacon of Hope"],
+      ["Wizard", "Gaseous Form"],
+      ["Cleric", "Freedom of Movement"],
+    ] as const) {
+      const c = caster(`Buff ${spell}`, cls, 7)
+      const prep = prepareSpell(c, spell)
+      assert.equal(prep.action.toHit, undefined, `${spell} should not roll attack`)
+      assert.equal(prep.action.dc, undefined, `${spell} should not require a save`)
+      assert.deepEqual(prep.action.damage, [], `${spell} should deal no cast damage`)
+    }
+
+    // Rider setup spells deal no immediate cast damage and make no spell attack roll
+    for (const [cls, spell] of [
+      ["Warlock", "Hex"],
+      ["Ranger", "Hunter's Mark"],
+      ["Wizard", "Fire Shield"],
+      ["Paladin", "Shining Smite"],
+    ] as const) {
+      const c = caster(`Rider ${spell}`, cls, 7)
+      const prep = prepareSpell(c, spell)
+      assert.equal(prep.action.toHit, undefined, `${spell} should not roll attack`)
+      assert.deepEqual(prep.action.damage, [], `${spell} should deal no immediate cast damage`)
+    }
+    const bc = prepareSpell(caster("Curse Cleric", "Cleric", 5), "Bestow Curse")
+    assert.equal(bc.action.toHit, undefined)
+    assert.equal(bc.action.dc?.ability, "wis")
+    assert.deepEqual(bc.action.damage, [])
+  })
+})

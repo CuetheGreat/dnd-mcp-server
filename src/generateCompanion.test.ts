@@ -135,5 +135,8 @@ describe("generateCompanion", () => {
     assert.throws(() => generateCompanion(campaign, 1, Math.random, { fromNpc: "Wenna Fairwind" }))
     assert.ok(!exists("Wenna Fairwind"))
     assert.ok(campaign.npcs.some(n => n.name === "Wenna Fairwind"))
+    assert.ok(!campaign.partyMembers.includes("Wenna Fairwind"), "failed save must roll back in-memory partyMembers too")
+    assert.throws(() => generateCompanion(null, 0), /whole number from 1 to 20/)
+    assert.throws(() => generateCompanion(null, 21), /whole number from 1 to 20/)
   })
 })

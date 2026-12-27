@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import type { Character } from "./character.js"
 
-const text = z.string().trim().min(1).max(2000)
-export const publicLineSchema = z.object({ speaker: z.string().trim().min(1).max(100), text }).strict()
+const textField = () => z.string().trim().min(1).max(2000)
+export const publicLineSchema = z.object({ speaker: z.string().trim().min(1).max(100), text: textField() }).strict()
 export const conversationOptionsSchema = z.object({
   mode: z.enum(["dialogue", "action", "combat", "rules"]).default("dialogue"),
   addressedTo: z.string().trim().min(1).optional(),
@@ -17,13 +17,29 @@ export const conversationOptionsSchema = z.object({
 }).strict()
 export type ConversationOptions = z.input<typeof conversationOptionsSchema>
 
-export const sceneBlockSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("narration"), text }).strict(),
-  z.object({ kind: z.literal("companion"), speaker: z.string().min(1) }).strict(),
-  z.object({ kind: z.literal("mechanics"), text, sourceTool: z.string().trim().min(1) }).strict(),
-  z.object({ kind: z.literal("rules"), text }).strict(),
-  z.object({ kind: z.literal("prompt"), text }).strict(),
-])
+export const sceneBlockSchema = z
+  .object({
+    kind: z.enum(["narration", "companion", "mechanics", "rules", "prompt"]),
+    text: textField().optional().describe("Block prose or mechanics summary (required for narration, mechanics, rules, prompt)"),
+    speaker: z.string().min(1).optional().describe("Companion name (required for companion blocks only)"),
+    sourceTool: z.string().trim().min(1).optional().describe("MCP tool that produced this roll/result (required for mechanics blocks only)"),
+  })
+  .strict()
+  .superRefine((block, ctx) => {
+    if (block.kind === "companion") {
+      if (!block.speaker) ctx.addIssue({ code: "custom", path: ["speaker"], message: 'companion block requires "speaker".' })
+      if (block.text !== undefined) ctx.addIssue({ code: "custom", path: ["text"], message: 'companion block does not accept "text".' })
+      if (block.sourceTool !== undefined) ctx.addIssue({ code: "custom", path: ["sourceTool"], message: 'companion block does not accept "sourceTool".' })
+    } else if (block.kind === "mechanics") {
+      if (!block.text) ctx.addIssue({ code: "custom", path: ["text"], message: 'mechanics block requires "text".' })
+      if (!block.sourceTool) ctx.addIssue({ code: "custom", path: ["sourceTool"], message: 'mechanics block requires "sourceTool".' })
+      if (block.speaker !== undefined) ctx.addIssue({ code: "custom", path: ["speaker"], message: 'mechanics block does not accept "speaker".' })
+    } else {
+      if (!block.text) ctx.addIssue({ code: "custom", path: ["text"], message: `${block.kind} block requires "text".` })
+      if (block.speaker !== undefined) ctx.addIssue({ code: "custom", path: ["speaker"], message: `${block.kind} block does not accept "speaker".` })
+      if (block.sourceTool !== undefined) ctx.addIssue({ code: "custom", path: ["sourceTool"], message: `${block.kind} block does not accept "sourceTool".` })
+    }
+  })
 
 const identity = (name: string) => name.trim().toLowerCase()
 const escapeMarkdown = (value: string) => value.replace(/[\\`*_[\]<>#]/g, "\\$&")
@@ -43,6 +59,10 @@ function qualitativeWoundLabel(hp: number, maxHp: number): string {
   return "Wounded"
 }
 
+/** Known non-HP counters whose "(N/M)" suffix must never be rewritten as a monster wound label. */
+const NON_HP_COUNTER_RE =
+  /\b(?:spell\s+slots?|hit\s+dice|skill\s+challenge|second\s+wind|rage|channel\s+divinity|focus\s+points?|sorcery\s+points?|heroic\s+bennies|action\s+surge|bardic\s+inspiration|lay\s+on\s+hands|wild\s+shape|charges?|uses?|round|turn|stage|progress|successes?|failures?|level|slots?|xp|dc)\b/i
+
 /**
  * Deterministic tabletop-mode safety net for chat roll footers:
  * strips DM-only parentheticals, masks unlearned enemy AC / enemy exact HP fractions /
@@ -50,6 +70,17 @@ function qualitativeWoundLabel(hp: number, maxHp: number): string {
  */
 export function sanitizeMechanicsForPlayer(raw: string, partyNames: ReadonlySet<string>): string {
   const isPartyName = (name: string) => partyNames.has(identity(name))
+  const endsWithPartyName = (name: string) => {
+    const norm = identity(name)
+    if (partyNames.has(norm)) return true
+    for (const member of partyNames) {
+      if (member && norm.endsWith(member)) {
+        const before = norm.charAt(norm.length - member.length - 1)
+        if (!before || /[\s,;:(\-–—]/.test(before)) return true
+      }
+    }
+    return false
+  }
   let out = raw.trim()
 
   // 1. Strip DM-only parenthetical notes
@@ -78,8 +109,9 @@ export function sanitizeMechanicsForPlayer(raw: string, partyNames: ReadonlySet<
   // 3. Mask enemy saving throws (hide enemy d20+mod and DC)
   const saveMatch = out.match(/^(.+?)\s+(str|dex|con|int|wis|cha)\s+save\b([^:]*):\s*(.+)$/i)
   if (saveMatch) {
-    const [, actorRaw, abil, vsPart, rest] = saveMatch
+    const [, actorRaw, abil, vsPartRaw, rest] = saveMatch
     const actor = actorRaw.trim()
+    const vsPart = vsPartRaw.replace(/\s+vs\s+DC\s+\d+/gi, "")
     if (!isPartyName(actor)) {
       const arrowIdx = rest.indexOf("→")
       if (arrowIdx >= 0) {
@@ -101,17 +133,18 @@ export function sanitizeMechanicsForPlayer(raw: string, partyNames: ReadonlySet<
     /((?:^|[→;]\s*))([^→:;]+?):\s*(\d+)\/(\d+)\s*HP(?:,\s*(?:bloodied|down))?/gi,
     (match, prefix: string, nameRaw: string, cur: string, max: string) => {
       const name = nameRaw.trim()
-      if (isPartyName(name)) return match
+      if (endsWithPartyName(name)) return match
       return `${prefix}${name} (${qualitativeWoundLabel(Number(cur), Number(max))})`
     },
   )
 
-  // 5. Mask trailing enemy "(3/7)" or "(3/7 HP)" fractions after a non-party name
+  // 5. Mask trailing enemy "(3/7)" or "(3/7 HP)" fractions after a non-party name (never mask party HP or non-HP counters)
   out = out.replace(
-    /\b([A-Z][A-Za-z0-9' -]{0,40}?)\s*\((\d+)\/(\d+)(?:\s*HP)?\)/g,
-    (match, nameRaw: string, cur: string, max: string) => {
+    /\b([A-Z][A-Za-z0-9' -]{0,40}?)\s*\((\d+)\/(\d+)(\s*HP)?\)/g,
+    (match, nameRaw: string, cur: string, max: string, hpTag: string | undefined) => {
       const name = nameRaw.trim()
-      if (isPartyName(name)) return match
+      if (endsWithPartyName(name)) return match
+      if (!hpTag && NON_HP_COUNTER_RE.test(name)) return match
       return `${name} (${qualitativeWoundLabel(Number(cur), Number(max))})`
     },
   )
@@ -190,30 +223,31 @@ export class ConversationTurn {
     // Keep story first, and attach each mechanics callout inline directly beneath the beat it resolved.
     // Any mechanics block placed before the first story block is deferred until right after that first story block.
     const sections: string[] = []
-    const leadingMechanics: Extract<typeof blocks[number], { kind: "mechanics" }>[] = []
+    const leadingMechanics: Array<{ text: string; sourceTool: string }> = []
     let seenStory = false
 
     for (const block of blocks) {
       if (block.kind === "mechanics") {
+        const mech = { text: block.text!, sourceTool: block.sourceTool! }
         if (!seenStory) {
-          leadingMechanics.push(block)
+          leadingMechanics.push(mech)
         } else {
-          const callout = formatMechanicsCallout([block], this.partyNames)
+          const callout = formatMechanicsCallout([mech], this.partyNames)
           if (callout) sections.push(callout)
         }
         continue
       }
       if (block.kind === "companion") {
         const line = spoken[speakerIndex++]
-        if (!line || identity(block.speaker) !== identity(line.speaker)) throw new Error("Render accepted companion dialogue exactly once in speaking order.")
+        if (!line || identity(block.speaker!) !== identity(line.speaker)) throw new Error("Render accepted companion dialogue exactly once in speaking order.")
         sections.push(`**${escapeMarkdown(line.speaker)}:** ${escapeMarkdown(line.text)}`)
       } else if (block.kind === "prompt") {
         if (storyPos !== storyBlocks.length - 1) throw new Error("A player prompt must end the scene.")
-        sections.push(escapeProse(block.text))
+        sections.push(escapeProse(block.text!))
       } else if (block.kind === "rules") {
-        sections.push(`**Rules:** ${escapeMarkdown(block.text)}`)
+        sections.push(`**Rules:** ${escapeMarkdown(block.text!)}`)
       } else {
-        sections.push(escapeProse(block.text))
+        sections.push(escapeProse(block.text!))
       }
       storyPos++
       if (!seenStory) {

@@ -101,27 +101,30 @@ export function estimateCRFromXP(xp: number): number {
 /** True for mindless creatures that ignore fear-based morale collapse (oozes, constructs, low-INT undead/plants). */
 export function isMindlessCreature(creatureType?: string, intelligence?: number): boolean {
   const t = (creatureType ?? "").trim().toLowerCase()
-  if (t === "ooze" || t === "construct") return true
-  if ((t === "undead" || t === "plant") && intelligence !== undefined && intelligence <= 4) return true
+  const intScore = typeof intelligence === "number" && Number.isFinite(intelligence) ? intelligence : undefined
+  if (/\b(ooze|construct)\b/.test(t)) return true
+  if (/\b(undead|plant)\b/.test(t) && intScore !== undefined && intScore <= 4) return true
   return false
 }
 
 /** True for creatures intelligent enough to parley, surrender, or read spellcasting. */
 export function isIntelligentCreature(creatureType?: string, intelligence?: number): boolean {
-  if (intelligence !== undefined) return intelligence >= 7
+  if (typeof intelligence === "number" && Number.isFinite(intelligence)) return intelligence >= 7
   const t = (creatureType ?? "").trim().toLowerCase()
-  return ["humanoid", "fey", "fiend", "celestial", "dragon", "giant", "aberration"].includes(t)
+  return /\b(humanoid|fey|fiend|celestial|dragon|giant|aberration)\b/.test(t)
 }
 
 function inferRole(input: MonsterTacticsInput): Exclude<MonsterRole, "auto"> {
-  if (input.role && input.role !== "auto") return input.role
+  if (input.role && input.role !== "auto" && (MONSTER_ROLES as readonly string[]).includes(input.role)) return input.role
   if (isMindlessCreature(input.creatureType, input.intelligence)) return "mindless"
   const t = (input.creatureType ?? "").trim().toLowerCase()
-  if (t === "giant") return "brute"
-  if (t === "beast" || t === "monstrosity") return "beast"
+  const intScore = typeof input.intelligence === "number" && Number.isFinite(input.intelligence) ? input.intelligence : 10
+  if (/\bgiant\b/.test(t)) return "brute"
+  if (/\b(beast|beasts|monstrosity)\b/.test(t)) return "beast"
   if (input.hasRanged && !input.hasSpecial) return "ranged"
-  if (input.hasSpecial && (input.intelligence ?? 10) >= 12) return "caster"
-  if (!input.hasRanged && !input.hasSpecial && input.maxHp >= 45 && (input.intelligence ?? 10) <= 9) return "brute"
+  if (input.hasSpecial && intScore >= 12 && !/\bdragon\b/.test(t)) return "caster"
+  if (!input.hasRanged && !input.hasSpecial && input.maxHp >= 45 && intScore <= 9) return "brute"
+  if (/\bdragon\b/.test(t)) return "brute"
   return "skirmisher"
 }
 
@@ -133,19 +136,28 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
   const role = inferRole(input)
   const mindless = role === "mindless" || isMindlessCreature(input.creatureType, input.intelligence)
   const intelligent = !mindless && isIntelligentCreature(input.creatureType, input.intelligence)
-  const menacePoints = Math.max(0, Math.round(input.menacePoints))
-  const hpPercent = input.maxHp > 0 ? Math.max(0, Math.min(100, Math.round((input.hp / input.maxHp) * 100))) : 0
+  const menacePoints = Number.isFinite(input.menacePoints) ? Math.max(0, Math.round(input.menacePoints)) : 0
+  const safeHp = Number.isFinite(input.hp) ? input.hp : 0
+  const safeMaxHp = Number.isFinite(input.maxHp) ? input.maxHp : 0
+  const hpPercent = safeMaxHp > 0 ? Math.max(0, Math.min(100, Math.round((safeHp / safeMaxHp) * 100))) : 0
   const roll = rollDie(100, rng)
   const total = roll + menacePoints
-  const intScore = input.intelligence ?? (mindless ? 2 : role === "beast" ? 3 : 10)
+  const intScore =
+    typeof input.intelligence === "number" && Number.isFinite(input.intelligence)
+      ? input.intelligence
+      : mindless
+        ? 2
+        : role === "beast"
+          ? 3
+          : 10
   const intMod = Math.floor((intScore - 10) / 2)
 
-  let casterFocusCheck: MonsterTacticsResult["casterFocusCheck"]
-  if (input.enemyCasterConcentrating && intScore >= 8) {
+  const rollCasterFocus = (): MonsterTacticsResult["casterFocusCheck"] => {
+    if (!input.enemyCasterConcentrating || intScore < 8) return undefined
     const cRoll = rollDie(20, rng)
     const cTotal = cRoll + intMod
     const dc = 12
-    casterFocusCheck = { roll: cRoll, intMod, total: cTotal, dc, spotted: cTotal >= dc }
+    return { roll: cRoll, intMod, total: cTotal, dc, spotted: cTotal >= dc }
   }
 
   const baseMoraleState: MoraleState = mindless
@@ -167,14 +179,20 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
 
     if (wantsSurrender || wantsFlee) {
       let rallyCheck: MonsterTacticsResult["rallyCheck"]
-      if (input.leaderCharismaMod !== undefined && (input.alliesStanding ?? 0) > 1 && role !== "leader") {
+      const leaderCha =
+        typeof input.leaderCharismaMod === "number" && Number.isFinite(input.leaderCharismaMod)
+          ? input.leaderCharismaMod
+          : undefined
+      if (leaderCha !== undefined && (input.alliesStanding ?? 0) > 1 && role !== "leader") {
         const rRoll = rollDie(20, rng)
-        const rTotal = rRoll + input.leaderCharismaMod
+        const rTotal = rRoll + leaderCha
         // Higher-WIS allies keep cooler heads and are easier to rally; panicking low-WIS allies are harder to steady.
-        const allyWisMod = Math.floor(((input.allyWisdomScore ?? 10) - 10) / 2)
+        const rawWis = typeof input.allyWisdomScore === "number" && Number.isFinite(input.allyWisdomScore) ? input.allyWisdomScore : 10
+        const allyWisMod = Math.floor((rawWis - 10) / 2)
         const dc = Math.max(8, Math.min(18, 12 - allyWisMod))
-        rallyCheck = { roll: rRoll, chaMod: input.leaderCharismaMod, total: rTotal, dc, rallied: rTotal >= dc }
+        rallyCheck = { roll: rRoll, chaMod: leaderCha, total: rTotal, dc, rallied: rTotal >= dc }
         if (rallyCheck.rallied) {
+          const casterFocusCheck = rollCasterFocus()
           return {
             combatantName: input.combatantName,
             role,
@@ -226,6 +244,8 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
       }
     }
   }
+
+  const casterFocusCheck = rollCasterFocus()
 
   // Unhurt enemies at low Menace (<15) should fight decisively instead of retreating on Round 1.
   const underPressure = !mindless && (menacePoints >= 15 || hpPercent <= 75)
@@ -286,7 +306,9 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
       targetPriority = casterFocusCheck?.spotted ? "Concentrating spellcaster" : "Exposed target without cover"
       guidance = "Play range and sightlines rather than charging into melee."
     } else {
-      action = "Aggressive press with secondary weapon, ambush strike, or flanking angle"
+      action = role === "beast"
+        ? "Lunge, pounce, or circle to a flanking angle on an isolated target"
+        : "Aggressive press with secondary weapon, ambush strike, or flanking angle"
       targetPriority = "Wounded target or ally left uncovered"
       guidance = "Keep moving so the battlefield stays dynamic."
     }
@@ -301,7 +323,9 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
   } else {
     action = "Wary fighting retreat: Disengage toward allies, choke point, or exit while testing for escape"
     targetPriority = "Avoid opportunity attacks and keep allies between self and strongest PC"
-    guidance = "High Menace pressure. Not quite broken yet (still above retreat HP), so pull back and regroup."
+    guidance = menacePoints >= 15
+      ? "High Menace pressure. Not quite broken yet (still above retreat HP), so pull back and regroup."
+      : "Wounded and wary. Not quite broken yet, so pull back and regroup."
   }
 
   return {

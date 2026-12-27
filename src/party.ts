@@ -36,7 +36,13 @@ export function resolvePartyCharacters(
   const resolved: { name: string; character: Character }[] = []
   const skipped: string[] = []
   for (const name of partyMembers) {
-    const slug = slugify(name)
+    let slug: string
+    try {
+      slug = slugify(name)
+    } catch {
+      skipped.push(name)
+      continue
+    }
     if (seenSlugs.has(slug)) continue
     if (!exists(name)) {
       skipped.push(name)
@@ -82,15 +88,25 @@ export function partyShortRest(campaign: Campaign, encounter: Encounter | null =
   assertCanRest(encounter)
   const { resolved, skipped } = resolvePartyCharacters(campaign.partyMembers)
   const rested: { name: string; resources: Resource[] }[] = []
+  const clearedConcentrations: Array<{ caster: string; spell: string }> = []
   for (const { name, character } of resolved) {
+    if (character.isDead()) {
+      skipped.push(`${name} (dead)`)
+      continue
+    }
     const prevConc = character.concentration
     character.shortRest()
     save(character)
-    if (prevConc) clearSustainedSpellEffect(character.name, prevConc, { partyMembers: campaign.partyMembers })
+    if (prevConc) clearedConcentrations.push({ caster: character.name, spell: prevConc })
     rested.push({ name, resources: character.resources })
   }
+  const resolvedNames = resolved.map(r => r.character.name)
+  // Clear sustained buffs AFTER saving every rested character so later saves in the loop cannot overwrite cleared conditions.
+  for (const { caster, spell } of clearedConcentrations) {
+    clearSustainedSpellEffect(caster, spell, { partyMembers: resolvedNames })
+  }
   if (rested.length > 0) {
-    expireTemporaryEffects({ maxDurationMinutes: 60, partyMembers: campaign.partyMembers })
+    expireTemporaryEffects({ maxDurationMinutes: 60, partyMembers: resolvedNames })
   }
   const expiredCampaignEffects =
     rested.length > 0
@@ -110,6 +126,7 @@ export function partyLongRest(campaign: Campaign, encounter: Encounter | null = 
   assertCanRest(encounter)
   const { resolved, skipped } = resolvePartyCharacters(campaign.partyMembers)
   const results: { name: string; hp: number; hitDiceRemaining: number; exhaustionLevel: number }[] = []
+  const clearedConcentrations: Array<{ caster: string; spell: string }> = []
   for (const { name, character } of resolved) {
     if (character.isDead()) {
       skipped.push(`${name} (dead)`)
@@ -122,7 +139,7 @@ export function partyLongRest(campaign: Campaign, encounter: Encounter | null = 
     const prevConc = character.concentration
     character.longRest()
     save(character)
-    if (prevConc) clearSustainedSpellEffect(character.name, prevConc, { partyMembers: campaign.partyMembers })
+    if (prevConc) clearedConcentrations.push({ caster: character.name, spell: prevConc })
     results.push({
       name,
       hp: character.hp,
@@ -130,8 +147,13 @@ export function partyLongRest(campaign: Campaign, encounter: Encounter | null = 
       exhaustionLevel: character.exhaustionLevel(),
     })
   }
+  const resolvedNames = resolved.map(r => r.character.name)
+  // Clear sustained buffs AFTER saving every rested character so later saves in the loop cannot overwrite cleared conditions.
+  for (const { caster, spell } of clearedConcentrations) {
+    clearSustainedSpellEffect(caster, spell, { partyMembers: resolvedNames })
+  }
   if (results.length > 0) {
-    expireTemporaryEffects({ maxDurationMinutes: 480, partyMembers: campaign.partyMembers })
+    expireTemporaryEffects({ maxDurationMinutes: 480, partyMembers: resolvedNames })
   }
   const expiredCampaignEffects =
     results.length > 0
@@ -214,11 +236,16 @@ export function expandCombatantsWithParty<T extends { name: string; team?: strin
   // A symbol-only ad-hoc name ("???") has no slug and can't match a party member, so keep it raw.
   const slugOf = (name: string) => { try { return slugify(name) } catch { return name } }
   const explicitSlugs = new Set(combatants.map(c => slugOf(c.name)))
-  const partySlugs = new Set(campaign.partyMembers.map(slugify))
-  // Added members join a listed party member's side, or "party" vs "no team" counts as two sides and combat never ends.
-  const team = combatants.find(c => partySlugs.has(slugOf(c.name)))?.team
+  const partySlugs = new Set(campaign.partyMembers.map(slugOf))
+  // Added members join a listed party member's side, or default to "party" when no party member is listed
+  // and explicit combatants use teams (otherwise PCs get team: undefined, splitting them from team:"party" allies).
+  const listedParty = combatants.find(c => partySlugs.has(slugOf(c.name)))
+  const existingPartyTeam = combatants.find(c => c.team?.trim().toLowerCase() === "party")?.team?.trim()
+  const team =
+    listedParty?.team?.trim() ||
+    (!listedParty && combatants.some(c => Boolean(c.team?.trim())) ? (existingPartyTeam ?? "party") : undefined)
   const partyAdditions = resolvePartyCharacters(campaign.partyMembers)
-    .resolved.filter(({ name, character }) => !character.isDead() && !explicitSlugs.has(slugify(name)))
+    .resolved.filter(({ name, character }) => !character.isDead() && !explicitSlugs.has(slugOf(name)))
     .map(({ name }) => ({ name, modifier: 0, xp: 0, ...(team ? { team } : {}) }))
   return [...combatants, ...partyAdditions]
 }
@@ -289,7 +316,7 @@ export function awardXP(
 
   if (amount !== undefined) {
     for (const character of characters) {
-      const level = character.level ?? 1
+      const level = Math.min(20, Math.max(1, Math.trunc(character.level ?? 1)))
       // A milestone may always carry them to the next level, even when that's more than two deadly fights.
       const toNextLevel = level < 20 ? xpThresholdForLevel(level + 1) - character.xp : 0
       const cap = Math.max(2 * XP_THRESHOLDS_BY_LEVEL[level].deadly, toNextLevel)
@@ -301,7 +328,7 @@ export function awardXP(
     }
   }
   const awards = characters.map(character => {
-    const level = character.level ?? 1
+    const level = Math.min(20, Math.max(1, Math.trunc(character.level ?? 1)))
     const xpGained = amount ?? XP_THRESHOLDS_BY_LEVEL[level][difficulty!]
     character.xp += xpGained
     return { name: character.name, xpGained, xp: character.xp, level, readyToLevel: character.canLevelUp() }
@@ -384,6 +411,9 @@ export function generateCompanion(
   rng: Rng = Math.random,
   { fromNpc }: { fromNpc?: string } = {},
 ): { character: Character; formerOccupation?: string } {
+  if (level !== undefined && (!Number.isInteger(level) || level < 1 || level > 20)) {
+    throw new Error(`level must be a whole number from 1 to 20, got ${level}.`)
+  }
   const source = fromNpc ? companionSourceNpc(campaign, fromNpc) : undefined
   const taken = campaign?.namesInPlay() ?? []
   let npc = rollNPC(rng, {}, taken)
@@ -418,6 +448,7 @@ export function generateCompanion(
   save(character)
 
   if (campaign) {
+    const hadMember = campaign.partyMembers.includes(character.name)
     try {
       campaign.addPartyMember(character.name)
       if (source) campaign.removeNPC(source.name)
@@ -428,7 +459,11 @@ export function generateCompanion(
       }
     } catch (err) {
       deleteCharacter(character.name)
-      // The save failed, so the NPC stays: put it back on the caller's copy too.
+      // The save failed, so roll back in-memory mutations on the caller's campaign copy too.
+      if (!hadMember) {
+        const idx = campaign.partyMembers.lastIndexOf(character.name)
+        if (idx >= 0) campaign.partyMembers.splice(idx, 1)
+      }
       if (source && !campaign.npcs.includes(source)) campaign.npcs.push(source)
       throw err
     }

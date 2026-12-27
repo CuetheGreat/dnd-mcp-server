@@ -20,6 +20,7 @@ import { getActiveName, exists as campaignExists, load as loadCampaign, slugify 
 import { slugify as slugifyCharacter } from "./characterStore.js"
 import {
   abilityModifier,
+  freeCastResource,
   hasSkill,
   xpThresholdForLevel,
   type Ability,
@@ -282,9 +283,24 @@ export function toKebabSlug(name: string): string {
     .replace(/^-+|-+$/g, "")
 }
 
-/** Directory containing per-campaign asset folders (`<campaign-slug>/portraits/`). */
+/**
+ * Directory containing per-campaign asset folders (`<campaign-slug>/portraits/` and `/maps/`).
+ * Follows symlinks / Windows junctions on `dataDir` (e.g. `dnd-mcp/data` -> `C:\dnd\save-data`)
+ * so `<real-parent>/campaigns` is found instead of a missing lexical sibling.
+ */
 export function campaignsAssetsRoot(): string {
-  return process.env.DND_MCP_CAMPAIGNS_DIR || path.resolve(dataDir, "../campaigns")
+  const override = process.env.DND_MCP_CAMPAIGNS_DIR?.trim()
+  if (override) return override
+  const lexical = path.resolve(dataDir, "../campaigns")
+  try {
+    const real = path.resolve(fs.realpathSync(dataDir), "../campaigns")
+    if (real !== lexical && (fs.existsSync(real) || !fs.existsSync(lexical))) {
+      return real
+    }
+  } catch {
+    // dataDir doesn't exist yet; fall back to lexical sibling
+  }
+  return lexical
 }
 
 function portraitsDirForCampaign(campaignName: string): string {
@@ -300,12 +316,21 @@ function statToken(filePath: string): string {
   }
 }
 
-/** Ensures a relative manifest path stays strictly inside `rootDir` (blocks path traversal). */
+function isExistingFile(filePath: string | null): filePath is string {
+  if (!filePath) return false
+  try {
+    return fs.statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+/** Ensures a relative manifest path stays strictly inside `rootDir` (blocks path traversal without rejecting filenames like `..foo.jpg`). */
 function resolveSafeInside(rootDir: string, relativePath: string): string | null {
   const resolvedRoot = path.resolve(rootDir)
   const target = path.resolve(resolvedRoot, relativePath)
   const rel = path.relative(resolvedRoot, target)
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null
   return target
 }
 
@@ -369,18 +394,16 @@ function resolvePortraitFiles(
     const fullOverride = matched.entry.activeFullbody ? resolveSafeInside(portraitsDir, matched.entry.activeFullbody) : null
     const upperDefault = resolveSafeInside(portraitsDir, defaultUpperRel)
     const fullDefault = resolveSafeInside(portraitsDir, defaultFullRel)
-    const upperPath =
-      upperOverride && fs.existsSync(upperOverride)
-        ? upperOverride
-        : upperDefault && fs.existsSync(upperDefault)
-          ? upperDefault
-          : null
-    const fullbodyPath =
-      fullOverride && fs.existsSync(fullOverride)
-        ? fullOverride
-        : fullDefault && fs.existsSync(fullDefault)
-          ? fullDefault
-          : null
+    const upperPath = isExistingFile(upperOverride)
+      ? upperOverride
+      : isExistingFile(upperDefault)
+        ? upperDefault
+        : null
+    const fullbodyPath = isExistingFile(fullOverride)
+      ? fullOverride
+      : isExistingFile(fullDefault)
+        ? fullDefault
+        : null
     return {
       upperPath,
       fullbodyPath,
@@ -394,8 +417,8 @@ function resolvePortraitFiles(
   const kebab = toKebabSlug(characterName)
   const upperFallback = resolveSafeInside(portraitsDir, `${kebab}/v1/upper.jpg`)
   const fullFallback = resolveSafeInside(portraitsDir, `${kebab}/v1/fullbody.jpg`)
-  const upperPath = upperFallback && fs.existsSync(upperFallback) ? upperFallback : null
-  const fullbodyPath = fullFallback && fs.existsSync(fullFallback) ? fullFallback : null
+  const upperPath = isExistingFile(upperFallback) ? upperFallback : null
+  const fullbodyPath = isExistingFile(fullFallback) ? fullFallback : null
   return {
     upperPath,
     fullbodyPath,
@@ -796,12 +819,41 @@ function buildWeaponMasteryDetails(character: Character): WeaponMasteryDetail[] 
   })
 }
 
+function formatCastingTime(raw: string | undefined): string | undefined {
+  if (!raw) return undefined
+  const lower = raw.trim().toLowerCase()
+  if (lower === "action") return "Action"
+  if (lower === "bonus-action" || lower === "bonus action") return "Bonus Action"
+  if (lower === "reaction") return "Reaction"
+  const timed = /^(\d+)\s*(minute|minutes|hour|hours)$/i.exec(lower)
+  if (timed) {
+    const unit = timed[2].charAt(0).toUpperCase() + timed[2].slice(1).toLowerCase()
+    return `${timed[1]} ${unit}`
+  }
+  return raw.charAt(0).toUpperCase() + raw.slice(1)
+}
+
+function formatFreeCastTag(character: Character, spellName: string): string {
+  const res = character.getResource(freeCastResource(spellName))
+  if (!res) return "1/Long Rest"
+  const cadence =
+    res.recharge === "shortRest"
+      ? "Short Rest"
+      : res.recharge === "both"
+        ? "Short/Long Rest"
+        : res.recharge === "session"
+          ? "Session"
+          : "Long Rest"
+  return `${res.max}/${cadence}`
+}
+
 function buildSpellGroups(character: Character): SpellGroups | null {
   const spells = character.spells ?? []
   if (spells.length === 0) return null
   const cantrips: SpellDetail[] = []
   const prepared: SpellDetail[] = []
   const freeCast: SpellDetail[] = []
+  const charLevel = character.level ?? 1
 
   for (const sp of spells) {
     let srd:
@@ -817,6 +869,7 @@ function buildSpellGroups(character: Character): SpellGroups | null {
           material?: boolean
           material_specified?: string
           damage_roll?: string
+          casting_options?: Array<{ type: string; damage_roll: string | null }>
           concentration?: boolean
           desc?: string
         }
@@ -827,12 +880,19 @@ function buildSpellGroups(character: Character): SpellGroups | null {
       srd = undefined
     }
     const tags: string[] = []
-    if (srd?.damage_roll && srd.level === 0) tags.push(srd.damage_roll)
+    if (srd?.level === 0) {
+      const scaledCantrip = (srd.casting_options ?? [])
+        .map(o => ({ roll: o.damage_roll, at: Number(/^player_level_(\d+)$/.exec(o.type)?.[1]) }))
+        .filter(({ roll, at }) => Boolean(roll) && Number.isFinite(at) && at <= charLevel)
+        .sort((a, b) => b.at - a.at)[0]?.roll
+      const cantripDice = (scaledCantrip ?? srd.damage_roll ?? "").replace(/\s+/g, "")
+      if (cantripDice) tags.push(cantripDice)
+    }
     if (srd?.ritual) tags.push("Ritual")
     if (srd?.casting_time && /reaction/i.test(srd.casting_time)) tags.push("Reaction")
     else if (srd?.casting_time && /bonus/i.test(srd.casting_time)) tags.push("Bonus")
     if (srd?.concentration) tags.push("Conc.")
-    if (sp.free) tags.push("1/Long Rest")
+    if (sp.free) tags.push(formatFreeCastTag(character, sp.name))
 
     const label = tags.length ? `${sp.name} (${tags.join(", ")})` : sp.name
     const school = srd?.school?.name ?? ""
@@ -849,9 +909,7 @@ function buildSpellGroups(character: Character): SpellGroups | null {
       srd?.somatic ? "S" : null,
       srd?.material ? "M" : null,
     ].filter(Boolean)
-    const castingTime = srd?.casting_time
-      ? srd.casting_time.charAt(0).toUpperCase() + srd.casting_time.slice(1)
-      : undefined
+    const castingTime = formatCastingTime(srd?.casting_time)
     const duration = srd?.duration
       ? (srd.concentration ? `Concentration, ${srd.duration}` : srd.duration.charAt(0).toUpperCase() + srd.duration.slice(1))
       : undefined
@@ -917,7 +975,7 @@ function cleanSrdSummary(raw: string | undefined, maxChars = 230): string {
 
 type SrdClassDoc = {
   name?: string
-  features?: { name: string; desc?: string; gained_at?: { level: number }[] }[]
+  features?: { name: string; feature_type?: string; desc?: string; gained_at?: { level: number }[] }[]
 }
 type SrdSpeciesDoc = {
   name?: string
@@ -996,8 +1054,8 @@ function buildFeatureEntries(character: Character, abilityModifiers: Record<Abil
   const seen = new Set<string>()
   const level = character.level ?? 1
 
-  const pushUnique = (name: string, tag: string, desc: string, fullDesc?: string) => {
-    const key = name.trim().toLowerCase().replace(/\s*\([^)]*\)$/, "")
+  const pushUnique = (name: string, tag: string, desc: string, fullDesc?: string, dedupeKey?: string) => {
+    const key = (dedupeKey ?? name).trim().toLowerCase()
     if (seen.has(key)) return
     seen.add(key)
     entries.push({ name, tag, desc, ...(fullDesc && fullDesc !== desc ? { fullDesc } : {}) })
@@ -1011,6 +1069,7 @@ function buildFeatureEntries(character: Character, abilityModifiers: Record<Abil
     ...(subDoc?.features ?? []).map(f => ({ feature: f, sourceLabel: `${character.subclass ?? "Subclass"}` })),
   ]
   for (const { feature, sourceLabel } of classFeatures) {
+    if (feature.feature_type === "CLASS_TABLE_DATA" || feature.feature_type === "CORE_TRAITS_TABLE") continue
     const gainedLevels = (feature.gained_at ?? []).map(g => g.level).filter(n => Number.isFinite(n))
     const firstLevel = gainedLevels.length ? Math.min(...gainedLevels) : 99
     if (firstLevel > level) continue
@@ -1022,34 +1081,38 @@ function buildFeatureEntries(character: Character, abilityModifiers: Record<Abil
     let displayName = feature.name
     let desc = cleanSrdSummary(feature.desc, 240)
     let fullDesc = cleanSrdSummary(feature.desc, 750)
+    let dedupeKey: string | undefined
     if (lower === "sneak attack") {
       const dice = `${Math.ceil(level / 2)}d6`
       displayName = `Sneak Attack (${dice})`
+      dedupeKey = "sneak attack"
       desc = `Once per turn, deal an extra ${dice} damage with a Finesse or Ranged weapon when you have Advantage or an ally is within 5 ft of the target.`
-    } else if (lower === "spellcasting") {
+    } else if (lower === "spellcasting" || lower === "pact magic") {
       const castAb = CASTING_ABILITY_BY_CLASS[(character.characterClass ?? "").trim().toLowerCase()]
       if (castAb) {
         const atk = abilityModifiers[castAb] + character.proficiencyBonus
         const dc = 8 + atk
-        displayName = `Spellcasting (${castAb.toUpperCase()})`
+        displayName = `${feature.name} (${castAb.toUpperCase()})`
+        dedupeKey = lower
         const slotSummary = (character.resources ?? [])
           .filter(r => /spell slot/i.test(r.name))
           .map(r => `${r.max} ${r.name.replace(/spell slots\s*/i, "").replace(/[()]/g, "").trim()} slots`)
           .join(", ")
-        desc = `Spell Attack ${fmtSigned(atk)} · Save DC ${dc}${slotSummary ? ` · ${slotSummary} (Long Rest)` : ""}.`
+        const restLabel = lower === "pact magic" ? "Short/Long Rest" : "Long Rest"
+        desc = `Spell Attack ${fmtSigned(atk)} · Save DC ${dc}${slotSummary ? ` · ${slotSummary} (${restLabel})` : ""}.`
         fullDesc = `${desc} ${cleanSrdSummary(feature.desc, 480)}`.trim()
       }
     }
-    pushUnique(displayName, `${sourceLabel} ${firstLevel}`, desc, fullDesc)
+    pushUnique(displayName, `${sourceLabel} ${firstLevel}`, desc, fullDesc, dedupeKey)
   }
 
   // 2. Origin Feat & Feats (with 2024 SRD benefit descriptions)
-  const freeSpells = (character.spells ?? []).filter(sp => sp.free).map(sp => sp.name)
+  const freeFeatSpells = (character.spells ?? []).filter(sp => sp.free && sp.source !== "species").map(sp => sp.name)
   const addFeat = (featName: string, tag: string) => {
     let desc = lookupFeatDesc(featName, 260)
     let fullDesc = lookupFeatDesc(featName, 750)
-    if (/^magic initiate/i.test(featName) && freeSpells.length) {
-      const lead = `Free 1/Long Rest cast of ${freeSpells.join(", ")} without spending a spell slot.`
+    if (/^magic initiate/i.test(featName) && freeFeatSpells.length) {
+      const lead = `Free 1/Long Rest cast of ${freeFeatSpells.join(", ")} without spending a spell slot.`
       desc = cleanSrdSummary(`${lead} ${desc}`, 250)
       fullDesc = `${lead} ${fullDesc}`.trim()
     }
@@ -1108,10 +1171,8 @@ function buildFeatureEntries(character: Character, abilityModifiers: Record<Abil
 }
 
 function buildACNote(character: Character, dexMod: number): string {
-  const armor = (character.inventory ?? []).find(
-    it => it.equipped && (it.slot === "armor" || /\b(armor|mail|shirt|plate|breastplate|hide|leather|padded)\b/i.test(it.name)),
-  )
-  const shield = (character.inventory ?? []).find(it => it.equipped && (it.slot === "shield" || /\bshield\b/i.test(it.name)))
+  const armor = (character.inventory ?? []).find(it => it.equipped && inferEquipSlot(it) === "armor")
+  const shield = (character.inventory ?? []).find(it => it.equipped && inferEquipSlot(it) === "shield")
   const parts: string[] = []
   if (armor) {
     parts.push(armor.name)
@@ -1120,8 +1181,11 @@ function buildACNote(character: Character, dexMod: number): string {
   } else {
     parts.push(`Unarmored (Base AC ${character.ac})`)
   }
-  if (shield) parts.push(`${shield.name} (+2)`)
-  const extraBonus = character.effectiveAC() - character.ac - (shield?.acBonus ?? 0)
+  const shieldMagic = shield?.acBonus ?? 0
+  if (shield) {
+    parts.push(shieldMagic ? `${shield.name} (+${2 + shieldMagic})` : `${shield.name} (+2)`)
+  }
+  const extraBonus = character.effectiveAC() - character.ac - shieldMagic
   if (extraBonus !== 0) parts.push(`Bonuses ${fmtSigned(extraBonus)} AC`)
   return parts.join(" · ")
 }
@@ -1141,7 +1205,13 @@ export function computePartySheetHash(): string {
     return h.digest("hex").slice(0, 16)
   }
 
-  const campaignFile = path.join(dataDir, "campaigns", `${slugifyCampaign(activeName)}.json`)
+  let campaignFile: string
+  try {
+    campaignFile = path.join(dataDir, "campaigns", `${slugifyCampaign(activeName)}.json`)
+  } catch {
+    h.update("|camp-invalid:").update(activeName)
+    return h.digest("hex").slice(0, 16)
+  }
   h.update("|camp:").update(activeName).update(":").update(statToken(campaignFile))
   h.update("|enc:").update(statToken(encounterSnapshotFile(activeName)))
 
@@ -1230,7 +1300,7 @@ function buildPartyCharacter(
   } catch {
     hitDieSize = 8
   }
-  const level = character.level ?? 1
+  const level = Math.min(20, Math.max(1, Math.trunc(character.level ?? 1)))
   const hitDie = `${level}d${hitDieSize}`
   const acNote = buildACNote(character, abilityModifiers.dex)
 
@@ -1251,6 +1321,14 @@ function buildPartyCharacter(
           .slice(0, 12)
       : null
 
+  // Prefer equipped copies when duplicate item names exist so tooltips don't mislabel an equipped item as Carried.
+  const itemTooltips: Record<string, TooltipInfo> = {}
+  for (const it of character.inventory ?? []) {
+    if (!itemTooltips[it.name] || it.equipped) {
+      itemTooltips[it.name] = buildItemTooltip(it)
+    }
+  }
+
   return {
     sheet,
     effectiveScores,
@@ -1263,7 +1341,7 @@ function buildPartyCharacter(
     hitDie,
     acNote,
     equipmentSlots: deriveEquipmentSlots(character),
-    itemTooltips: Object.fromEntries((character.inventory ?? []).map(it => [it.name, buildItemTooltip(it)])),
+    itemTooltips,
     weaponMasteryDetails: buildWeaponMasteryDetails(character),
     spellGroups: buildSpellGroups(character),
     features: buildFeatureEntries(character, abilityModifiers),
@@ -1372,6 +1450,7 @@ export function buildPartySheetPayload(options: { sinceHash?: string } = {}): Pa
 
 const PORTRAIT_IMAGE_EXT_RE = /\.(?:jpe?g|png|webp)$/i
 const MAX_UPLOAD_PORTRAIT_BYTES = 1_500_000
+let lastPortraitUploadTs = 0
 
 /** Loads a single character's active portrait (or a specific gallery `relativePath` inside portraits/) as a data URI for the Party Sheet MCP App. */
 export function loadCharacterPortrait(
@@ -1393,7 +1472,7 @@ export function loadCharacterPortrait(
       throw new Error(`Unsupported portrait image type: "${relativePath}".`)
     }
     const candidate = resolveSafeInside(portraitsDir, relativePath)
-    if (!candidate || !fs.existsSync(candidate)) {
+    if (!isExistingFile(candidate)) {
       throw new Error(`Portrait image "${relativePath}" not found for "${characterName}".`)
     }
     filePath = candidate
@@ -1502,22 +1581,25 @@ export function listCharacterPortraits(characterName: string): CharacterPortrait
 
   const items: PortraitGalleryItem[] = [...foundPaths]
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-    .map(rel => {
-      const full = resolveSafeInside(portraitsDir, rel)!
+    .flatMap(rel => {
+      const full = resolveSafeInside(portraitsDir, rel)
+      if (!isExistingFile(full)) return []
       const sizeBytes = fs.statSync(full).size
       const meta = classifyPortraitFile(rel, charSlug, matched?.entry)
-      return {
-        relativePath: rel,
-        label: meta.label,
-        group: meta.group,
-        variantHint: meta.variantHint,
-        ...(meta.version !== undefined ? { version: meta.version } : {}),
-        isActiveUpper: resolved.upperRel === rel,
-        isActiveFullbody: resolved.fullbodyRel === rel,
-        sizeBytes,
-        ...(meta.equipmentSnapshot ? { equipmentSnapshot: meta.equipmentSnapshot } : {}),
-        ...(meta.notes ? { notes: meta.notes } : {}),
-      }
+      return [
+        {
+          relativePath: rel,
+          label: meta.label,
+          group: meta.group,
+          variantHint: meta.variantHint,
+          ...(meta.version !== undefined ? { version: meta.version } : {}),
+          isActiveUpper: resolved.upperRel === rel,
+          isActiveFullbody: resolved.fullbodyRel === rel,
+          sizeBytes,
+          ...(meta.equipmentSnapshot ? { equipmentSnapshot: meta.equipmentSnapshot } : {}),
+          ...(meta.notes ? { notes: meta.notes } : {}),
+        },
+      ]
     })
 
   return {
@@ -1557,6 +1639,7 @@ export function setCharacterPortrait(input: SetCharacterPortraitInput): {
   manifest.characters ??= {}
   const matched = findPortraitEntry(manifest, input.characterName)
   const charKey = matched?.key ?? toKebabSlug(input.characterName)
+  if (!charKey) throw new Error(`Invalid character name for portrait: "${input.characterName}".`)
   const entry: PortraitManifestCharacter = matched?.entry ?? {
     name: input.characterName,
     activeVersion: 1,
@@ -1582,23 +1665,27 @@ export function setCharacterPortrait(input: SetCharacterPortraitInput): {
           .replace(/^-+|-+$/g, "")
           .slice(0, 28)
       : ""
-    const filename = `${input.variant}-${Date.now()}${cleanBase ? `-${cleanBase}` : ""}.${ext}`
+    lastPortraitUploadTs = Math.max(Date.now(), lastPortraitUploadTs + 1)
+    const filename = `${input.variant}-${lastPortraitUploadTs}${cleanBase ? `-${cleanBase}` : ""}.${ext}`
     const rel = `${charKey}/custom/${filename}`
     const target = resolveSafeInside(portraitsDir, rel)
     if (!target) throw new Error("Invalid portrait destination path.")
     fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.writeFileSync(target, buf)
+    atomicWriteFileSync(target, buf)
     selectedRel = rel
     if (input.variant === "upper") entry.activeUpper = rel
     else entry.activeFullbody = rel
   } else if (input.version !== undefined) {
     const vNum = input.version
+    if (!Number.isInteger(vNum) || vNum < 1) {
+      throw new Error(`Portrait version must be a positive integer, got ${vNum}.`)
+    }
     const ver = entry.versions?.find(v => v.version === vNum)
     const upperRel = ver?.upper ?? `${charKey}/v${vNum}/upper.jpg`
     const fullRel = ver?.fullbody ?? `${charKey}/v${vNum}/fullbody.jpg`
     const chosenRel = input.variant === "upper" ? upperRel : fullRel
     const target = resolveSafeInside(portraitsDir, chosenRel)
-    if (!target || !fs.existsSync(target)) {
+    if (!isExistingFile(target)) {
       throw new Error(`Portrait version v${vNum} (${input.variant}) not found for "${input.characterName}".`)
     }
     entry.activeVersion = vNum
@@ -1610,7 +1697,7 @@ export function setCharacterPortrait(input: SetCharacterPortraitInput): {
       throw new Error(`Unsupported portrait image type: "${input.relativePath}".`)
     }
     const target = resolveSafeInside(portraitsDir, input.relativePath)
-    if (!target || !fs.existsSync(target)) {
+    if (!isExistingFile(target)) {
       throw new Error(`Portrait image "${input.relativePath}" not found.`)
     }
     selectedRel = toPosixRel(portraitsDir, target)

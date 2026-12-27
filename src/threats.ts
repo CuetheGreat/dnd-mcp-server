@@ -111,8 +111,9 @@ export function advanceThreats(
     const quest = next(waiting.filter(q => shown(q) === fewest))
     if (fewest >= 2) return undefined
     campaign.updateQuest(quest.name, { signsShown: fewest + 1 })
+    const nextIdx = Math.min(Math.max(1, quest.escalationStage ?? 1), quest.escalationStages!.length - 1)
     return {
-      kind: "gathering", quest: quest.name, text: quest.escalationStages![quest.escalationStage ?? 1],
+      kind: "gathering", quest: quest.name, text: quest.escalationStages![nextIdx],
       guidance: "This hasn't happened yet: the threat is gathering. Foreshadow it -- a rumor, an omen, a sign on the road -- without moving it on.",
     }
   }
@@ -125,7 +126,7 @@ export function advanceThreats(
     campaign.addLogEntry(`Threat came to a head: ${quest.name}: ${text}`)
     return { kind: "climax", quest: quest.name, text, guidance: "The threat has run its course and acts now. Bring it to the party's door this session. When the party settles it, set it with upsert_quest status: completed (or failed); the next story thread brings what follows." }
   }
-  const stage = (quest.escalationStage ?? 1) + 1
+  const stage = Math.max(1, quest.escalationStage ?? 1) + 1
   const text = quest.escalationStages![stage - 1]
   campaign.updateQuest(quest.name, { escalationStage: stage, lastAdvanced, movedAtCheck: now, movedThisSession: true })
   campaign.addLogEntry(`Threat advanced: ${quest.name} ${stage}/${stages}: ${text}`)
@@ -136,6 +137,9 @@ export function advanceThreats(
 }
 
 function rollSuccessor(campaign: Campaign, partyLevels: number[], rng: Rng, recent: RecentPicks): ThreadResult {
+  if (partyLevels.length === 0 || partyLevels.some(l => !Number.isFinite(l) || l < 1)) {
+    throw new Error("partyLevels must contain at least one level (>= 1).")
+  }
   // Rows of the campaign's tone first, then ones no campaign used lately.
   const pickRow = (rows: Aftermath[], table: string) => uniformPick(notRecent(byMood(rows, toneMoods(campaign)), a => a.name, recent[table]), rng)
   // Only a beaten villain has fallen: a claimed MacGuffin or a settled aftermath leaves no power behind.
@@ -144,9 +148,10 @@ function rollSuccessor(campaign: Campaign, partyLevels: number[], rng: Rng, rece
     const villain = villainOf(q)
     return { quest: q, villain, name: q.villain ?? villain?.name }
   })
-  const questNames = new Set(campaign.quests.map(q => q.name))
-  const npcNames = new Set(campaign.npcs.map(n => n.name))
-  const topLevel = Math.max(...partyLevels)
+  const norm = (s: string) => s.trim().toLowerCase()
+  const questNames = new Set(campaign.quests.map(q => norm(q.name)))
+  const npcNames = new Set(campaign.npcs.map(n => norm(n.name)))
+  const topLevel = Math.max(1, Math.min(20, Math.round(Math.max(...partyLevels))))
   // A threat with no CR to read is met from where the party stands now.
   const fromHere: [number, number] = [topLevel, Math.min(20, topLevel + 4)]
   const fill = (text: string, who: string) => text.replaceAll("{villain}", who)
@@ -156,16 +161,21 @@ function rollSuccessor(campaign: Campaign, partyLevels: number[], rng: Rng, rece
   const options: Option[] = []
 
   // A villain who won (the quest failed) and hasn't had a sequel yet: their victory is the next threat, and nothing else.
-  const winners = finished.filter(q => q.status === "failed" && !campaign.quests.some(o => o !== q && o.kind === "villain" && o.villain === q.villain))
+  const resolvedVillainName = (q: Quest) => q.villain ?? villainOf(q)?.name
+  const winners = finished
+    .filter(q => q.status === "failed")
+    .map(q => ({ quest: q, who: resolvedVillainName(q) }))
+    .filter((w): w is { quest: Quest; who: string } => Boolean(w.who))
+    .filter(({ quest, who }) => !campaign.quests.some(o => o !== quest && o.kind === "villain" && norm(resolvedVillainName(o) ?? "") === norm(who)))
   const limits = campaign.linesAndVeils
-  const won = withinLimits(aftermathTables().villainWon, limits).filter(a => !questNames.has(a.name))
+  const won = withinLimits(aftermathTables().villainWon, limits).filter(a => !questNames.has(norm(a.name)))
   const villainWon = winners.length > 0 && won.length > 0
   if (villainWon) {
     options.push({
       weight: 1,
       build: () => {
         const a = pickRow(won, "villainWon")
-        const who = uniformPick(winners, rng).villain!
+        const who = uniformPick(winners, rng).who
         return {
           source: "villain_won",
           villain: who,
@@ -183,13 +193,14 @@ function rollSuccessor(campaign: Campaign, partyLevels: number[], rng: Rng, rece
 
   // A lieutenant who outlived their master picks up the stages the master never reached.
   const heirs = fallen.flatMap(({ quest, villain }) => {
-    const remaining = quest.escalationStages!.slice(quest.escalationStage ?? 1)
+    const remaining = quest.escalationStages!.slice(Math.max(1, quest.escalationStage ?? 1))
     if (!villain || remaining.length === 0) return []
+    const minionNames = new Set(villain.minions.map(norm))
     return campaign.npcs
       // end_encounter marks a fallen NPC only in lastSeen ("Defeated in the party's last encounter.").
-      .filter(n => villain.minions.includes(n.name) && !isDefeatedNPC(n))
+      .filter(n => minionNames.has(norm(n.name)) && !isDefeatedNPC(n))
       .map(n => ({ heir: n.name, villain, remaining, statBlock: n.statBlock }))
-      .filter(h => !questNames.has(`${h.heir}'s Inheritance`))
+      .filter(h => !questNames.has(norm(`${h.heir}'s Inheritance`)))
   })
   if (heirs.length > 0 && !villainWon) {
     options.push({
@@ -215,9 +226,17 @@ function rollSuccessor(campaign: Campaign, partyLevels: number[], rng: Rng, rece
   }
 
   // A new villain or calamity of the campaign's tone (any tone if none is left), unused and not far above the party.
+  const statBlockFits = (statBlock: string | undefined) => {
+    if (!statBlock) return true
+    try {
+      return (findMonster(statBlock) as { challenge_rating: number }).challenge_rating <= topLevel + 5
+    } catch {
+      return true
+    }
+  }
   const fits = (b: LoreBBEG) =>
-    !npcNames.has(b.name) && !questNames.has(findQuestHook(b.hook).name) &&
-    (b.archetype === "calamity" || !b.statBlock || (findMonster(b.statBlock) as { challenge_rating: number }).challenge_rating <= topLevel + 5)
+    !npcNames.has(norm(b.name)) && !questNames.has(norm(findQuestHook(b.hook).name)) &&
+    (b.archetype === "calamity" || statBlockFits(b.statBlock))
   const unused = listBBEGs().filter(fits)
   const villains = campaign.tone && unused.some(b => b.tone === campaign.tone) ? unused.filter(b => b.tone === campaign.tone) : unused
   if (villains.length > 0 && !villainWon) {
@@ -232,7 +251,7 @@ function rollSuccessor(campaign: Campaign, partyLevels: number[], rng: Rng, rece
   }
 
   // The victory's own fallout, named after whoever fell.
-  const fresh = withinLimits(aftermathTables().aftermath, limits).filter(a => !questNames.has(a.name))
+  const fresh = withinLimits(aftermathTables().aftermath, limits).filter(a => !questNames.has(norm(a.name)))
   if (fallen.length > 0 && fresh.length > 0 && !villainWon) {
     options.push({
       weight: 2,

@@ -175,15 +175,18 @@ export function list(): {
 } {
   migrateLegacyCampaignIfPresent()
   const active = getActiveNameRaw()
+  const activeSlug = active ? slugify(active) : null
   const { items, skipped } = readAllJson<CampaignOptions>(campaignsDir)
-  return {
-    campaigns: items.map(json => ({
+  const campaigns: { name: string; currentSummary: string; active: boolean }[] = []
+  for (const json of items) {
+    if (!json || typeof json.name !== "string" || !json.name.trim()) continue
+    campaigns.push({
       name: json.name,
       currentSummary: json.currentSummary ?? "",
-      active: json.name === active,
-    })),
-    skipped,
+      active: activeSlug !== null && slugify(json.name) === activeSlug,
+    })
   }
+  return { campaigns, skipped }
 }
 
 export function exists(): boolean {

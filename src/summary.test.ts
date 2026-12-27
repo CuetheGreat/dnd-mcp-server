@@ -1,6 +1,6 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { attackLine, checkLine, conditionsText, d20Text, damageText, deathSaveLine, encounterCheckLine, hpText, lootAllLine, oracleLine, rollText, turnLine } from "./summary.js";
+import { attackLine, checkLine, conditionsText, d20Text, damageText, deathSaveLine, encounterCheckLine, hoardLine, hpText, lootAllLine, lootLine, oracleLine, rollText, turnLine } from "./summary.js";
 import type { D20RollResult } from "./dice.js";
 
 const d20 = (over: Partial<D20RollResult> = {}): D20RollResult => ({
@@ -68,7 +68,7 @@ describe("summary lines", () => {
 });
 
 describe("oracleLine", () => {
-  const base = { roll: 44, likelihood: "very_likely" as const, yesChance: 85, answer: "yes" as const, chaos: 5, eventTriggered: false };
+  const base = { roll: 44, likelihood: "very_likely" as const, likelihoodRolled: false, yesChance: 85, answer: "yes" as const, chaos: 5, eventTriggered: false };
 
   test("the answer alone, then with an event and a price", () => {
     assert.equal(oracleLine("Is it locked?", base), 'Oracle (very likely): "Is it locked?" d100 44 → yes.');
@@ -87,6 +87,14 @@ describe("lootAllLine", () => {
     const empty = { creature: "Wolf", items: [], gp: 0 };
     assert.equal(lootAllLine([{ creature: "Goblin 1", items: [], gp: 3 }, empty], "Mira"), "Goblin 1 carried: 3 gp; Wolf carried: nothing of value → Mira");
     assert.equal(lootAllLine([empty], "Mira"), "Wolf carried: nothing of value");
+  });
+
+  test("lootLine formats sub-gold coins accurately in sp/cp without rounding 0.25 gp to 3 sp or 0.04 gp to 0 sp", () => {
+    assert.equal(lootLine({ creature: "Bandit", items: [], gp: 0.4 }), "Bandit carried: 4 sp");
+    assert.equal(lootLine({ creature: "Bandit", items: [], gp: 0.25 }), "Bandit carried: 2 sp 5 cp");
+    assert.equal(lootLine({ creature: "Bandit", items: [], gp: 0.75 }), "Bandit carried: 7 sp 5 cp");
+    assert.equal(lootLine({ creature: "Bandit", items: [], gp: 0.04 }), "Bandit carried: 4 cp");
+    assert.equal(hoardLine({ size: "", sizeRolled: false, gp: 5, valuables: [], items: [] }), ": 5 gp");
   });
 });
 

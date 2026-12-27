@@ -47,6 +47,7 @@ describe("generateMcGuffin", () => {
   test("rejects a party level outside 1-20", () => {
     assert.throws(() => generateMcGuffin(0), /between 1 and 20/)
     assert.throws(() => generateMcGuffin(21), /between 1 and 20/)
+    assert.throws(() => generateMcGuffin(Number.NaN), /between 1 and 20/)
   })
 
   test("the same rolls give the same MacGuffin", () => {
@@ -109,7 +110,10 @@ describe("generateMcGuffin", () => {
   test("a campaign tone keeps every mood-tagged pick inside its moods", () => {
     const moods = new Set(t.moodsByTone["cosmic-horror"])
     for (const m of many(9, 200, { tone: "cosmic-horror" })) {
-      if (m.object.source === "table") assert.ok(moods.has(t.forms.find(f => f.form === m.object.form)!.mood))
+      if (m.object.source === "table") {
+        const form = m.object.form
+        assert.ok(moods.has(t.forms.find(f => f.form === form)!.mood))
+      }
       for (const s of m.seekers) assert.ok(moods.has(t.seekers.find(r => r.name === s.name)!.mood))
       assert.ok(moods.has(t.twists.find(w => w.name === m.twist.name)!.mood))
       assert.ok(moods.has(t.powerDomains.find(d => d.domain === m.power.domain)!.mood))
@@ -447,5 +451,13 @@ describe("seekers cast from a calamity's campaign", () => {
     }
     assert.ok(!cast.has(calamity), `${calamity} was cast as a seeker`)
     assert.ok(cast.has("Greedy Foreman"))
+  })
+
+  test("mcguffinArc handles fewer than 2 seekers cleanly without producing 'undefined' in stages", () => {
+    const base = generateMcGuffin(5, {}, seeded(3))
+    const singleSeeker: McGuffin = { ...base, seekers: base.seekers.slice(0, 1) }
+    const arc = mcguffinArc(singleSeeker, "The Lone Relic")
+    assert.equal(arc.quest.escalationStages?.length, 2)
+    assert.ok(arc.quest.escalationStages!.every(s => !s.includes("undefined")))
   })
 })

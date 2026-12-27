@@ -356,6 +356,14 @@ describe("partySheet service", () => {
     assert.match(uploaded.selectedPath, /^lassie-test\/custom\/fullbody-\d+-new-cloak-pose\.png$/)
     assert.equal(uploaded.activeUpper, "lassie-test/reference/face_ref.jpg")
     assert.equal(uploaded.activeFullbody, uploaded.selectedPath)
+    // Rapid second upload in the same millisecond stays append-only with a distinct filename
+    const uploaded2 = setCharacterPortrait({
+      characterName: TEST_CHAR,
+      variant: "fullbody",
+      uploadDataUri: `data:image/png;base64,${uploadedPng.toString("base64")}`,
+      fileName: "New Cloak Pose.png",
+    })
+    assert.notEqual(uploaded2.selectedPath, uploaded.selectedPath)
     // Original v1 files remain intact
     assert.deepEqual(fs.readFileSync(path.join(v1Dir, "upper.jpg")), v1UpperBytes)
     assert.deepEqual(fs.readFileSync(path.join(v1Dir, "fullbody.jpg")), v1FullBytes)
@@ -403,5 +411,87 @@ describe("partySheet service", () => {
     assert.equal(payload.campaign?.activeEffects?.[0].name, "Silent Tread")
     assert.equal(payload.campaign?.factions?.[0].name, "River Guild")
     assert.equal(payload.campaign?.factions?.[0].rank, "Known Ally")
+  })
+
+  test("partySheet formats magic shields, scaled cantrips, casting times, Warlock Pact Magic, duplicate feats, and non-traversal '..' filenames", () => {
+    const warlock = new Character({
+      name: TEST_CHAR,
+      characterClass: "Warlock",
+      level: 5,
+      abilityScores: { str: 10, dex: 14, con: 14, int: 10, wis: 10, cha: 18 },
+      maxHP: 38,
+      ac: 14,
+      proficiencyBonus: 3,
+      backgroundFeat: "Magic Initiate (Cleric)",
+      feats: ["Magic Initiate (Wizard)"],
+      inventory: [
+        { name: "Leather Boots", equipped: true, slot: "accessory" },
+        { name: "Shield (+2)", equipped: true, slot: "shield", acBonus: 2 },
+      ],
+      spells: [
+        { name: "Fire Bolt", source: "class" },
+        { name: "Misty Step", source: "class" },
+        { name: "Hellish Rebuke", source: "species", free: true },
+      ],
+      resources: [
+        { name: "Spell slots (level 3)", current: 2, max: 2, recharge: "both" },
+        { name: "Free cast: Hellish Rebuke", current: 2, max: 2, recharge: "shortRest" },
+      ],
+    })
+    saveCharacter(warlock)
+    saveCampaign(new Campaign({ name: TEST_CAMPAIGN, partyMembers: [TEST_CHAR] }))
+
+    const payload = buildPartySheetPayload()
+    const member = payload.party![0]
+    // Leather Boots accessory must NOT be treated as Armor, and Shield (+2) displays total +4 bonus
+    assert.doesNotMatch(member.acNote, /Leather Boots/)
+    assert.match(member.acNote, /Shield \(\+2\) \(\+4\)/)
+    // Level 5 cantrip scales to 2d10, Bonus-action formats cleanly, free cast reads resource cadence
+    assert.equal(member.spellGroups?.cantrips[0]?.label, "Fire Bolt (2d10)")
+    assert.equal(member.spellGroups?.prepared[0]?.castingTime, "Bonus Action")
+    assert.equal(member.spellGroups?.freeCast[0]?.label, "Hellish Rebuke (Reaction, 2/Short Rest)")
+    // Warlock gets Pact Magic summary with Spell Attack / DC
+    const pact = member.features.find(f => f.name === "Pact Magic (CHA)")
+    assert.ok(pact, "expected Warlock Pact Magic feature summary")
+    assert.match(pact.desc, /Spell Attack \+7 · Save DC 15/)
+    // Both distinct Magic Initiate feats survive deduplication; species Hellish Rebuke isn't attributed to Magic Initiate
+    const miFeats = member.features.filter(f => f.name.startsWith("Magic Initiate"))
+    assert.equal(miFeats.length, 2)
+    assert.doesNotMatch(miFeats[0].desc, /Hellish Rebuke/)
+
+    // Non-traversal filename starting with '..' inside character folder is allowed, and invalid version rejected
+    const customDir = path.join(tmpCampaignsDir, "the-fens-test", "portraits", "lassie-test", "custom")
+    fs.mkdirSync(customDir, { recursive: true })
+    fs.writeFileSync(path.join(customDir, "..moody.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+    const res = loadCharacterPortrait(TEST_CHAR, "upper", "lassie-test/custom/..moody.jpg")
+    assert.equal(res.mimeType, "image/jpeg")
+    assert.throws(() => setCharacterPortrait({ characterName: TEST_CHAR, variant: "upper", version: 0 }), /positive integer/)
+  })
+
+  test("campaignsAssetsRoot follows symlinks/Windows junctions on dataDir to locate sibling campaigns/", async () => {
+    const { execFileSync } = await import("node:child_process")
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-mcp-junction-"))
+    try {
+      const realRoot = path.join(workspace, "real-dnd")
+      const realSave = path.join(realRoot, "save-data")
+      const realCampaigns = path.join(realRoot, "campaigns")
+      const linkParent = path.join(workspace, "repo-copy")
+      const linkedData = path.join(linkParent, "data")
+      fs.mkdirSync(realSave, { recursive: true })
+      fs.mkdirSync(realCampaigns, { recursive: true })
+      fs.mkdirSync(linkParent, { recursive: true })
+      fs.symlinkSync(realSave, linkedData, process.platform === "win32" ? "junction" : "dir")
+
+      const env: NodeJS.ProcessEnv = { ...process.env, DND_MCP_DATA_DIR: linkedData }
+      delete env.DND_MCP_CAMPAIGNS_DIR
+      const out = execFileSync(
+        process.execPath,
+        ["--import", "tsx", "-e", 'import("./src/partySheet.ts").then(m => console.log(m.campaignsAssetsRoot()))'],
+        { cwd: process.cwd(), env, encoding: "utf8" },
+      ).trim()
+      assert.equal(fs.realpathSync(out), fs.realpathSync(realCampaigns))
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+    }
   })
 })

@@ -775,3 +775,98 @@ describe("combatant name suggestions", () => {
     assert.throws(() => encounter.applyDamage("Goblin Archr", 3), /Did you mean "Goblin Archer"\?/);
   });
 });
+
+describe("Round 1 encounter hardening & rules regressions", () => {
+  test("rejects empty names, NaN/Infinity stats, and negative XP in constructor and mutators", () => {
+    assert.throws(() => new Encounter([makeCombatant({ name: "   " })]), /name can't be empty/);
+    assert.throws(() => new Encounter([makeCombatant({ maxHp: Number.NaN })]), /maxHp must be positive/);
+    assert.throws(() => new Encounter([makeCombatant({ hp: Number.NaN })]), /hp/);
+    assert.throws(() => new Encounter([makeCombatant({ ac: Number.NaN })]), /ac must be positive/);
+    assert.throws(() => new Encounter([makeCombatant({ initiative: Number.POSITIVE_INFINITY })]), /initiative must be finite/);
+    assert.throws(() => new Encounter([makeCombatant({ xp: -10 })]), /xp can't be negative/);
+
+    const e = new Encounter([makeCombatant({ name: "A" })]);
+    assert.throws(() => e.applyDamage("A", Number.NaN), /Damage/);
+    assert.throws(() => e.heal("A", Number.NaN), /Healing/);
+    assert.throws(() => e.setHp("A", Number.NaN), /finite/);
+    assert.equal(e.adjustMenace(Number.NaN), 0);
+    assert.deepEqual(e.upcomingTurns(Number.POSITIVE_INFINITY), []);
+    assert.deepEqual(e.upcomingTurns(-3), []);
+  });
+
+  test("fromJSON sanitizes corrupted turnIndex, round, and version", () => {
+    const e = Encounter.fromJSON({
+      combatants: [makeCombatant({ name: "A", initiative: 15 }), makeCombatant({ name: "B", initiative: 10 })],
+      turnIndex: -5,
+      round: 0,
+      version: -1,
+    });
+    assert.equal(e.turnIndex, 0);
+    assert.equal(e.round, 1);
+    assert.equal(e.version, 0);
+    assert.equal(e.getCurrentTurn().name, "A");
+  });
+
+  test("ad-hoc combatant at Exhaustion 6 is dead (skipped in turns, ends combat, awards XP)", () => {
+    const e = new Encounter([
+      makeCombatant({ name: "Hero", initiative: 20, isPersistedCharacter: true, team: "party" }),
+      makeCombatant({ name: "Bandit", initiative: 10, hp: 11, maxHp: 11, xp: 25, team: "enemies" }),
+    ]);
+    e.addCondition("Bandit", "Exhaustion", { level: 6 });
+    assert.equal(e.isCombatOver(), true);
+    assert.equal(e.totalXPEarned(), 25);
+    assert.equal(e.nextTurn().name, "Hero");
+  });
+
+  test("team comparisons in enemyFilter and isCombatOver are case-insensitive", () => {
+    const e = new Encounter([
+      makeCombatant({ name: "Hero", isPersistedCharacter: true, team: "Party" }),
+      makeCombatant({ name: "Ally", hp: 0, xp: 50, team: "party" }),
+      makeCombatant({ name: "Goblin", hp: 5, xp: 50, team: "Enemies" }),
+    ]);
+    assert.equal(e.totalXPEarned(), 0);
+    assert.equal(e.isCombatOver(), false);
+    e.applyDamage("Goblin", 5);
+    assert.equal(e.isCombatOver(), true);
+  });
+
+  test("suggestEncounterDifficulty rejects empty partyLevels and invalid monster XPs", () => {
+    assert.throws(() => suggestEncounterDifficulty([], [50]), /at least one party member level/);
+    assert.throws(() => suggestEncounterDifficulty([3], [-50]), /non-negative finite/);
+    assert.throws(() => suggestEncounterDifficulty([3], [Number.NaN]), /non-negative finite/);
+  });
+
+  test("enemyFilter treats non-persisted team 'party' allies as allied even when persisted PCs have undefined team", () => {
+    const e = new Encounter([
+      makeCombatant({ name: "Hero", isPersistedCharacter: true }), // team: undefined
+      makeCombatant({ name: "Hireling", hp: 0, xp: 50, team: "Party" }),
+      makeCombatant({ name: "Villain", isPersistedCharacter: true, hp: 0, xp: 200, team: "party" }),
+      makeCombatant({ name: "Goblin", hp: 0, xp: 50, team: "enemies" }),
+    ]);
+    const isParty = (c: { name: string }) => c.name === "Hero";
+    const isEnemy = e.enemyFilter(isParty);
+    assert.equal(isEnemy(e.combatantNamed("Hero")), false);
+    assert.equal(isEnemy(e.combatantNamed("Hireling")), false);
+    // Saved-sheet villain outside partyMembers is NEVER treated as party-allied via the fallback
+    assert.equal(isEnemy(e.combatantNamed("Villain")), true);
+    assert.equal(isEnemy(e.combatantNamed("Goblin")), true);
+    assert.equal(e.totalXPEarned(isParty), 250);
+  });
+
+  test("setHp clamps to [0, maxHp] so snapshots always round-trip, recordEvent bumps version, and Exhaustion-6 bodies can be looted", () => {
+    const e = new Encounter([
+      makeCombatant({ name: "Hero", hp: 10, maxHp: 10, isPersistedCharacter: true, team: "party" }),
+      makeCombatant({ name: "Bandit", hp: 7, maxHp: 7, team: "enemies" }),
+    ]);
+    e.setHp("Bandit", 99);
+    assert.equal(e.combatantNamed("Bandit").hp, 7);
+    assert.doesNotThrow(() => Encounter.fromJSON(e.toJSON()));
+
+    const vBefore = e.version;
+    e.recordEvent({ actor: "Hero", kind: "attack", summary: "missed Bandit" });
+    assert.equal(e.version, vBefore + 1);
+
+    e.addCondition("Bandit", "exhaustion", { level: 6 });
+    assert.equal(e.markLooted("Bandit").looted, true);
+  });
+});

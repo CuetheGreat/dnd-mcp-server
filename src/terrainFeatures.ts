@@ -124,6 +124,7 @@ export function seedBattlefieldFeatures(
   occupiedPositions: OccupiedFootprint[] = [],
   dataRoot?: string,
 ): { objects: MapObject[]; features: PlacedTerrainFeature[] } {
+  if (!Number.isFinite(count) || count <= 0) return { objects: [], features: [] }
   const targetCount = Math.max(0, Math.min(6, Math.round(count)))
   if (targetCount === 0) return { objects: [], features: [] }
 
@@ -143,31 +144,30 @@ export function seedBattlefieldFeatures(
     }
   }
 
-  // Prefer interior room cells when rooms exist, otherwise all open walkable cells.
+  // Prefer interior room cells when rooms exist, otherwise all open walkable cells (deduped).
   const candidateCells: GridPosition[] = []
+  const seenCandidates = new Set<string>()
+  const addCandidate = (x: number, y: number) => {
+    const key = `${x},${y}`
+    if (seenCandidates.has(key) || blocked.has(key) || getMapCell(grid, x, y) !== 1) return
+    seenCandidates.add(key)
+    candidateCells.push({ x, y })
+  }
   if (rooms.length > 0) {
     for (const r of rooms) {
       for (let y = r.y; y < r.y + r.h; y++) {
-        for (let x = r.x; x < r.x + r.w; x++) {
-          if (getMapCell(grid, x, y) === 1 && !blocked.has(`${x},${y}`)) {
-            candidateCells.push({ x, y })
-          }
-        }
+        for (let x = r.x; x < r.x + r.w; x++) addCandidate(x, y)
       }
     }
   }
   if (candidateCells.length < 8) {
     for (let y = 1; y < grid.h - 1; y++) {
-      for (let x = 1; x < grid.w - 1; x++) {
-        if (getMapCell(grid, x, y) === 1 && !blocked.has(`${x},${y}`)) {
-          candidateCells.push({ x, y })
-        }
-      }
+      for (let x = 1; x < grid.w - 1; x++) addCandidate(x, y)
     }
   }
   if (candidateCells.length === 0 || pool.length === 0) return { objects: [], features: [] }
 
-  for (let i = 0; i < targetCount && pool.length > 0; i++) {
+  while (objects.length < targetCount && pool.length > 0) {
     const specIdx = Math.floor(rng() * pool.length)
     const spec = pool.splice(specIdx, 1)[0]
     let widthCells = spec.widthCells
@@ -194,7 +194,8 @@ export function seedBattlefieldFeatures(
     }
     if (!placedPos) continue
 
-    const id = `feat_${i + 1}`
+    const id = `feat_${objects.length + 1}`
+    const color = typeof spec.color === "string" && spec.color.trim() ? spec.color.trim() : undefined
     const obj: MapObject = {
       id,
       kind: spec.kind,
@@ -205,7 +206,7 @@ export function seedBattlefieldFeatures(
       y: placedPos.y,
       widthCells,
       heightCells,
-      ...(spec.color ? { color: spec.color } : {}),
+      ...(color ? { color } : {}),
     }
     objects.push(obj)
     features.push({

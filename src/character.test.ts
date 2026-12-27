@@ -2450,13 +2450,94 @@ describe("2-axis dynamic alignment", () => {
     for (let i = 0; i < 12; i++) {
       c.shiftAlignment({ lawDelta: -20, goodDelta: -20, reason: `Dark turn ${i}` });
     }
-    assert.equal(c.alignment?.lawChaos, -100);
-    assert.equal(c.alignment?.goodEvil, -100);
-    assert.equal(c.alignment?.history?.length, 10);
+    const clamped = c.toJSON().alignment;
+    assert.equal(clamped?.lawChaos, -100);
+    assert.equal(clamped?.goodEvil, -100);
+    assert.equal(clamped?.history?.length, 10);
 
     // Validation & JSON round-trip
     assert.throws(() => c.shiftAlignment({ reason: "No delta" }), /non-zero/);
     const reloaded = Character.fromJSON(JSON.parse(JSON.stringify(c.toJSON())));
     assert.deepEqual(reloaded.alignment, c.alignment);
+  });
+});
+
+describe("character robustness regressions", () => {
+  test("conditions canonicalize case-insensitively (including Exhaustion stacking & removal) and reject non-integer levels", () => {
+    const c = new Character({ name: "CondTest", abilityScores: baseAbilityScores, maxHP: 20, ac: 14 });
+    c.addCondition("exhaustion");
+    assert.equal(c.exhaustionLevel(), 1);
+    c.addCondition(" EXHAUSTION ", { level: 2 });
+    assert.equal(c.exhaustionLevel(), 3);
+    assert.equal(c.conditions[0].name, "Exhaustion");
+    c.removeCondition("exhaustion", { levels: 1 });
+    assert.equal(c.exhaustionLevel(), 2);
+
+    c.addCondition("poisoned");
+    assert.equal(c.hasCondition("Poisoned"), true);
+    assert.equal(c.hasCondition("POISONED"), true);
+    assert.equal(c.rollAbilityCheck("str", 10).roll.mode, "disadvantage");
+
+    assert.throws(() => c.addCondition("Exhaustion", { level: Number.NaN }), /at least 1/);
+    assert.throws(() => c.addCondition("Poisoned", { roundsRemaining: 1.5 }), /at least 1/);
+    assert.throws(() => c.removeCondition("Exhaustion", { levels: Number.NaN }), /at least 1/);
+  });
+
+  test("depleting tempHP via takeDamage clears tempHPSource and tempHPExpiry, and addTempHP validates inputs", () => {
+    const c = new Character({ name: "TempTest", abilityScores: baseAbilityScores, maxHP: 20, ac: 14 });
+    c.addTempHP(5, { source: "Armor of Agathys", expiresIn: { rest: "longRest" } });
+    c.takeDamage(5);
+    assert.equal(c.tempHP, 0);
+    assert.equal(c.tempHPSource, undefined);
+    assert.equal(c.tempHPExpiry, undefined);
+    c.addTempHP(0, { source: "Empty Grant" });
+    assert.equal(c.tempHPSource, undefined);
+    assert.throws(() => c.addTempHP(-1), /negative/);
+    assert.throws(() => c.addTempHP(5, { expiresIn: { rounds: 0 } }), /positive integer/);
+  });
+
+  test("rejects NaN/non-integer mutations on gold, resources, hit dice, items, damage, and dead short rests", () => {
+    const c = new Character({ name: "GuardTest", abilityScores: baseAbilityScores, maxHP: 20, ac: 14, gold: 10, level: 3 });
+    c.addResource("Rage", 2, "shortRest");
+    c.addItem({ name: "Torch", quantity: 3 });
+    assert.equal(c.spendGold(Number.NaN), false);
+    assert.equal(c.gold, 10);
+    assert.equal(c.useResource("Rage", Number.NaN), false);
+    assert.equal(c.useResource("Rage", 1.5), false);
+    assert.equal(c.getResource("Rage")?.current, 2);
+    assert.throws(() => c.addResource("Bad", Number.NaN, "shortRest"), /at least 1/);
+    assert.throws(() => c.takeDamage(Number.NaN), /negative/);
+    assert.throws(() => c.heal(Number.NaN), /negative/);
+    assert.throws(() => c.spendHitDice(1.5, 8), /at least 1/);
+    assert.throws(() => c.removeItem("Torch", -5), /positive integer/);
+    assert.throws(() => c.removeItem("Torch", 0), /positive integer/);
+    assert.throws(() => c.addItem({ name: "Arrow", quantity: 0 }), /positive integer/);
+    assert.equal(c.inventory.find(i => i.name === "Torch")?.quantity, 3);
+
+    // Dead character cannot shortRest
+    c.hp = 0;
+    c.deathSaveFailures = 3;
+    assert.throws(() => c.shortRest(), /dead and can't take a short rest/);
+
+    // Constructor & rollAbilityCheck finite guards
+    assert.throws(() => new Character({ name: "Bad", abilityScores: baseAbilityScores, maxHP: 10, ac: 10, tempHP: -2 }), /tempHP/);
+    assert.throws(() => new Character({ name: "Bad", abilityScores: baseAbilityScores, maxHP: 10, ac: 10, gold: Number.NaN }), /gold/);
+    assert.throws(() => new Character({ name: "Bad", abilityScores: baseAbilityScores, maxHP: 10, ac: 10, xp: -5 }), /xp/);
+    const alive = new Character({ name: "Ok", abilityScores: baseAbilityScores, maxHP: 10, ac: 10 });
+    assert.throws(() => alive.rollAbilityCheck("str", 10, { bonus: Number.NaN }), /finite/);
+  });
+
+  test("addSpell/removeSpell match case-insensitively and equipItem does not put hand on armor/shield", () => {
+    const c = new Character({ name: "SpellCase", abilityScores: baseAbilityScores, maxHP: 20, ac: 14 });
+    c.addSpell({ name: "Fireball", source: "class" }, 1);
+    c.addSpell({ name: "fireball", source: "class" }, 2);
+    assert.equal(c.spells.length, 1);
+    c.removeSpell("FIREBALL");
+    assert.equal(c.spells.length, 0);
+    assert.equal(c.resources.length, 0);
+
+    c.addItem({ name: "Shield", slot: "shield" });
+    c.equipItem("Shield", { hand: "off" });
+    assert.equal(c.inventory[0].hand, undefined);
   });
 });

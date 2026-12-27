@@ -272,7 +272,8 @@ export function decodeHarptosDate(year: number, dayOfYear: number): {
   season: HarptosSeason
 } {
   const maxDay = daysInHarptosYear(year)
-  const clamped = Math.min(maxDay, Math.max(1, Math.round(dayOfYear)))
+  const safeDay = Number.isFinite(dayOfYear) ? dayOfYear : 1
+  const clamped = Math.min(maxDay, Math.max(1, Math.round(safeDay)))
   const leap = isShieldmeetYear(year)
   let remaining = clamped
   for (const seg of YEAR_LAYOUT) {
@@ -449,6 +450,9 @@ export function advanceWorldClock(clock: WorldClock, input: AdvanceWorldClockInp
 
   let elapsedMinutes: number
   if (input.until !== undefined) {
+    if (!(input.until in TARGET_HOUR)) {
+      throw new Error(`Unknown until target "${String(input.until)}". Valid targets: ${ADVANCE_UNTIL_TARGETS.join(", ")}.`)
+    }
     const targetMinutes = TARGET_HOUR[input.until] * 60
     const currentMinutes = clock.hour * 60 + clock.minute
     elapsedMinutes = targetMinutes > currentMinutes
@@ -476,7 +480,7 @@ export function advanceWorldClock(clock: WorldClock, input: AdvanceWorldClockInp
   let dayOfYear = clock.dayOfYear
   const crossedFestivals: string[] = []
 
-  // Step day-by-day to collect crossed festivals cleanly; for huge multi-decade jumps, align to day 1 first then skip whole years.
+  // Step day-by-day to collect crossed festivals cleanly; for huge multi-decade jumps, align to day 1 and skip 4-year cycles (1461 days) in O(1).
   let remainingDays = daysPassed
   if (remainingDays > 3660) {
     const toNextYear = daysInHarptosYear(year) - dayOfYear + 1
@@ -484,6 +488,11 @@ export function advanceWorldClock(clock: WorldClock, input: AdvanceWorldClockInp
       remainingDays -= toNextYear
       year += 1
       dayOfYear = 1
+    }
+    const fourYearCycles = Math.floor(remainingDays / 1461)
+    if (fourYearCycles > 0) {
+      year += fourYearCycles * 4
+      remainingDays -= fourYearCycles * 1461
     }
     while (remainingDays >= daysInHarptosYear(year)) {
       remainingDays -= daysInHarptosYear(year)

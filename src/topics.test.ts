@@ -18,7 +18,7 @@ describe("content topics", () => {
   test("entries naming a topic by id or label become topics; the rest stay free text", () => {
     assert.equal(topicNamed("Harm to children"), "harm-to-children");
     assert.equal(topicNamed(" SPIDERS "), "spiders");
-    assert.deepEqual(splitTopics(["harm_to_children", "no clowns", "Spiders"]), { topics: ["harm-to-children", "spiders"], free: ["no clowns"] });
+    assert.deepEqual(splitTopics(["harm_to_children", "no clowns", "Spiders", "", "   "]), { topics: ["harm-to-children", "spiders"], free: ["no clowns"] });
   });
 
   test("1,000 rolls with a line never return a row tagged with it; as a veil, those rows come back offscreen", () => {

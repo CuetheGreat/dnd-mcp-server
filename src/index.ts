@@ -87,14 +87,18 @@ import {
   ORACLE_ODDS,
 } from "./dice.js"
 import { askOracle, oracleCandidates, rollStorySpark, rollWhatNoticed } from "./oracle.js"
-import { Encounter, suggestEncounterDifficulty } from "./encounter.js"
+import { Encounter, isCombatantDead, suggestEncounterDifficulty } from "./encounter.js"
+import { tokenCenter } from "./map/geometry.js"
 import {
   applyDamage,
+  applyEncounterDamage,
   castSpell,
   changeCondition,
   checkFightCombatants,
+  combatantWoundState,
   endEncounterNotes,
   healTarget,
+  isPartySide,
   lootAllCombatants,
   assertOwnTurn,
   attackOnTurn,
@@ -177,6 +181,8 @@ function activeDamageCapPercent(): number | undefined {
   return campaignExists() ? loadCampaign().soloRules?.damageCapPercent : undefined
 }
 
+/** Normalizes a name for case- and internal-whitespace-insensitive matching (mirrors campaign.ts indexNamed). */
+const normName = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ")
 /** Active campaign's partyMembers roster, or undefined when no campaign is active. */
 function activePartyMembers(): string[] | undefined {
   return campaignExists() ? loadCampaign().partyMembers : undefined
@@ -444,9 +450,13 @@ const jsonContents = (uri: URL, data: unknown) => ({ contents: [{ uri: uri.href,
  * are path-only and options come from the URI's own query (see queryInt).
  */
 const templateVar = (value: string | string[] | undefined) => decodeURIComponent(String(Array.isArray(value) ? value[0] : value ?? "").split("?")[0])
-const queryInt = (uri: URL, key: string) => {
+const queryInt = (uri: URL, key: string, min = 0) => {
   const value = uri.searchParams.get(key)
-  return value === null ? undefined : Number.parseInt(value, 10)
+  if (value === null) return undefined
+  if (!/^\d+$/.test(value)) throw new Error(`Query parameter "${key}" must be a non-negative integer, got "${value}".`)
+  const parsed = Number.parseInt(value, 10)
+  if (parsed < min) throw new Error(`Query parameter "${key}" must be at least ${min}, got ${parsed}.`)
+  return parsed
 }
 const oneOf = <T extends string>(value: string, allowed: readonly T[], what: string): T => {
   if (!(allowed as readonly string[]).includes(value)) throw new Error(`Unknown ${what} "${value}". One of: ${allowed.join(", ")}.`)
@@ -483,8 +493,8 @@ server.registerResource("campaign-log", new ResourceTemplate("dnd://campaign/cur
 }, async (uri, { count }) => {
   const log = loadCampaign().log
   const wanted = templateVar(count)
+  if (wanted !== "all" && !/^\d+$/.test(wanted)) throw new Error(`Log count must be a non-negative integer or "all", got "${wanted}".`)
   const n = wanted === "all" ? log.length : Number.parseInt(wanted, 10)
-  if (!Number.isInteger(n) || n < 0) throw new Error(`Log count must be a number or "all", got "${wanted}".`)
   return jsonContents(uri, { entries: n === 0 ? [] : log.slice(-n), total: log.length })
 })
 
@@ -522,7 +532,7 @@ server.registerResource("character", new ResourceTemplate("dnd://character/{name
   title: "Character sheet",
   description: "One saved character's full sheet with computed status (effective AC, speed, conditions).",
   mimeType: JSON_MIME,
-}, async (uri, { name }) => jsonContents(uri, characterView(loadOrThrow(templateVar(name)))))
+}, async (uri, { name }) => jsonContents(uri, characterView(loadOrThrow(templateVar(name)), { withPrivatePersona: false })))
 
 server.registerResource("encounter", "dnd://encounter/current", {
   title: "Current encounter",
@@ -543,7 +553,7 @@ server.registerResource("srd-list", new ResourceTemplate("dnd://srd/{ruleset}/{c
   description: "Names in one SRD category, homebrew included. Paged: ?offset=N&limit=N (limit up to 500, default 100).",
   mimeType: JSON_MIME,
 }, async (uri, { ruleset, category }) =>
-  jsonContents(uri, srdList(oneOf(templateVar(category), SRD_CATEGORIES, "SRD category"), oneOf(templateVar(ruleset), RULESETS, "ruleset"), Math.min(queryInt(uri, "limit") ?? 100, 500), queryInt(uri, "offset") ?? 0)))
+  jsonContents(uri, srdList(oneOf(templateVar(category), SRD_CATEGORIES, "SRD category"), oneOf(templateVar(ruleset), RULESETS, "ruleset"), Math.min(queryInt(uri, "limit", 1) ?? 100, 500), queryInt(uri, "offset", 0) ?? 0)))
 
 server.registerResource("srd-entry", new ResourceTemplate("dnd://srd/{ruleset}/{category}/{name}", {
   list: undefined,
@@ -563,7 +573,7 @@ server.registerResource("lore-list", new ResourceTemplate("dnd://lore/{kind}", {
   description: "Names and one-line summaries in one part of the lore library. Paged: ?offset=N&limit=N (limit up to 100, default 20).",
   mimeType: JSON_MIME,
 }, async (uri, { kind }) =>
-  jsonContents(uri, loreList(oneOf(templateVar(kind), LORE_KINDS, "lore kind"), Math.min(queryInt(uri, "limit") ?? 20, 100), queryInt(uri, "offset") ?? 0)))
+  jsonContents(uri, loreList(oneOf(templateVar(kind), LORE_KINDS, "lore kind"), Math.min(queryInt(uri, "limit", 1) ?? 20, 100), queryInt(uri, "offset", 0) ?? 0)))
 
 server.registerResource("lore-entry", new ResourceTemplate("dnd://lore/{kind}/{name}", {
   list: undefined,
@@ -641,6 +651,20 @@ async function askSeedChoice(choices: SeedPreview[]): Promise<SeedPreview | null
 // Scoped to this stdio connection; these tools never mutate saved game state.
 const companionDispatch = new CompanionDispatchSession()
 
+/** Gemini-compatible boolean flag that rejects `false` at runtime without emitting JSON Schema `const: true`. */
+const trueFlag = (description?: string) => {
+  const schema = z.boolean().refine(v => v === true, "Pass true to enable this flag, or omit it.").optional()
+  return description ? schema.describe(description) : schema
+}
+
+/** Gemini-compatible positive float schema (emits `minimum: 0` rather than `exclusiveMinimum: 0`). */
+const positiveNumber = (max: number, description: string) =>
+  z.number().finite().min(0).max(max).refine(n => n > 0, "Must be greater than 0.").describe(description)
+
+/** Gemini-compatible chaos nudge (-1 or +1) without emitting a non-string JSON Schema `enum`. */
+const chaosDeltaSchema = (description: string) =>
+  z.number().int().min(-1).max(1).refine(n => n === -1 || n === 1, "chaosDelta must be -1 or 1.").optional().describe(description)
+
 server.registerTool("conversation_begin", {
   title: "Plan the next conversational scene",
   description: "Begin one short response to the player's latest message. Select up to two relevantCompanions in supplied relevance order; addressedTo takes precedence. Empty relevance means silence. Rules questions and unresolved player actions select none. Combat selects only the active encounter's current actor. recentExchange must contain only public lines all selected companions heard. Replaces the prior scene and invalidates outstanding dispatch. Use delivery:dm only after the player chose direct-DM fallback, with fallbackConfirmed:true. Do not begin another scene to bypass the speaking budget before player input (except replanning after resolving their action). Pass scene and task (and visibleTargets) to get the first speaker's dispatch packet in the same call, as companion_dispatch_prepare returns it.",
@@ -665,7 +689,7 @@ server.registerTool("conversation_record_line", {
 
 server.registerTool("conversation_render", {
   title: "Render the scene and return control to the player",
-  description: "Render ordered narration (clean prose, no DM prefix), accepted companion lines, optional rules, an optional final prompt, and any mechanics blocks (automatically placed at the bottom in a subtle styled blockquote footer below `---`, with 🎲 for rolls and 🗝️ for revealed secrets; omit Harptos timestamps). Companion blocks reference a speaker; their accepted dialogue is inserted unchanged, never private intent/rationale. Include every nonempty accepted line once, in order. Mechanics text MUST reflect actual tool results; sourceTool is host-reported provenance, not independent verification. Use second-person narration without inventing player choices. A natural pause needs no prompt, and never use a closing line or prompt block to hand the player an A-or-B choice menu. Display the markdown, then stop for the player's message. Closes the scene.",
+  description: "Render ordered narration (clean prose, no DM prefix), accepted companion lines, optional rules, an optional final prompt, and any mechanics blocks (placed inline as subtle styled blockquotes directly beneath the story beat they resolved, with 🎲 for rolls and 🗝️ for revealed secrets; Harptos timestamps are omitted). Companion blocks reference a speaker; their accepted dialogue is inserted unchanged, never private intent/rationale. Include every nonempty accepted line once, in order. Mechanics text MUST reflect actual tool results; sourceTool is host-reported provenance, not independent verification. Use second-person narration without inventing player choices. A natural pause needs no prompt, and never use a closing line or prompt block to hand the player an A-or-B choice menu. Display the markdown, then stop for the player's message. Closes the scene.",
   inputSchema: z.object({ turnId: z.string().uuid(), blocks: z.array(sceneBlockSchema).min(1).max(12) }).strict(),
 }, async ({ turnId, blocks }) => json(companionDispatch.renderConversation(turnId, blocks)))
 
@@ -697,7 +721,7 @@ server.registerTool("companion_dispatch_complete", {
   inputSchema: z.object({
     requestId: z.string().uuid(), response: z.unknown().optional(),
     failure: z.string().trim().min(1).optional(),
-    render: z.literal(true).optional().describe("Also render the scene (as conversation_render) when the reply is accepted and no other speaker is left"),
+    render: trueFlag("Also render the scene (as conversation_render) when the reply is accepted and no other speaker is left"),
     blocks: z.array(sceneBlockSchema).min(1).max(12).optional().describe("With render: the scene blocks, as conversation_render takes them"),
   }).strict(),
 }, async ({ requestId, response, failure, render, blocks }) => {
@@ -872,18 +896,17 @@ const abilitySchema = z
   .enum(["str", "dex", "con", "int", "wis", "cha"])
   .describe("Which ability score to use")
 
-const abilityIncreaseSchema = z
-  .object({
-    str: z.number().int().optional(),
-    dex: z.number().int().optional(),
-    con: z.number().int().optional(),
-    int: z.number().int().optional(),
-    wis: z.number().int().optional(),
-    cha: z.number().int().optional(),
-  })
-  .describe(
-    "The chosen split of the background's ability score increase, e.g. { int: 2, wis: 1 } or { int: 1, wis: 1, cha: 1 } -- must total +3 across abilities the background allows.",
-  )
+const makeAbilityIncreaseSchema = (description: string) =>
+  z
+    .object({
+      str: z.number().int().optional(),
+      dex: z.number().int().optional(),
+      con: z.number().int().optional(),
+      int: z.number().int().optional(),
+      wis: z.number().int().optional(),
+      cha: z.number().int().optional(),
+    })
+    .describe(description)
 
 server.registerTool(
   "create_character_from_srd",
@@ -900,7 +923,9 @@ server.registerTool(
       background: z.string().describe('SRD background name, e.g. "Acolyte"'),
       abilityScores: abilityScoresSchema
         .describe("Base ability scores, before the background's increase is applied"),
-      abilityScoreIncrease: abilityIncreaseSchema,
+      abilityScoreIncrease: makeAbilityIncreaseSchema(
+        "The chosen split of the background's ability score increase, e.g. { int: 2, wis: 1 } or { int: 1, wis: 1, cha: 1 } -- must total +3 across abilities the background allows.",
+      ),
       armor: z
         .string()
         .optional()
@@ -939,7 +964,7 @@ server.registerTool(
         .array(z.object({
           level: z.number().int().describe("A level the class grants a feat choice at (4/8/12/16, plus 6/14 for Fighter; 19)"),
           featChoice: z.string().describe('SRD 2024 feat name, e.g. "Ability Score Improvement"'),
-          abilityScoreIncrease: abilityIncreaseSchema.optional().describe("Only for Ability Score Improvement: one ability +2, or two +1"),
+          abilityScoreIncrease: makeAbilityIncreaseSchema("Only for Ability Score Improvement: one ability +2, or two +1").optional(),
           featAbilityChoice: abilitySchema.optional().describe("Which ability a half-feat's +1 goes to, when it offers a choice"),
         }).strict())
         .optional()
@@ -986,13 +1011,23 @@ server.registerTool(
       backgroundEquipmentChoice,
     })
     const character = new Character({ ...built, isPlayerCharacter })
-    const levelUps = level && level > 1 ? levelUpTo(character, level, { subclass, feats }) : []
+    const activeCamp = campaignExists() ? loadCampaign() : null
+    const maxHp = Boolean(
+      activeCamp?.soloRules?.maxHpPerLevel &&
+      (isPlayerCharacter || activeCamp.hasPartyMember(name)),
+    )
+    const levelUps = level && level > 1 ? levelUpTo(character, level, { subclass, feats, maxHp }) : []
     if (levelUps.length === 0 && (subclass || feats?.length)) throw new Error("subclass and feats need a level above 1.")
     syncSpellSlots(character)
     saveAndSync(character)
     const classFeatureProgressions = classFeatureProgressionsAtLevel(character.characterClass!, character.level ?? 1, character.subclass)
     const featuresGained = levelUps.flatMap(r => r.newLevelFeatures)
-    return json({ ...character.toJSON(), classFeatureProgressions, ...(featuresGained.length ? { featuresGained } : {}) })
+    return json({
+      ...character.toJSON(),
+      classFeatureProgressions,
+      ...(featuresGained.length ? { featuresGained } : {}),
+      ...(levelUps.length > 0 && maxHp ? { maxHpPerLevelApplied: true } : {}),
+    })
   },
 )
 
@@ -1299,7 +1334,7 @@ server.registerTool(
     const resolvedProficient =
       proficient !== undefined
         ? proficient
-        : skill !== undefined
+        : !isSavingThrow && skill !== undefined
           ? hasSkill(character.proficiencies, skill)
           : undefined
     // Expertise is a skill-check feature: never on a save, and an explicit `proficient` overrides it.
@@ -1315,7 +1350,7 @@ server.registerTool(
       requiresHearing,
     })
     return reply(
-      checkLine(`${character.name} ${skill ?? ability} ${isSavingThrow ? "save" : "check"}`, result),
+      checkLine(`${character.name} ${isSavingThrow ? ability : (skill ?? ability)} ${isSavingThrow ? "save" : "check"}`, result),
       result,
     )
   },
@@ -1397,7 +1432,6 @@ server.registerTool(
     // In a fight, a combatant's attack counts against its turn, as in encounter_attack.
     const inFight = currentEncounter?.combatants.some(c => c.name === character.name) ?? false
     const commitTurn = inFight && !dmOverride ? checkTurnCost(currentEncounter!, character.name, asReaction ? "reaction" : "attack") : undefined
-    if (inFight && dmOverride) logRuling(`${character.name} attacked outside the turn rules: ${dmOverride}`)
     if (targetName) {
       assertEncounterActive(currentEncounter)
       const targetCombatant = currentEncounter.combatantNamed(targetName)
@@ -1410,11 +1444,13 @@ server.registerTool(
     if (weapon) {
       const { line, attack, ...rest } = weaponAttack(character, weapon, targetAC, { ...options, ability, targetName, targetType })
       commitTurn?.()
+      if (inFight && dmOverride) logRuling(`${character.name} attacked outside the turn rules: ${dmOverride}`)
       return reply(line, { ...attack, ...rest })
     }
     if (!ability || !damageNotation) throw new Error('Pass weapon, or ability and damageNotation (e.g. "str", "1d8+3").')
     const result = character.attack(ability, damageNotation, targetAC, options)
     commitTurn?.()
+    if (inFight && dmOverride) logRuling(`${character.name} attacked outside the turn rules: ${dmOverride}`)
     return reply(attackLine(character.name, result, targetName), result)
   },
 )
@@ -1461,8 +1497,8 @@ server.registerTool(
     }).strict(),
   },
   async ({ name, amount }) => {
-    const { line, data } = healTarget(currentEncounter, name, amount)
-    return reply(line, data)
+    const { line, playerLine, data } = healTarget(currentEncounter, name, amount, { partyMembers: activePartyMembers() })
+    return reply(playerLine ?? line, { ...data, ...(playerLine && playerLine !== line ? { dmLine: line } : {}) })
   },
 )
 
@@ -1547,7 +1583,14 @@ server.registerTool(
     }).strict(),
   },
   async ({ name, condition, level, roundsRemaining, kind, note }) => {
-    const { line, data } = changeCondition(currentEncounter, name, condition, { add: true, level, roundsRemaining, kind, note })
+    const { line, data } = changeCondition(currentEncounter, name, condition, {
+      add: true,
+      level,
+      roundsRemaining,
+      kind,
+      note,
+      partyMembers: activePartyMembers(),
+    })
     return reply(line, data)
   },
 )
@@ -1571,20 +1614,28 @@ server.registerTool(
     }).strict(),
   },
   async ({ name, condition, levels }) => {
-    const { line, data } = changeCondition(currentEncounter, name, condition, { add: false, levels })
+    const { line, data } = changeCondition(currentEncounter, name, condition, {
+      add: false,
+      levels,
+      partyMembers: activePartyMembers(),
+    })
     return reply(line, data)
   },
 )
 
 const tempHPExpirySchema = z
-  .union([
-    z.object({ rounds: z.number().int().describe("Rounds until this grant expires") }),
-    z.object({
-      rest: z
-        .enum(["shortRest", "longRest"])
-        .describe("The rest boundary that clears this grant if still unspent"),
-    }),
-  ])
+  .object({
+    rounds: z.number().int().min(1).optional().describe("Rounds until this grant expires (mutually exclusive with rest)"),
+    rest: z
+      .enum(["shortRest", "longRest"])
+      .optional()
+      .describe("The rest boundary that clears this grant if still unspent (mutually exclusive with rounds)"),
+  })
+  .strict()
+  .refine(
+    v => (v.rounds !== undefined) !== (v.rest !== undefined),
+    'expiresIn must specify either { "rounds": N } or { "rest": "shortRest" | "longRest" }, not both or neither.',
+  )
   .optional()
   .describe(
     'Optional expiry for this grant -- either { "rounds": N } (decremented by next_turn) or { "rest": "shortRest" | "longRest" } (cleared by the matching rest tool). Omit for an indefinite grant, cleared only when spent or overwritten by a higher grant.',
@@ -1608,7 +1659,12 @@ server.registerTool(
   },
   async ({ name, amount, source, expiresIn }) => {
     const character = loadOrThrow(name)
-    const tempHP = character.addTempHP(amount, { source, expiresIn })
+    const normalizedExpiry = expiresIn
+      ? expiresIn.rounds !== undefined
+        ? { rounds: expiresIn.rounds }
+        : { rest: expiresIn.rest! }
+      : undefined
+    const tempHP = character.addTempHP(amount, { source, expiresIn: normalizedExpiry })
     saveAndSync(character)
     return json({ name, tempHP, tempHPSource: character.tempHPSource, tempHPExpiry: character.tempHPExpiry })
   },
@@ -1617,15 +1673,19 @@ server.registerTool(
 server.registerTool(
   "character_spend_hit_dice",
   {
-    title: "Spend hit dice to heal on a short rest",
+    title: "Spend hit dice to heal on a short rest (or as a combat Healing Surge)",
     description:
-      "Load a saved character, spend count hit dice (rolling the class's hit die + Constitution modifier per die, floored at 0 each), heal the total, decrement remaining hit dice, and save.",
+      "Load a saved character, spend count hit dice (rolling the class's hit die + Constitution modifier per die, floored at 0 each), heal the total, decrement remaining hit dice, and save. " +
+      "Refused during combat unless soloRules.healingSurges is enabled on the active campaign, in which case a party member may spend their Action once per short or long rest to roll up to half their hit dice (min 1).",
     inputSchema: z.object({
       name: z.string().describe("Name of the character"),
       count: z.number().int().min(1).max(20).describe("Number of hit dice to spend"),
       hitDieSize: z
         .number()
         .int()
+        .min(6)
+        .max(12)
+        .refine(n => n === 6 || n === 8 || n === 10 || n === 12, "hitDieSize must be 6, 8, 10, or 12.")
         .optional()
         .describe(
           "Hit die size: 6, 8, 10 or 12. Required unless the character has a characterClass set, in which case it's resolved from SRD 2024 class data and this is ignored.",
@@ -1699,7 +1759,7 @@ server.registerTool(
     const prevConc = character.concentration
     character.shortRest()
     saveAndSync(character)
-    if (prevConc) clearSustainedSpellEffect(character.name, prevConc)
+    if (prevConc) clearSustainedSpellEffect(character.name, prevConc, { partyMembers: activePartyMembers() })
     expireTemporaryEffects({ maxDurationMinutes: 60, partyMembers: [character.name] })
     let expiredCampaignEffects: ReturnType<Campaign["expireEffectsOnRest"]> = []
     if (campaignExists()) {
@@ -1736,7 +1796,7 @@ server.registerTool(
     const prevConc = character.concentration
     character.longRest()
     saveAndSync(character)
-    if (prevConc) clearSustainedSpellEffect(character.name, prevConc)
+    if (prevConc) clearSustainedSpellEffect(character.name, prevConc, { partyMembers: activePartyMembers() })
     expireTemporaryEffects({ maxDurationMinutes: 480, partyMembers: [character.name] })
     let expiredCampaignEffects: ReturnType<Campaign["expireEffectsOnRest"]> = []
     if (campaignExists()) {
@@ -1886,7 +1946,7 @@ server.registerTool(
       name: z.string().describe("Name of the character"),
       itemName: z.string().describe('Name of the item, e.g. "Ring of Protection"'),
       equipped: z.boolean().optional().describe("Equip (true) or unequip (false) a carried item; with an added item, whether it starts equipped"),
-      remove: z.literal(true).optional().describe("Remove the item instead"),
+      remove: trueFlag("Remove the item instead"),
       quantity: z.number().int().min(1).max(10000).optional().describe("How many: added to a carried stack of the same name (torches, flasks of oil), or with remove: true, how many to take off it (omitted: the whole entry)"),
       baseWeapon: z.string().optional().describe('The weapon a magic weapon is built on, for "any sword" items, e.g. "Longsword"'),
       baseArmor: z.string().optional().describe('The armor an "any armor" magic item is built on, e.g. "Plate Armor" for Armor of Resistance: its AC is what wearing it computes from'),
@@ -1936,7 +1996,7 @@ server.registerTool(
     inputSchema: z.object({
       name: z.string().describe("Name of the character"),
       traitName: z.string().describe('Name of the trait, e.g. "Fighting Style: Defense"'),
-      remove: z.literal(true).optional().describe("Remove the trait instead (name only)"),
+      remove: trueFlag("Remove the trait instead (name only)"),
       source: z
         .enum(["species", "class", "subclass", "background", "feat"])
         .optional()
@@ -2086,7 +2146,7 @@ server.registerTool(
       "Grant a saved character Heroic Inspiration, or with use: true spend it if they have it (saving on success). Per the 2024 rules spending it is a reroll, not advantage: a success: true result means re-invoke whichever roll was just made and keep the new result, discarding the first.",
     inputSchema: z.object({
       name: z.string().describe("Name of the character"),
-      use: z.literal(true).optional().describe("Spend it instead of granting it"),
+      use: trueFlag("Spend it instead of granting it"),
     }).strict(),
   },
   async ({ name, use }) => {
@@ -2110,7 +2170,12 @@ server.registerTool(
       "Load a saved character, increase their level by 1, roll (or average) hit points for the new level, recompute their proficiency bonus, and save. GM-triggered (milestone-style) -- not gated on accumulated xp. Optionally records a subclass choice once the class's subclass-grant level is reached (or later, if the sheet has none yet).",
     inputSchema: z.object({
       name: z.string().describe("Name of the character"),
-      hitDieSize: z.union([z.literal(6), z.literal(8), z.literal(10), z.literal(12)])
+      hitDieSize: z
+        .number()
+        .int()
+        .min(6)
+        .max(12)
+        .refine(n => n === 6 || n === 8 || n === 10 || n === 12, "hitDieSize must be 6, 8, 10, or 12.")
         .optional()
         .describe(
           "Hit die size (6, 8, 10 or 12). Required unless the character has a characterClass set, in which case it's resolved from SRD 2024 class data automatically.",
@@ -2131,11 +2196,9 @@ server.registerTool(
         .describe(
           "SRD 2024 feat name (see srd_lookup feat) -- only valid at a level the class grants a feat choice (4/8/12/16, plus 6/14 for Fighter; 19 for an Epic Boon feat).",
         ),
-      abilityScoreIncrease: abilityIncreaseSchema
-        .optional()
-        .describe(
-          "Required only when featChoice is \"Ability Score Improvement\": one ability +2, or two abilities +1 each (that feat's own rule -- distinct from a background's +3-total split).",
-        ),
+      abilityScoreIncrease: makeAbilityIncreaseSchema(
+        "Required only when featChoice is \"Ability Score Improvement\": one ability +2, or two abilities +1 each (that feat's own rule -- distinct from a background's +3-total split).",
+      ).optional(),
       featAbilityChoice: abilitySchema
         .optional()
         .describe(
@@ -2151,7 +2214,7 @@ server.registerTool(
       (activeCamp.partyMembers.length === 0 || activeCamp.hasPartyMember(character.name)),
     )
     const result = resolveLevelUp(character, {
-      hitDieSize,
+      hitDieSize: hitDieSize as 6 | 8 | 10 | 12 | undefined,
       roll,
       maxHp,
       subclass,
@@ -2255,7 +2318,7 @@ server.registerTool(
               .describe(
                 "Optional observable armor, weapons, or appearance cues visible at a glance on the Battle Map tooltip (auto-extracted for SRD monsters; helpful for ad-hoc foes or custom gear).",
               ),
-          }),
+          }).strict(),
         )
         .default([])
         .describe("Combatants entering the encounter"),
@@ -2350,9 +2413,9 @@ server.registerTool(
         shape: z.enum(["circle", "cone", "line", "cube"]).optional().describe("Template shape; defaults to the spell's 2024 shape (sphere/cylinder -> circle)"),
         x: z.number().describe("Origin X in battle-map grid cells (e.g. 10.5 for cell center)"),
         y: z.number().describe("Origin Y in battle-map grid cells"),
-        sizeFt: z.number().positive().max(120).optional().describe("Radius/length/side in feet; defaults to the spell's 2024 shape size"),
+        sizeFt: positiveNumber(120, "Radius/length/side in feet; defaults to the spell's 2024 shape size").optional(),
         angleDeg: z.number().optional().describe("Direction in degrees (0=E, 90=S, 180=W, 270=N) for cone, line, or cube"),
-        widthFt: z.number().positive().max(60).optional().describe("Width in feet for line AoEs (default 5)"),
+        widthFt: positiveNumber(60, "Width in feet for line AoEs (default 5)").optional(),
         excludeCaster: z.boolean().optional().describe("Exclude caster from resolved targets (defaults true for cones and lines)"),
         excludeAllies: z.boolean().optional().describe("Exclude same-team allies (e.g. Sculpt Spells / Careful Spell)"),
       }).strict().optional().describe("Place an AoE template on the active Battle Map to auto-select all living targets inside it (excluding creatures behind Total Cover / walls) and auto-apply DEX save cover"),
@@ -2382,7 +2445,7 @@ server.registerTool(
     inputSchema: z.object({
       name: z.string().describe("Name of the character"),
       spell: z.string().describe('Exact SRD 2024 spell name, e.g. "Hellish Rebuke"'),
-      remove: z.literal(true).optional().describe("Remove the spell instead (name only)"),
+      remove: trueFlag("Remove the spell instead (name only)"),
       ability: abilitySchema.optional().describe("Casting ability for this spell when it isn't the class's"),
       source: z.enum(["species", "class", "subclass", "background", "feat"]).optional().describe("Where the spell came from"),
       freeUses: z.number().int().min(1).max(10).optional().describe("Free casts without a slot, e.g. 1 for Hellish Rebuke"),
@@ -2456,7 +2519,7 @@ server.registerTool(
     inputSchema: z.object({
       name: z.string().describe("Name of the character"),
       proficiency: z.string().trim().min(1).describe('e.g. "Survival", "Weaver\'s Tools", "Language: Sylvan"'),
-      remove: z.literal(true).optional().describe("Remove it instead"),
+      remove: trueFlag("Remove it instead"),
     }).strict(),
   },
   async ({ name, proficiency, remove }) => {
@@ -2484,7 +2547,9 @@ server.registerTool(
     const spell = character.concentration
     character.concentration = undefined
     saveAndSync(character)
-    const clearedEffects = spell ? clearSustainedSpellEffect(character.name, spell, { encounter: currentEncounter }) : []
+    const clearedEffects = spell
+      ? clearSustainedSpellEffect(character.name, spell, { encounter: currentEncounter, partyMembers: activePartyMembers() })
+      : []
     const suffix = clearedEffects.length ? ` (ended: ${clearedEffects.join(", ")})` : ""
     return reply(
       spell ? `${character.name} stops concentrating on ${spell}${suffix}` : `${character.name} wasn't concentrating on anything`,
@@ -2544,8 +2609,32 @@ server.registerTool(
   },
   async ({ name, delta }) => {
     assertEncounterActive(currentEncounter)
-    const combatant = adjustHpInEncounter(currentEncounter, name, delta, { partyMembers: activePartyMembers() })
-    return reply(hpText(combatant.name, combatant.hp, combatant.maxHp), combatant)
+    const partyMembers = activePartyMembers()
+    const before = currentEncounter.combatantNamed(name)
+    const isParty = isPartySide(currentEncounter, partyMembers)
+    if (!Number.isInteger(delta) || Math.abs(delta) > before.maxHp) {
+      throw new Error(
+        isParty(before)
+          ? `An HP adjustment for ${name} must be a whole number of at most ${before.maxHp} either way, got ${delta}.`
+          : `An HP adjustment for ${name} is out of range (got ${delta}).`,
+      )
+    }
+    const combatant = delta < 0
+      ? applyEncounterDamage(currentEncounter, name, -delta, {
+          partyMembers,
+          damageCapPercent: activeDamageCapPercent(),
+        })
+      : adjustHpInEncounter(currentEncounter, name, delta, { partyMembers })
+    if (isParty(combatant)) {
+      return reply(hpText(combatant.name, combatant.hp, combatant.maxHp), combatant)
+    }
+    const woundState = combatantWoundState(combatant)
+    return reply(`${combatant.name}: ${woundState}`, {
+      name: combatant.name,
+      woundState,
+      isDown: combatant.hp <= 0 || isCombatantDead(combatant),
+      isDead: isCombatantDead(combatant),
+    })
   },
 )
 
@@ -2564,8 +2653,20 @@ server.registerTool(
   },
   async ({ name, condition, kind, roundsRemaining }) => {
     assertEncounterActive(currentEncounter)
-    const combatant = toggleConditionInEncounter(currentEncounter, name, condition, { kind, roundsRemaining })
-    return reply(conditionsText(combatant.name, combatant.conditions), combatant)
+    const partyMembers = activePartyMembers()
+    const combatant = toggleConditionInEncounter(currentEncounter, name, condition, { kind, roundsRemaining, partyMembers })
+    if (isPartySide(currentEncounter, partyMembers)(combatant)) {
+      return reply(conditionsText(combatant.name, combatant.conditions), combatant)
+    }
+    const safeConditions = (combatant.conditions ?? []).map(c =>
+      c.note ? { ...c, note: c.note.replace(/\b\d+\s*\/\s*\d+\s*HP\b/gi, "[wounds]") } : c,
+    )
+    const woundState = combatantWoundState(combatant)
+    return reply(conditionsText(combatant.name, safeConditions), {
+      name: combatant.name,
+      conditions: safeConditions,
+      woundState,
+    })
   },
 )
 
@@ -2595,15 +2696,15 @@ const mapObjectKindSchema = z.enum(["wall", "door", "pillar", "difficult_terrain
 
 const aoeToolInputSchema = z.object({
   id: z.string().trim().min(1).max(64).optional().describe("Template id (generated if omitted; pass existing id to update or remove)"),
-  remove: z.literal(true).optional().describe("Remove the template matching `id`"),
-  clear: z.literal(true).optional().describe("Remove all AoE templates from the map"),
+  remove: trueFlag("Remove the template matching `id`"),
+  clear: trueFlag("Remove all AoE templates from the map"),
   shape: aoeShapeSchema.optional().describe('AoE shape: "circle" (radius = sizeFt), "cone" (5e cone length = sizeFt), "line" (length = sizeFt), or "cube" (side = sizeFt)'),
   label: z.string().trim().min(1).max(60).optional().describe('Short label shown on the map, e.g. "Fireball" or "Burning Hands"'),
   x: z.number().finite().min(0).max(100).optional().describe("Origin X in grid-cell coordinates (e.g. 10.5 for center of col 10, or 10 for grid intersection)"),
   y: z.number().finite().min(0).max(100).optional().describe("Origin Y in grid-cell coordinates"),
-  sizeFt: z.number().positive().max(300).optional().describe("Radius (circle), length (cone/line), or side length (cube) in feet"),
+  sizeFt: positiveNumber(300, "Radius (circle), length (cone/line), or side length (cube) in feet").optional(),
   angleDeg: z.number().finite().min(-360).max(360).optional().describe("Direction in degrees for cone/line/cube (0 = east, 90 = south, 180 = west, 270 = north)"),
-  widthFt: z.number().positive().max(100).optional().describe("Line width in feet (default 5)"),
+  widthFt: positiveNumber(100, "Line width in feet (default 5)").optional(),
   color: z.string().trim().min(3).max(32).optional().describe('Optional CSS color, e.g. "#e05a2b"'),
 }).strict()
 
@@ -2618,7 +2719,7 @@ const fogToolInputSchema = z.object({
   }).strict().optional().describe("Reveal a rectangular cell area"),
   revealPartyRadiusFt: z.number().int().min(5).max(120).optional().describe("Reveal a square radius in feet around each placed party member"),
   removeId: z.string().trim().min(1).max(64).optional().describe("Hide/remove a previously revealed fog rectangle by id"),
-  clear: z.literal(true).optional().describe("Clear all revealed rectangles (re-shroud the map)"),
+  clear: trueFlag("Clear all revealed rectangles (re-shroud the map)"),
 }).strict()
 
 server.registerTool(
@@ -2669,17 +2770,19 @@ server.registerTool(
   },
   async ({ combatantName, role, hasRanged, hasSpecial, nearbyCover, nearbyTerrainFeature, leaderCharismaMod, allyWisdomScore }) => {
     assertEncounterActive(currentEncounter)
-    const combatant = currentEncounter.combatantNamed(combatantName)
-    const isParty = partyCombatantFilter(currentEncounter, activePartyMembers())
-    const isEnemy = currentEncounter.enemyFilter(isParty)
+    const enc = currentEncounter
+    const combatant = enc.combatantNamed(combatantName)
+    const isParty = isPartySide(enc, activePartyMembers())
+    const isEnemy = (c: (typeof enc.combatants)[number]) => !isParty(c)
     if (!isEnemy(combatant)) {
       throw new Error(`encounter_tactics is for enemy combatants only ("${combatant.name}" is on the party side).`)
     }
-    if (combatant.isDead || combatant.hp <= 0) {
+    if (isCombatantDead(combatant) || combatant.hp <= 0) {
       throw new Error(`"${combatant.name}" is downed or dead (${combatant.hp} HP) and cannot take tactical actions.`)
     }
     let creatureType: string | undefined
     let intelligence: number | undefined
+    let inferredWisdom: number | undefined
     let inferredRanged = false
     let inferredSpecial = false
     if (combatant.monsterName) {
@@ -2687,11 +2790,13 @@ server.registerTool(
         const m = findMonsterExact(combatant.monsterName) as {
           type?: string
           intelligence?: number
+          wisdom?: number
           actions?: { name?: string; desc?: string }[]
           special_abilities?: { name?: string; desc?: string }[]
         }
         creatureType = m.type
         intelligence = typeof m.intelligence === "number" ? m.intelligence : undefined
+        inferredWisdom = typeof m.wisdom === "number" ? m.wisdom : undefined
         const actionText = (m.actions ?? []).map(a => `${a.name ?? ""} ${a.desc ?? ""}`).join(" ")
         inferredRanged = /\branged\b|\brange\s+\d+/i.test(actionText)
         inferredSpecial =
@@ -2705,6 +2810,7 @@ server.registerTool(
         const villainSheet = loadOrThrow(combatant.name)
         creatureType = "humanoid"
         intelligence = villainSheet.abilityScores.int
+        inferredWisdom = villainSheet.abilityScores.wis
         inferredRanged = villainSheet.inventory.some(
           i => i.equipped && /\bbow\b|\bcrossbow\b|\bsling\b|\bdart\b|\bjavelin\b/i.test(i.name),
         )
@@ -2713,16 +2819,17 @@ server.registerTool(
         // ignore
       }
     }
-    const alliesStanding = currentEncounter.combatants.filter(c => isEnemy(c) && c.hp > 0 && !c.isDead).length
+    const alliesStanding = currentEncounter.combatants.filter(c => isEnemy(c) && c.hp > 0 && !isCombatantDead(c)).length
     const enemyCasterConcentrating = currentEncounter.combatants.some(
-      c => !isEnemy(c) && c.hp > 0 && Boolean(c.concentratingOn),
+      c => !isEnemy(c) && c.hp > 0 && !isCombatantDead(c) && Boolean(c.concentratingOn),
     )
     const mapObjects = currentEncounter.battleMap?.objects ?? []
     const gridScale = currentEncounter.battleMap?.config.gridScale ?? 5
     const reachCells = Math.max(4, Math.ceil(((combatant.speed ?? 30) + 5) / gridScale))
+    const center = combatant.position ? tokenCenter(combatant.position, combatant.sizeCategory) : null
     const objDistCells = (o: (typeof mapObjects)[number]) =>
-      combatant.position
-        ? Math.hypot(o.x + o.widthCells / 2 - (combatant.position.x + 0.5), o.y + o.heightCells / 2 - (combatant.position.y + 0.5))
+      center
+        ? Math.hypot(o.x + o.widthCells / 2 - center.x, o.y + o.heightCells / 2 - center.y)
         : 0
     const reachableObjects = combatant.position
       ? mapObjects.filter(o => objDistCells(o) <= reachCells)
@@ -2752,7 +2859,7 @@ server.registerTool(
       alliesStanding,
       enemyCasterConcentrating,
       leaderCharismaMod,
-      allyWisdomScore,
+      allyWisdomScore: allyWisdomScore ?? inferredWisdom,
     })
     return reply(
       `[DM Tactics] ${result.combatantName} (${result.role}, ${result.moraleState}, d100 ${result.roll} + Menace ${result.menacePoints} = ${result.total}): ${result.action}`,
@@ -2803,7 +2910,7 @@ server.registerTool(
       "Add, update, or remove a tactical terrain feature or marker on the active battle map (door, pillar, difficult_terrain, water, fire, trap, wall, prop, marker).",
     inputSchema: z.object({
       id: z.string().trim().min(1).max(64).optional().describe("Object id (generated if omitted; pass existing id to update or remove)"),
-      remove: z.literal(true).optional().describe("Remove the map object matching `id`"),
+      remove: trueFlag("Remove the map object matching `id`"),
       kind: mapObjectKindSchema.optional().describe("Object type"),
       label: z.string().trim().min(1).max(60).optional().describe('Optional label, e.g. "Locked Door" or "Brazier"'),
       effect: z.string().trim().min(1).max(300).optional().describe("Optional tactical/hazard effect summary shown in Battle Map hover tooltips (hidden for undiscovered traps)"),
@@ -2817,7 +2924,7 @@ server.registerTool(
   },
   async input => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = updateEncounterMapObject(currentEncounter, input)
+    const { line, ...result } = updateEncounterMapObject(currentEncounter, input, { partyMembers: activePartyMembers() })
     return reply(line, result)
   },
 )
@@ -2863,6 +2970,15 @@ server.registerTool(
 
 /* -- App-only battle map tools (called by ui/encounter.html, hidden from the model) -- */
 
+function hashUiVersionKey(key: string): number {
+  let h = 0x811c9dc5
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return h >>> 0
+}
+
 server.registerTool(
   "ui_get_battle_map",
   {
@@ -2874,23 +2990,33 @@ server.registerTool(
     }).strict(),
   },
   async ({ sinceVersion }) => {
+    const campaign = campaignExists() ? loadCampaign() : null
+    const campaignName = campaign?.name ?? ""
+    const partyMembers = campaign?.partyMembers
+    const partyKey = (partyMembers ?? []).join("\0")
     if (!currentEncounter) {
       const recap = loadLastEncounterRecap()
       if (recap) {
-        const recapVersion = -1000 - ((Math.floor(Date.parse(recap.endedAt) / 1000) % 1000000) + (recap.snapshot.version ?? 0))
+        const recapKey = `${campaignName}\0${partyKey}\0${recap.endedAt}\0${recap.snapshot.version ?? 0}\0${recap.totalXPEarned}\0${recap.defeatedEnemies.join("\0")}`
+        const recapVersion = -(1000 + (hashUiVersionKey(recapKey) & 0x3fffffff))
         if (sinceVersion !== undefined && sinceVersion === recapVersion) {
           return json({ unchanged: true, version: recapVersion })
         }
         const { snapshot, ...meta } = recap
-        return json({ ...buildBattleMapAppPayload(Encounter.fromJSON(snapshot), { recap: meta, partyMembers: activePartyMembers() }), version: recapVersion })
+        return json({ ...buildBattleMapAppPayload(Encounter.fromJSON(snapshot), { recap: meta, partyMembers }), version: recapVersion })
       }
       if (sinceVersion === -1) return json({ unchanged: true, version: -1 })
       return json({ encounter: null, mapSvg: null, aoeHits: {}, version: -1 })
     }
-    if (sinceVersion !== undefined && sinceVersion === currentEncounter.version) {
-      return json({ unchanged: true, version: currentEncounter.version })
+    const rosterSig = currentEncounter.combatants
+      .map(c => `${c.name}:${c.initiative}:${c.hp}/${c.maxHp}:${c.team ?? ""}`)
+      .join("|")
+    const liveKey = `${campaignName}\0${partyKey}\0${currentEncounter.version}\0${currentEncounter.round}:${currentEncounter.turnIndex}\0${currentEncounter.battleMap?.config.seed ?? ""}\0${rosterSig}`
+    const liveVersion = 1 + (hashUiVersionKey(liveKey) & 0x3fffffff)
+    if (sinceVersion !== undefined && sinceVersion === liveVersion) {
+      return json({ unchanged: true, version: liveVersion })
     }
-    return json({ ...buildBattleMapAppPayload(currentEncounter, { partyMembers: activePartyMembers() }), version: currentEncounter.version })
+    return json({ ...buildBattleMapAppPayload(currentEncounter, { partyMembers }), version: liveVersion })
   },
 )
 
@@ -2910,8 +3036,8 @@ server.registerTool(
   },
   async input => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = generateEncounterMap(currentEncounter, { ...input, autoPlace: true, partyMembers: activePartyMembers() })
-    return reply(line, result)
+    const { line, config, fog } = generateEncounterMap(currentEncounter, { ...input, autoPlace: true, partyMembers: activePartyMembers() })
+    return reply(line, { config, fogEnabled: Boolean(fog?.enabled) })
   },
 )
 
@@ -2929,8 +3055,52 @@ server.registerTool(
   },
   async ({ name, x, y }) => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = moveTokenInEncounter(currentEncounter, name, x, y, { partyMembers: activePartyMembers() })
-    return reply(line, result)
+    const partyMembers = activePartyMembers()
+    const { line, combatant, distancesFt, speed, remainingSpeedFt, warnings, ...rest } = moveTokenInEncounter(
+      currentEncounter,
+      name,
+      x,
+      y,
+      { partyMembers },
+    )
+    const fogOn = Boolean(currentEncounter.battleMap?.fog?.enabled)
+    const isParty = isPartySide(currentEncounter, partyMembers)(combatant)
+    if (isParty) {
+      return reply(line, {
+        ...rest,
+        combatant,
+        ...(speed !== undefined ? { speed } : {}),
+        ...(remainingSpeedFt !== undefined ? { remainingSpeedFt } : {}),
+        ...(warnings ? { warnings } : {}),
+        ...(fogOn ? {} : { distancesFt }),
+      })
+    }
+    const speedKnown = Boolean(combatant.intel?.exactSpeedKnown)
+    const safeWarnings = warnings
+      ? speedKnown
+        ? warnings
+        : warnings.filter(w => !/^exceeded speed\b/i.test(w))
+      : undefined
+    const moveLabel =
+      rest.effectiveCostFt !== undefined
+        ? (rest.difficultCells ?? 0) > 0
+          ? ` [${rest.movedFt} ft / ${rest.effectiveCostFt} ft cost]`
+          : ` [${rest.effectiveCostFt} ft]`
+        : " [placed]"
+    const safeLine = speedKnown
+      ? line
+      : `${combatant.name} → (${combatant.position!.x}, ${combatant.position!.y})` +
+        moveLabel +
+        (rest.insideAoes.length ? ` — inside AoE: ${rest.insideAoes.join(", ")}` : "") +
+        (safeWarnings && safeWarnings.length ? ` (warning: ${safeWarnings.join("; ")})` : "")
+    return reply(safeLine, {
+      ...rest,
+      combatant: { name: combatant.name, position: combatant.position, zone: combatant.zone },
+      ...(speedKnown && speed !== undefined ? { speed } : {}),
+      ...(speedKnown && remainingSpeedFt !== undefined ? { remainingSpeedFt } : {}),
+      ...(safeWarnings && safeWarnings.length ? { warnings: safeWarnings } : {}),
+      ...(fogOn ? {} : { distancesFt }),
+    })
   },
 )
 
@@ -2944,8 +3114,9 @@ server.registerTool(
   },
   async input => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = updateEncounterAoe(currentEncounter, input)
-    return reply(line, result)
+    const { line, affected, ...rest } = updateEncounterAoe(currentEncounter, input)
+    const fogOn = Boolean(currentEncounter.battleMap?.fog?.enabled)
+    return reply(fogOn ? "Updated AoE template." : line, fogOn ? rest : { ...rest, affected })
   },
 )
 
@@ -2975,7 +3146,7 @@ server.registerTool(
     inputSchema: z.object({
       spoils: z.boolean().default(false).describe("Roll the fight's treasure from its difficulty, as generate_hoard does"),
       spoilsTo: z.string().optional().describe("With spoils: the saved character who takes the coins, valuables and items"),
-      chaosDelta: z.union([z.literal(-1), z.literal(1)]).optional().describe("Change the campaign's chaos by this (kept within 1-9): +1 if the party lost control, -1 if they held it"),
+      chaosDelta: chaosDeltaSchema("Change the campaign's chaos by this (kept within 1-9): +1 if the party lost control, -1 if they held it"),
       logText: z.string().trim().min(1).optional().describe("A campaign log entry on how the fight went, added after the baseline one"),
     }).strict(),
   },
@@ -2995,9 +3166,8 @@ server.registerTool(
     })
     if (spoils?.hoard) rememberPicks(valuablePicks(spoils.hoard))
 
-    const isPartyFn = partyCombatantFilter(encounter, campaign?.partyMembers)
-    const isEnemyFn = encounter.enemyFilter(isPartyFn)
-    const defeatedEnemies = encounter.combatants.filter(c => isEnemyFn(c) && c.hp <= 0).map(c => c.name)
+    const isPartyFn = isPartySide(encounter, campaign?.partyMembers)
+    const defeatedEnemies = encounter.combatants.filter(c => !isPartyFn(c) && (c.hp <= 0 || isCombatantDead(c))).map(c => c.name)
     saveLastEncounterRecap(encounter, {
       totalXPEarned: total,
       xpPerSurvivor: xpEach,
@@ -3007,7 +3177,9 @@ server.registerTool(
 
     // Expire combat-duration buffs/debuffs (<= 10 min like Shield of Faith, Bless, Sleep, Dodging, Vexed)
     // while preserving long-duration exploration buffs (Mage Armor, Aid, Hex, Hunter's Mark, Barkskin).
-    const partyNames = campaign?.partyMembers ?? encounter.combatants.filter(c => c.isPersistedCharacter).map(c => c.name)
+    const partyNames = campaign?.partyMembers?.length
+      ? campaign.partyMembers
+      : encounter.combatants.filter(c => c.isPersistedCharacter).map(c => c.name)
     const expiredEffects = expireTemporaryEffects({ maxDurationMinutes: 10, endCombat: true, partyMembers: partyNames })
 
     let defeatedNPCs: string[] = []
@@ -3015,7 +3187,7 @@ server.registerTool(
     if (campaign) {
       defeatedNPCs = markDefeatedNPCs(encounter, campaign)
       campaign.addLogEntry(endEncounterLogText(encounter, total, defeatedNPCs, partyCombatantFilter(encounter, campaign.partyMembers)))
-      notes = endEncounterNotes(campaign, { chaosDelta, logText })
+      notes = endEncounterNotes(campaign, { chaosDelta: chaosDelta as -1 | 1 | undefined, logText })
       saveCampaign(campaign)
     }
 
@@ -3047,7 +3219,7 @@ server.registerTool(
     inputSchema: z.object({
       names: z.array(z.string()).optional().describe("Characters to award; omit for every campaign party member"),
       difficulty: z.enum(["easy", "medium", "hard", "deadly"]).optional().describe("Pay the XP an encounter of this difficulty is worth at each character's level"),
-      amount: z.number().int().positive().optional().describe("Fixed XP each character gains, instead of difficulty"),
+      amount: z.number().int().min(1).optional().describe("Fixed XP each character gains, instead of difficulty"),
       reason: z.string().describe('What they did to earn it, for the campaign log, e.g. "slipped past the ice-house guards"'),
     }).strict(),
   },
@@ -3094,7 +3266,7 @@ server.registerTool(
           z.object({
             name: z.string().describe('SRD monster name, e.g. "Goblin"'),
             count: z.number().int().min(1).max(100).describe("How many of this monster"),
-          }),
+          }).strict(),
         )
         .describe("Monsters in the encounter"),
     }).strict(),
@@ -3188,7 +3360,14 @@ server.registerTool(
         maxHpPerLevel: z.boolean().optional().describe("Take maximum hit die value on level-up (opt-in solo/small-party house rule)"),
         healingSurges: z.boolean().optional().describe("Allow DMG Healing Surges as an action (opt-in solo/small-party house rule)"),
         benniesPerSession: z.number().int().min(0).max(10).optional().describe("Heroic reroll/nudge tokens per session (0 disables)"),
-        damageCapPercent: z.number().int().min(0).max(99).optional().describe("Cap single-hit damage on PCs to this % of maxHP (e.g. 50; 0 disables)"),
+        damageCapPercent: z
+          .number()
+          .int()
+          .min(0)
+          .max(99)
+          .refine(n => n === 0 || n >= 10, "damageCapPercent must be 0 (disabled) or between 10 and 99.")
+          .optional()
+          .describe("Cap single-hit damage on PCs to this % of maxHP (e.g. 50; 0 disables)"),
       }).strict().optional().describe("Optional solo / small-party survival house rules (supports 1-PC, PC+1, PC+2, or any party size; all off by default)"),
     }).strict(),
   },
@@ -3266,7 +3445,7 @@ server.registerTool(
     title: "Look up an SRD rules entry",
     description:
       "Look up a D&D 5e SRD entry by name (typos and partial names are tolerated); homebrew (added with homebrew_add) is included, marked homebrew: true, and always comes back in the raw 2014 shape. Categories: monster and condition (2014 data); " +
-      "class, subclass, species, background, feat, weapon (with damage dice), armor, spell (2024 data); equipment and magic_item (both -- " +
+      "class, subclass, species, background, feat, weapon (with damage dice), armor, spell, trap, and hazard (2024 data); equipment and magic_item (both -- " +
       "2024 by default; 2024 equipment is general gear such as tools and packs, while 2014 equipment also covers weapons and armor). " +
       "A monster comes back as a compact stat block (AC, HP, speed, ability scores, attacks with to-hit/damage/save DC); pass " +
       'detail: "full" for the raw entry with every ability\'s text.',
@@ -3314,21 +3493,23 @@ const HOMEBREW_TOOLS: Array<{ kind: HomebrewKind; schema: z.AnyZodObject; unlock
 server.registerTool(
   "homebrew_add",
   {
-    title: "Add a homebrew monster, weapon, armor, item, subclass, species, background, feat or spell",
+    title: "Add a homebrew monster, weapon, armor, item, subclass, species, background, feat, spell, trap, hazard or glossary entry",
     description:
       "Save a homebrew entry the player shared (an image, pasted text or a page) so it plays like SRD content. Transcribe it into entry " +
-      "(monster, weapon, armor and item in the raw 2014 SRD shape and usable under both rulesets; subclass, species, background, feat and spell in the 2024 SRD shape; " +
+      "(monster, weapon, armor and item in the raw 2014 SRD shape and usable under both rulesets; subclass, species, background, feat, spell, trap, hazard and glossary in the 2024 SRD/local shape; " +
       'srd_lookup with detail "full" on a similar SRD entry shows one), SHOW the transcription to the player, and call this only after they approve it. ' +
       "Every field is checked for its kind, and a bad one is named in the error. Special traits stay text: apply them by hand in play. An SRD name is refused; an existing homebrew name needs replace. What each kind unlocks: " +
       HOMEBREW_TOOLS.map(t => `${t.kind} -- ${t.unlocks} (fields: ${Object.keys(t.schema.shape).join(", ")})`).join(". "),
     inputSchema: z.object({
-      kind: z.enum(HOMEBREW_KINDS).describe("monster, weapon, armor, item, subclass, species, background, feat or spell"),
+      kind: z.enum(HOMEBREW_KINDS).describe("monster, weapon, armor, item, subclass, species, background, feat, spell, trap, hazard or glossary"),
       entry: z.record(z.string(), z.unknown()).describe("The transcribed entry, in its kind's SRD shape"),
       replace: z.boolean().default(false).describe("Overwrite an existing homebrew entry with the same name"),
     }).strict(),
   },
   async ({ kind, entry, replace }) => {
-    if (replace && kind === "monster") assertMonsterNotInEncounter(currentEncounter, String(entry.name))
+    if (replace && kind === "monster" && typeof entry.name === "string" && entry.name.trim()) {
+      assertMonsterNotInEncounter(currentEncounter, entry.name)
+    }
     const { entry: saved, replaced } = addHomebrew(kind, entry, replace === true)
     const e = saved as { name: string; level?: number; type?: string; school?: { name: string }; challenge_rating?: number; armor_class?: Array<{ value: number }>; hit_points?: number; rarity?: { name: string }; subclass_of?: { name: string } }
     const detail =
@@ -3351,9 +3532,9 @@ server.registerTool(
   "remove_homebrew",
   {
     title: "Remove a homebrew entry",
-    description: "Delete a homebrew monster, weapon, armor, item, subclass, species, background, feat or spell added with homebrew_add. Refused for a monster that's in the active encounter, or a subclass, species or background a saved character has.",
+    description: "Delete a homebrew monster, weapon, armor, item, subclass, species, background, feat, spell, trap, hazard or glossary entry added with homebrew_add. Refused for a monster that's in the active encounter, or a subclass, species or background a saved character has.",
     inputSchema: z.object({
-      kind: z.enum(HOMEBREW_KINDS).describe("monster, weapon, armor, item, subclass, species, background, feat or spell"),
+      kind: z.enum(HOMEBREW_KINDS).describe("monster, weapon, armor, item, subclass, species, background, feat, spell, trap, hazard or glossary"),
       name: z.string().describe("Name of the homebrew entry"),
     }).strict(),
   },
@@ -3504,7 +3685,7 @@ server.registerTool(
       "and location in full, secrets with their clues, and the log paginated by limit/fullLog).",
     inputSchema: z.object({
       detail: z.enum(["brief", "full"]).default("brief").describe("brief (default) for session start; full for the whole record"),
-      limit: z.number().int().positive().default(20).describe("full only: max number of most-recent log entries"),
+      limit: z.number().int().min(1).default(20).describe("full only: max number of most-recent log entries"),
       fullLog: z.boolean().default(false).describe("full only: return every log entry, ignoring limit"),
       quest: z.string().optional().describe("Return only this quest, in full (name matched loosely); detail is then ignored"),
     }).strict(),
@@ -3657,6 +3838,7 @@ server.registerTool(
         fromCharacter: z.string().trim().min(1),
         toCharacter: z.string().trim().min(1),
         itemName: z.string().trim().min(1),
+        itemIndex: z.number().int().min(0).optional(),
       }).strict()).min(1).max(20),
     }).strict(),
   },
@@ -3742,6 +3924,7 @@ server.registerTool(
   async ({ name, id, scope, theme, scaleLabel, backgroundImage, parentMapId, setActive, remove }) => {
     return withCampaign(campaign => {
       if (remove) {
+        assertRemoveOnly({ scope, theme, scaleLabel, backgroundImage, parentMapId, setActive })
         const res = removeAtlasMap(campaign.atlas, id ?? name)
         campaign.atlas = res.atlas
         return json({ removed: true, map: res.removed })
@@ -3785,6 +3968,7 @@ server.registerTool(
   async ({ name, mapId, id, x, y, kind, status, summary, childMapId, setPartyHere, remove }) => {
     return withCampaign(campaign => {
       if (remove) {
+        assertRemoveOnly({ x, y, kind, status, summary, childMapId, setPartyHere })
         const res = removeAtlasPin(campaign.atlas, id ?? name, mapId)
         return json({ removed: true, mapId: res.map.id, pin: res.removed })
       }
@@ -3824,6 +4008,7 @@ server.registerTool(
   async ({ from, to, mapId, kind, travelHours, label, notes, bidirectional, discovered, waypoints, remove }) => {
     return withCampaign(campaign => {
       if (remove) {
+        assertRemoveOnly({ kind, travelHours, label, notes, bidirectional, discovered, waypoints })
         const res = removeAtlasRoute(campaign.atlas, from, to, mapId)
         return json({ removed: true, mapId: res.map.id, route: res.removed })
       }
@@ -3855,14 +4040,14 @@ server.registerTool(
   },
   async ({ destination, mapId, hours, weather, rollWeather, climate, log, note }) => {
     return withCampaign(campaign => {
-      let resolvedWeather = weather
+      const result = travelPartyTo(campaign, { destination, mapId, hours, weather, log, note })
       let weatherRoll: ReturnType<typeof rollSeasonalWeather> | undefined
-      if (resolvedWeather === undefined && rollWeather && campaign.worldClock) {
-        const season = worldClockView(campaign.worldClock).season
-        weatherRoll = rollSeasonalWeather(season, climate ?? "temperate")
-        resolvedWeather = weatherRoll.label
+      if (weather === undefined && rollWeather && campaign.worldClock) {
+        const arrivalSeason = result.time?.season ?? worldClockView(campaign.worldClock).season
+        weatherRoll = rollSeasonalWeather(arrivalSeason, climate ?? "temperate")
+        campaign.setWorldClock({ weather: weatherRoll.label })
+        if (result.time) result.time.weather = weatherRoll.label
       }
-      const result = travelPartyTo(campaign, { destination, mapId, hours, weather: resolvedWeather, log, note })
       const elapsedMinutes = Math.round((result.travelHours ?? 0) * 60)
       const expiredEffects = elapsedMinutes > 0
         ? expireTemporaryEffects({ maxDurationMinutes: elapsedMinutes, partyMembers: campaign.partyMembers, encounter: currentEncounter })
@@ -3897,7 +4082,7 @@ server.registerTool(
       voiceNotes: z.record(z.string(), z.string().max(240)).optional().describe('Speech quirks and voice notes keyed by character/NPC name, e.g. {"Old Tam": "drops g\'s, taps pipe before answering"}. Merged with existing notes; pass "" as value to remove an entry.'),
       relationships: z.record(z.string(), z.string().max(240)).optional().describe('Party and NPC relationship dynamics keyed by pair or label, e.g. {"Kai <-> Milo": "grudging trust after the bridge"}. Merged with existing entries; pass "" as value to remove.'),
       openPromises: z.array(z.string().max(200)).max(15).optional().describe('Informal promises, debts, standing orders, and running threads not tracked as formal quests (replaces the active list; pass [] to clear).'),
-      chaosDelta: z.union([z.literal(-1), z.literal(1)]).optional().describe("Optional oracle chaos nudge (kept within 1-9): +1 if the session ended out of control, -1 if the party held it."),
+      chaosDelta: chaosDeltaSchema("Optional oracle chaos nudge (kept within 1-9): +1 if the session ended out of control, -1 if the party held it."),
     }).strict(),
   },
   async ({ recap, summary, sceneAnchor, voiceNotes, relationships, openPromises, chaosDelta }) => {
@@ -3912,7 +4097,7 @@ server.registerTool(
       const entry = campaign.closeSession(
         recap,
         summary,
-        hasOptions ? { sceneAnchor, voiceNotes, relationships, openPromises, chaosDelta } : undefined,
+        hasOptions ? { sceneAnchor, voiceNotes, relationships, openPromises, chaosDelta: chaosDelta as -1 | 1 | undefined } : undefined,
       )
       const benniesRefreshed = campaign.soloRules?.benniesPerSession
         ? syncPartyBennies(campaign, { resetToFull: true })
@@ -3943,7 +4128,7 @@ server.registerTool(
       "Once set, get_campaign shows worldClock and party_short_rest (+1h) / party_long_rest (+8h) advance it automatically.",
     inputSchema: z.object({
       year: z.number().int().optional().describe("Dalereckoning year (e.g. 1492). Defaults to existing year or 1492 DR."),
-      month: z.union([z.string(), z.number().int().min(1).max(12)]).optional().describe('Harptos month name ("Marpenoth"), alias ("Leaffall"), or number 1-12. Mutually exclusive with festival.'),
+      month: z.string().trim().min(1).optional().describe('Harptos month name ("Marpenoth"), alias ("Leaffall"), or number "1"-"12". Mutually exclusive with festival.'),
       day: z.number().int().min(1).max(30).optional().describe("Day of the month (1-30). Defaults to 1 when changing month without day."),
       festival: z.string().optional().describe('Intercalary festival day: "Midwinter", "Greengrass", "Midsummer", "Shieldmeet" (leap years only), "Highharvestide", or "The Feast of the Moon". Mutually exclusive with month/day.'),
       hour: z.number().int().min(0).max(23).optional().describe("Hour of day (0-23). Defaults to existing hour or 8 on first set."),
@@ -4368,7 +4553,7 @@ server.registerTool(
         if (campaign) {
           const desc = `${res.profile.size.replace("_", " ")} (pop ~${res.profile.population}, law: ${res.profile.lawStrictness}). ${res.profile.notableFeature ?? ""}`.trim()
           const existing = campaign.locations.find(
-            l => l.name.trim().toLowerCase() === res.name.trim().toLowerCase(),
+            l => normName(l.name) === normName(res.name),
           )
           campaign.upsertLocation(res.name, {
             ...(existing?.description ? {} : { description: desc }),
@@ -4383,7 +4568,7 @@ server.registerTool(
     }
     if (input.action === "district_event") {
       const loc = input.name && campaign
-        ? campaign.locations.find(l => l.name.trim().toLowerCase() === input.name!.trim().toLowerCase())
+        ? campaign.locations.find(l => normName(l.name) === normName(input.name!))
         : undefined
       const disorderMod = input.disorderMod ?? loc?.settlement?.disorderMod ?? 0
       const dtype = (input.districtType ?? "general").trim().toLowerCase()
@@ -4406,7 +4591,7 @@ server.registerTool(
       return reply(res.summaryLine, res)
     }
     const loc = input.name && campaign
-      ? campaign.locations.find(l => l.name.trim().toLowerCase() === input.name!.trim().toLowerCase())
+      ? campaign.locations.find(l => normName(l.name) === normName(input.name!))
       : undefined
     const res = generateMerchantStock({
       settlementSize: input.size ?? loc?.settlement?.size ?? "small_town",
@@ -4420,8 +4605,8 @@ server.registerTool(
         throw new Error(`Cannot attach merchant stock to "${input.attachToNpc.trim()}" because no campaign is active.`)
       }
       const shopEntries = res.stock.map(s => ({ itemName: s.itemName, price: s.price }))
-      const wanted = input.attachToNpc.trim().toLowerCase()
-      const npcMatch = campaign.npcs.find(n => n.name.trim().toLowerCase() === wanted)
+      const wanted = normName(input.attachToNpc)
+      const npcMatch = campaign.npcs.find(n => normName(n.name) === wanted)
       if (!npcMatch) {
         throw new Error(`NPC "${input.attachToNpc}" not found in campaign "${campaign.name}". Create them with upsert_npc first.`)
       }
@@ -4469,6 +4654,12 @@ server.registerTool(
     return withCampaign(campaign => {
       if (input.action === "adjust_renown") {
         if (!input.faction?.trim()) throw new Error('run_downtime action "adjust_renown" requires `faction`.')
+        if (input.renownDelta !== undefined && input.renown !== undefined) {
+          throw new Error('Pass either `renownDelta` or `renown`, not both.')
+        }
+        if (input.renownDelta === undefined && input.renown === undefined && input.notes === undefined) {
+          throw new Error('run_downtime action "adjust_renown" requires `renownDelta`, `renown`, or `notes`.')
+        }
         const standing = campaign.upsertFaction(input.faction, {
           delta: input.renownDelta,
           renown: input.renown,
@@ -4486,7 +4677,7 @@ server.registerTool(
         throw new Error(`"${loadedChar.name}" is dead or at 0 HP and cannot recuperate until healed to at least 1 HP.`)
       }
       const res = resolveDowntimeActivity({
-        character: trimmedChar,
+        character: loadedChar ? loadedChar.name : trimmedChar,
         activity: input.activity,
         days: input.days,
         lifestyle: input.lifestyle,
@@ -4528,6 +4719,8 @@ server.registerTool(
             exhaustionLevel: char.exhaustionLevel(),
           }
           charChanged = true
+          saveAndSync(char)
+          charChanged = false
           if (prevConc) {
             clearSustainedSpellEffect(char.name, prevConc, { partyMembers: campaign.partyMembers })
           }
@@ -4622,14 +4815,20 @@ server.registerTool(
       takenNames: campaign ? campaign.namesInPlay() : [],
       existingQuestNames: campaign ? campaign.quests.map(q => q.name) : [],
     })
-    if (saveToCampaign && campaign) {
-      campaign.addArc(result.arcPreview)
-      campaign.addLogEntry(`New emergent villain arc seeded: ${result.arcPreview.quest.name}`)
-      saveCampaign(campaign, false)
+    let warning: string | undefined
+    if (saveToCampaign) {
+      if (campaign) {
+        campaign.addArc(result.arcPreview)
+        campaign.addLogEntry(`New emergent villain arc seeded: ${result.arcPreview.quest.name}`)
+        saveCampaign(campaign, false)
+      } else {
+        warning = `No active campaign found; villain "${result.name}" was generated but not saved.`
+      }
     }
     return reply(result.summaryLine + (saveToCampaign && campaign ? " [saved to campaign]" : ""), {
       ...result,
       savedToCampaign: Boolean(saveToCampaign && campaign),
+      ...(warning ? { warning } : {}),
     })
   },
 )
@@ -4714,8 +4913,8 @@ server.registerTool(
         .int()
         .optional()
         .describe("1-indexed position in the quest's escalationStages the campaign has reached"),
-      milestone: z.literal(true).optional().describe("Mark one milestone on an existing quest's progress track"),
-      remove: z.literal(true).optional().describe("Remove the quest instead"),
+      milestone: trueFlag("Mark one milestone on an existing quest's progress track"),
+      remove: trueFlag("Remove the quest instead"),
     }).strict(),
   },
   async ({ name, remove, ...fields }) => {
@@ -4727,7 +4926,10 @@ server.registerTool(
     const { line, data } = withCampaign(campaign => {
       // Keyed by the quest object, which updateQuest changes in place, so its state before this call is known whatever the name's spelling.
       const before = new Map(campaign.quests.map(q => [q, { status: q.status, escalationStage: q.escalationStage }]))
-      const { created, quest } = campaign.upsertQuest(name, fields)
+      const { created, quest } = campaign.upsertQuest(name, {
+        ...fields,
+        milestone: fields.milestone ? true : undefined,
+      })
       const was = before.get(quest)
       const xp = was ? payQuestXP(campaign, quest, was) : { paid: [] }
       const line = xp.paid.flatMap(p => p.awards.map(a => `${a.name} +${a.xpGained} XP (${p.reason})${a.readyToLevel ? ", ready to level up" : ""}`)).join("; ")
@@ -4740,8 +4942,8 @@ server.registerTool(
 const shopStockSchema = z.array(
   z.object({
     itemName: z.string().describe("Name of the item for sale"),
-    price: z.number().finite().positive().describe("Price in gp: above 0, and from half to triple the catalog value when the catalog knows the item"),
-  }),
+    price: positiveNumber(1_000_000, "Price in gp: above 0, and from half to triple the catalog value when the catalog knows the item"),
+  }).strict(),
 )
 
 server.registerTool(
@@ -4775,7 +4977,7 @@ server.registerTool(
         .describe(
           "This NPC's shop stock (replacing any they had), making them a vendor. Stock is infinite/always-available -- buy_item never decrements it.",
         ),
-      remove: z.literal(true).optional().describe("Remove the NPC instead"),
+      remove: trueFlag("Remove the NPC instead"),
     }).strict(),
   },
   async ({ name, remove, ...fields }) => {
@@ -4800,7 +5002,7 @@ server.registerTool(
       "Add a saved character (by name) to the campaign's traveling party, or with remove: true take them out of it. Adding needs the character to exist (create_character_from_srd, generate_companion) and not be in the party already.",
     inputSchema: z.object({
       name: z.string().describe("Name of the character"),
-      remove: z.literal(true).optional().describe("Remove them from the party instead"),
+      remove: trueFlag("Remove them from the party instead"),
     }).strict(),
   },
   async ({ name, remove }) => {
@@ -4867,7 +5069,7 @@ server.registerTool(
       description: z.string().optional().describe("What it's like. Required to create one."),
       notes: z.string().optional().describe("Anything worth remembering about it"),
       wanderers: z.array(z.string()).optional().describe('What wanders here: SRD monster types (e.g. "undead", "beast"), or "monster:<exact SRD name>" for one story creature'),
-      remove: z.literal(true).optional().describe("Remove the location instead"),
+      remove: trueFlag("Remove the location instead"),
     }).strict(),
   },
   async ({ name, remove, ...fields }) => {

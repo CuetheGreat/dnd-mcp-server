@@ -110,6 +110,23 @@ describe("oracleCandidates", () => {
     });
     assert.deepEqual(oracleCandidates(campaign).npcs.map(n => n.name), ["Sera"]);
   });
+
+  test("held quest without nextStage omits 'undefined' and unintroduced NPC true name stays out of logLine", () => {
+    const campaign = new Campaign({
+      name: "Oracle Edge Test",
+      quests: [{ name: "Final Ritual", status: "active", notes: "", escalationStages: ["One", "Two"], escalationStage: 2, movedThisSession: true }],
+      npcs: [{ name: "Maren Vane", description: "Mastermind", disposition: "hostile (hidden)", nameKnown: false, alias: "Hooded stranger" }],
+    });
+    const c = oracleCandidates(campaign);
+    const heldEvent = rollOracleEvent({ ...none, quests: c.quests }, seq(0));
+    assert.equal(heldEvent.guidance, `Show a sign that "Final Ritual" is gathering: don't move it on.`);
+    assert.ok(!heldEvent.guidance.includes("undefined"));
+
+    const hiddenNpcResult = askOracle("even", 5, { ...none, npcs: c.npcs }, seq(0.435, 0, 0));
+    assert.equal(hiddenNpcResult.randomEvent?.referent?.kind, "npc");
+    assert.ok(!hiddenNpcResult.logLine!.includes("Maren Vane"));
+    assert.ok(hiddenNpcResult.logLine!.includes("Hooded stranger"));
+  });
 });
 
 describe("pickPrices", () => {

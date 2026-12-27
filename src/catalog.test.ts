@@ -55,4 +55,13 @@ describe("lore", () => {
     const seeds = loreList("campaign_seed", 100);
     assert.equal((loreFind("campaign_seed", seeds.entries[0].name) as { id: string }).id, seeds.entries[0].name);
   });
+
+  test("srdList and loreList clamp negative limit/offset instead of slicing from the end", () => {
+    const page = srdList("condition", "2014", -1, -5);
+    assert.equal(page.offset, 0);
+    assert.deepEqual(page.entries, []);
+    const lpage = loreList("npc", -1, -2);
+    assert.equal(lpage.offset, 0);
+    assert.deepEqual(lpage.entries, []);
+  });
 });

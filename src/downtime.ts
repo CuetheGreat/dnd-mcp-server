@@ -45,6 +45,7 @@ export interface FactionStanding {
 
 /** Derives a human-readable standing rank from numeric faction renown. */
 export function renownRank(renown: number): string {
+  if (!Number.isFinite(renown)) return "Neutral / Outsider"
   if (renown <= -10) return "Hunted / Bitter Enemy"
   if (renown < 0) return "Distrusted / Disfavored"
   if (renown < 3) return "Neutral / Outsider"
@@ -56,19 +57,23 @@ export function renownRank(renown: number): string {
 
 export function normalizeFactions(raw: unknown): FactionStanding[] | undefined {
   if (!Array.isArray(raw)) return undefined
-  const out: FactionStanding[] = []
+  const byKey = new Map<string, FactionStanding>()
   for (const item of raw) {
     if (!item || typeof item !== "object") continue
     const e = item as Record<string, unknown>
     if (typeof e.name !== "string" || !e.name.trim()) continue
+    const name = e.name.trim()
+    const key = name.toLowerCase().replace(/\s+/g, " ")
     const renown = typeof e.renown === "number" && Number.isFinite(e.renown) ? Math.round(e.renown) : 0
-    out.push({
-      name: e.name.trim(),
+    const existing = byKey.get(key)
+    byKey.set(key, {
+      name: existing?.name ?? name,
       renown,
       rank: renownRank(renown),
-      ...(typeof e.notes === "string" && e.notes.trim() ? { notes: e.notes.trim() } : {}),
+      ...(typeof e.notes === "string" && e.notes.trim() ? { notes: e.notes.trim() } : existing?.notes ? { notes: existing.notes } : {}),
     })
   }
+  const out = [...byKey.values()]
   return out.length ? out : undefined
 }
 
@@ -151,8 +156,19 @@ export interface DowntimeResult {
 
 /** Resolves a multi-day downtime stretch, computing lifestyle expenses, earnings/progress, renown shift, and complications. */
 export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.random): DowntimeResult {
+  const character = input.character.trim()
+  if (!character) throw new Error("Downtime requires a non-empty `character`.")
+  if (!DOWNTIME_ACTIVITIES.includes(input.activity)) {
+    throw new Error(`Unknown downtime activity "${String(input.activity)}". Valid activities: ${DOWNTIME_ACTIVITIES.join(", ")}.`)
+  }
+  if (!Number.isFinite(input.days) || input.days < 1) {
+    throw new Error(`Downtime days must be a finite number >= 1, got ${input.days}.`)
+  }
+  if (input.checkTotal !== undefined && !Number.isFinite(input.checkTotal)) {
+    throw new Error(`Downtime checkTotal must be a finite number, got ${input.checkTotal}.`)
+  }
   const days = Math.max(1, Math.min(365, Math.round(input.days)))
-  const lifestyle: LifestyleTier = input.lifestyle ?? "modest"
+  const lifestyle: LifestyleTier = input.lifestyle && input.lifestyle in LIFESTYLE_GP_PER_DAY ? input.lifestyle : "modest"
   const lifestyleCostGp = Number((LIFESTYLE_GP_PER_DAY[lifestyle] * days).toFixed(2))
   const fallbackMod = input.defaultCheckMod !== undefined && Number.isFinite(input.defaultCheckMod) ? Math.round(input.defaultCheckMod) : 2
   const checkTotal = input.checkTotal !== undefined ? Math.round(input.checkTotal) : rollDie(20, rng) + fallbackMod
@@ -189,7 +205,7 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
     case "craft": {
       // 2024 PHB crafting pace: 10 gp market value/day (5 gp material cost/day).
       const marketValue = days * (outcomeTier === "exceptional" ? 15 : outcomeTier === "strong" ? 12 : outcomeTier === "modest" ? 10 : 5)
-      const materialCost = Math.round(marketValue / 2)
+      const materialCost = Number((marketValue / 2).toFixed(2))
       goldDeltaGp = -materialCost
       outcome = `Crafted ${marketValue} gp worth of progress${subject} (materials cost ${materialCost} gp).`
       break
@@ -213,7 +229,7 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
     }
     case "work": {
       const rate = outcomeTier === "poor" ? 0.5 : outcomeTier === "modest" ? 2 : outcomeTier === "strong" ? 4 : 6
-      goldDeltaGp = Math.round(days * rate)
+      goldDeltaGp = Number((days * rate).toFixed(2))
       outcome = `Earned ${goldDeltaGp} gp through honest trade or guard work${subject} (${rate} gp/day).`
       if (outcomeTier === "exceptional" && input.faction) renownDelta = workweeks
       break
@@ -243,10 +259,11 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
       break
     }
     case "recuperate": {
+      const exhaustionNote = days === 1 ? "1 level of Exhaustion cleared" : `up to ${days} levels of Exhaustion cleared`
       outcome =
         outcomeTier === "poor"
-          ? `Slow recovery over ${days} day(s): full HP and Exhaustion cleared, but lingering soreness remains.`
-          : `Thorough recovery over ${days} day(s): full HP/Hit Dice, Exhaustion cleared, and advantage on saving throws against one lingering poison or disease for 24 hours.`
+          ? `Slow recovery over ${days} day(s): full HP and ${exhaustionNote}, but lingering soreness remains.`
+          : `Thorough recovery over ${days} day(s): full HP/Hit Dice, ${exhaustionNote}, and advantage on saving throws against one lingering poison or disease for 24 hours.`
       break
     }
     case "temple_service": {
@@ -270,7 +287,7 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
   const compStr = complication ? " [complication!]" : ""
 
   return {
-    character: input.character,
+    character,
     activity: input.activity,
     days,
     lifestyle,
@@ -282,6 +299,6 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
     outcome,
     renownDelta,
     ...(complication ? { complication } : {}),
-    summaryLine: `Downtime (${input.character}, ${input.activity}, ${days}d ${lifestyle}): check ${checkTotal} (${outcomeTier}, ${netStr}${renownStr})${compStr}`,
+    summaryLine: `Downtime (${character}, ${input.activity}, ${days}d ${lifestyle}): check ${checkTotal} (${outcomeTier}, ${netStr}${renownStr})${compStr}`,
   }
 }

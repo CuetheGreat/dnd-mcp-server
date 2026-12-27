@@ -62,17 +62,38 @@ export interface SkillChallengeState {
   startedAt: string
 }
 
+const VALID_ENVIRONMENTS = new Set<string>(CHALLENGE_ENVIRONMENTS)
+
 function isVignetteSpec(item: unknown): item is VignetteChallengeSpec {
   if (!item || typeof item !== "object") return false
   const e = item as Record<string, unknown>
-  return (
-    typeof e.title === "string" &&
-    typeof e.situation === "string" &&
-    Array.isArray(e.checks) &&
-    e.checks.length > 0 &&
-    typeof e.onSuccess === "string" &&
-    typeof e.onFailure === "string"
-  )
+  if (
+    typeof e.title !== "string" ||
+    !e.title.trim() ||
+    typeof e.environment !== "string" ||
+    !VALID_ENVIRONMENTS.has(e.environment) ||
+    typeof e.situation !== "string" ||
+    !e.situation.trim() ||
+    !Array.isArray(e.checks) ||
+    e.checks.length === 0 ||
+    typeof e.onSuccess !== "string" ||
+    !e.onSuccess.trim() ||
+    typeof e.onFailure !== "string" ||
+    !e.onFailure.trim()
+  ) {
+    return false
+  }
+  return e.checks.every(c => {
+    if (!c || typeof c !== "object") return false
+    const chk = c as Record<string, unknown>
+    return (
+      typeof chk.skill === "string" &&
+      chk.skill.trim().length > 0 &&
+      typeof chk.baseDc === "number" &&
+      Number.isFinite(chk.baseDc) &&
+      (chk.scalesWithTier === undefined || typeof chk.scalesWithTier === "boolean")
+    )
+  })
 }
 
 /** Rolls a tier-scaled non-combat skill challenge vignette matching the requested environment. */
@@ -119,6 +140,13 @@ export function startExtendedSkillChallenge(input: {
   if (!name) throw new Error("Skill challenge name can't be empty.")
   const stakes = input.stakes.trim()
   if (!stakes) throw new Error("Skill challenge stakes can't be empty.")
+  if (!Number.isFinite(input.baseDc)) throw new Error(`Skill challenge baseDc must be a finite number, got ${input.baseDc}.`)
+  if (input.targetSuccesses !== undefined && !Number.isFinite(input.targetSuccesses)) {
+    throw new Error(`Skill challenge targetSuccesses must be a finite number, got ${input.targetSuccesses}.`)
+  }
+  if (input.maxFailures !== undefined && !Number.isFinite(input.maxFailures)) {
+    throw new Error(`Skill challenge maxFailures must be a finite number, got ${input.maxFailures}.`)
+  }
   const baseDc = Math.max(5, Math.min(35, Math.round(input.baseDc)))
   const targetSuccesses = Math.max(2, Math.min(12, Math.round(input.targetSuccesses ?? 3)))
   const maxFailures = Math.max(1, Math.min(6, Math.round(input.maxFailures ?? 3)))
@@ -158,6 +186,9 @@ export function recordSkillChallengeCheck(
   if (!character) throw new Error("Skill challenge check requires a non-empty `character`.")
   if (!skill) throw new Error("Skill challenge check requires a non-empty `skill`.")
   if (!Number.isFinite(input.total)) throw new Error(`Skill challenge check total must be a finite number, got ${input.total}.`)
+  if (input.dc !== undefined && !Number.isFinite(input.dc)) {
+    throw new Error(`Skill challenge check dc must be a finite number, got ${input.dc}.`)
+  }
   const dc = input.dc !== undefined ? Math.max(5, Math.min(35, Math.round(input.dc))) : state.baseDc
   const success = input.total >= dc
   const repeated = state.attempts.some(
@@ -218,17 +249,46 @@ export function recordSkillChallengeCheck(
 export function normalizeSkillChallenge(raw: SkillChallengeState | undefined): SkillChallengeState | undefined {
   if (!raw || typeof raw !== "object" || typeof raw.name !== "string" || !raw.name.trim()) return undefined
   const status = raw.status === "succeeded" || raw.status === "failed" ? raw.status : "active"
+  const allowedSkills = Array.isArray(raw.allowedSkills)
+    ? raw.allowedSkills.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map(s => s.trim())
+    : []
+  const attempts: SkillChallengeAttempt[] = Array.isArray(raw.attempts)
+    ? raw.attempts
+        .filter((a): a is SkillChallengeAttempt => {
+          if (!a || typeof a !== "object") return false
+          const e = a as unknown as Record<string, unknown>
+          return (
+            typeof e.character === "string" &&
+            e.character.trim().length > 0 &&
+            typeof e.skill === "string" &&
+            e.skill.trim().length > 0 &&
+            typeof e.total === "number" &&
+            Number.isFinite(e.total) &&
+            typeof e.dc === "number" &&
+            Number.isFinite(e.dc) &&
+            typeof e.success === "boolean"
+          )
+        })
+        .map(a => ({
+          character: a.character.trim(),
+          skill: a.skill.trim(),
+          total: a.total,
+          dc: a.dc,
+          success: a.success,
+          ...(typeof a.note === "string" && a.note.trim() ? { note: a.note.trim() } : {}),
+        }))
+    : []
   return {
     name: raw.name.trim(),
     stakes: typeof raw.stakes === "string" ? raw.stakes : "",
-    baseDc: typeof raw.baseDc === "number" && Number.isFinite(raw.baseDc) ? Math.round(raw.baseDc) : 13,
-    targetSuccesses: typeof raw.targetSuccesses === "number" && raw.targetSuccesses >= 1 ? Math.round(raw.targetSuccesses) : 3,
-    maxFailures: typeof raw.maxFailures === "number" && raw.maxFailures >= 1 ? Math.round(raw.maxFailures) : 3,
-    successes: typeof raw.successes === "number" && raw.successes >= 0 ? Math.round(raw.successes) : 0,
-    failures: typeof raw.failures === "number" && raw.failures >= 0 ? Math.round(raw.failures) : 0,
-    ...(Array.isArray(raw.allowedSkills) && raw.allowedSkills.length ? { allowedSkills: raw.allowedSkills.filter(s => typeof s === "string") } : {}),
-    attempts: Array.isArray(raw.attempts) ? raw.attempts : [],
+    baseDc: typeof raw.baseDc === "number" && Number.isFinite(raw.baseDc) ? Math.max(5, Math.min(35, Math.round(raw.baseDc))) : 13,
+    targetSuccesses: typeof raw.targetSuccesses === "number" && Number.isFinite(raw.targetSuccesses) && raw.targetSuccesses >= 1 ? Math.round(raw.targetSuccesses) : 3,
+    maxFailures: typeof raw.maxFailures === "number" && Number.isFinite(raw.maxFailures) && raw.maxFailures >= 1 ? Math.round(raw.maxFailures) : 3,
+    successes: typeof raw.successes === "number" && Number.isFinite(raw.successes) && raw.successes >= 0 ? Math.round(raw.successes) : 0,
+    failures: typeof raw.failures === "number" && Number.isFinite(raw.failures) && raw.failures >= 0 ? Math.round(raw.failures) : 0,
+    ...(allowedSkills.length ? { allowedSkills } : {}),
+    attempts,
     status,
-    startedAt: typeof raw.startedAt === "string" ? raw.startedAt : new Date().toISOString(),
+    startedAt: typeof raw.startedAt === "string" && raw.startedAt.trim() ? raw.startedAt.trim() : new Date().toISOString(),
   }
 }

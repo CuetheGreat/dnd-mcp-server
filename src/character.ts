@@ -52,22 +52,56 @@ export interface Condition {
  * Character-independent so it can also back an ad-hoc/monster `Combatant`'s conditions
  * (`Encounter.addCondition`, encounter.ts) -- `Character` delegates to this for its own `addCondition`.
  */
+const CANONICAL_CONDITION_NAMES: Record<string, string> = {
+  blinded: "Blinded",
+  charmed: "Charmed",
+  deafened: "Deafened",
+  exhaustion: "Exhaustion",
+  frightened: "Frightened",
+  grappled: "Grappled",
+  incapacitated: "Incapacitated",
+  invisible: "Invisible",
+  paralyzed: "Paralyzed",
+  petrified: "Petrified",
+  poisoned: "Poisoned",
+  prone: "Prone",
+  restrained: "Restrained",
+  stunned: "Stunned",
+  unconscious: "Unconscious",
+}
+
+function canonicalConditionName(name: string): string {
+  const trimmed = name.trim()
+  return CANONICAL_CONDITION_NAMES[trimmed.toLowerCase()] ?? trimmed
+}
+
 export function addConditionToList(
   conditions: Condition[],
   name: string,
   options?: { level?: number; roundsRemaining?: number; kind?: "buff" | "debuff"; note?: string; acBonus?: number; sourceCaster?: string },
 ): Condition[] {
-  if ((options?.level ?? 1) < 1) throw new Error(`Condition level must be at least 1, got ${options?.level}.`)
-  if ((options?.roundsRemaining ?? 1) < 1) throw new Error(`roundsRemaining must be at least 1, got ${options?.roundsRemaining}.`)
-  const nameLower = name.trim().toLowerCase()
-  const existing = conditions.find(c => c.name.toLowerCase() === nameLower)
-  if (name === "Exhaustion") {
+  const canonical = canonicalConditionName(name)
+  if (!canonical) throw new Error("Condition name must be non-empty.")
+  if (options?.level !== undefined && (!Number.isInteger(options.level) || options.level < 1)) {
+    throw new Error(`Condition level must be at least 1, got ${options.level}.`)
+  }
+  if (options?.roundsRemaining !== undefined && (!Number.isInteger(options.roundsRemaining) || options.roundsRemaining < 1)) {
+    throw new Error(`roundsRemaining must be at least 1, got ${options.roundsRemaining}.`)
+  }
+  if (options?.acBonus !== undefined && !Number.isFinite(options.acBonus)) {
+    throw new Error(`Condition acBonus must be a finite number, got ${options.acBonus}.`)
+  }
+  const nameLower = canonical.toLowerCase()
+  const existing = conditions.find(c => c.name.trim().toLowerCase() === nameLower)
+  if (nameLower === "exhaustion") {
     const increase = options?.level ?? 1
     return existing
       ? conditions.map(c =>
-          c.name === "Exhaustion" ? { ...c, level: Math.min((c.level ?? 0) + increase, 6) } : c,
+          c.name.trim().toLowerCase() === "exhaustion"
+            ? { ...c, name: "Exhaustion", level: Math.min((c.level ?? 0) + increase, 6) }
+            : c,
         )
-      : [...conditions, { name, level: Math.min(increase, 6) }]
+      : [...conditions, { name: "Exhaustion", level: Math.min(increase, 6) }]
   }
   const extra: Partial<Condition> = {
     ...(options?.roundsRemaining !== undefined ? { roundsRemaining: options.roundsRemaining } : {}),
@@ -78,10 +112,10 @@ export function addConditionToList(
   }
   if (existing) {
     return Object.keys(extra).length > 0
-      ? conditions.map(c => (c.name.toLowerCase() === nameLower ? { ...c, ...extra } : c))
+      ? conditions.map(c => (c.name.trim().toLowerCase() === nameLower ? { ...c, ...extra } : c))
       : conditions
   }
-  return [...conditions, { name, ...extra }]
+  return [...conditions, { name: canonical, ...extra }]
 }
 
 /**
@@ -95,17 +129,21 @@ export function removeConditionFromList(
   name: string,
   options?: { levels?: number },
 ): Condition[] {
-  if ((options?.levels ?? 1) < 1) throw new Error(`levels must be at least 1, got ${options?.levels}.`)
-  if (name === "Exhaustion" && options?.levels !== undefined) {
-    const existing = conditions.find(c => c.name === "Exhaustion")
+  if (options?.levels !== undefined && (!Number.isInteger(options.levels) || options.levels < 1)) {
+    throw new Error(`levels must be at least 1, got ${options.levels}.`)
+  }
+  const nameLower = name.trim().toLowerCase()
+  if (nameLower === "exhaustion" && options?.levels !== undefined) {
+    const existing = conditions.find(c => c.name.trim().toLowerCase() === "exhaustion")
     if (!existing) return conditions
     const newLevel = (existing.level ?? 0) - options.levels
     return newLevel < 1
-      ? conditions.filter(c => c.name !== "Exhaustion")
-      : conditions.map(c => (c.name === "Exhaustion" ? { ...c, level: newLevel } : c))
+      ? conditions.filter(c => c.name.trim().toLowerCase() !== "exhaustion")
+      : conditions.map(c =>
+          c.name.trim().toLowerCase() === "exhaustion" ? { ...c, name: "Exhaustion", level: newLevel } : c,
+        )
   }
-  const nameLower = name.trim().toLowerCase()
-  return conditions.filter(c => c.name.toLowerCase() !== nameLower)
+  return conditions.filter(c => c.name.trim().toLowerCase() !== nameLower)
 }
 
 /**
@@ -127,7 +165,7 @@ export function tickConditionsList(conditions: Condition[]): Condition[] {
 /** Per-condition self-side effects on ability checks/attacks/saves, keyed by condition name. */
 /** 2024 Exhaustion penalty to every d20 test (2 per level), for any combatant's condition list. */
 export function exhaustionPenalty(conditions: Condition[]): number {
-  return 2 * (conditions.find(c => c.name === "Exhaustion")?.level ?? 0)
+  return 2 * (conditions.find(c => c.name.trim().toLowerCase() === "exhaustion")?.level ?? 0)
 }
 
 interface ConditionEffect {
@@ -415,17 +453,30 @@ export const freeCastResource = (spell: string) => `Free cast: ${spell}`
 
 const SLOT_CAPS: Record<string, number> = { armor: 1, shield: 1, weapon: 2 }
 
+const CONDITION_EFFECTS_BY_LOWER: Record<string, ConditionEffect> = Object.fromEntries(
+  Object.entries(CONDITION_EFFECTS).map(([k, v]) => [k.toLowerCase(), v]),
+)
+
+const TARGET_CONDITION_EFFECTS_BY_LOWER: Record<string, TargetConditionEffect> = Object.fromEntries(
+  Object.entries(TARGET_CONDITION_EFFECTS).map(([k, v]) => [k.toLowerCase(), v]),
+)
+
 /** A bare legacy condition string (pre-`Condition[]` saved data) normalizes to a nameless-effect entry; a bare "Exhaustion" string gets level 1 so its stacking arithmetic has a number to work with. */
 function normalizeCondition(raw: string | Condition): Condition {
   if (typeof raw === "string") {
-    return raw === "Exhaustion" ? { name: raw, level: 1 } : { name: raw }
+    const canonical = canonicalConditionName(raw)
+    return canonical === "Exhaustion" ? { name: "Exhaustion", level: 1 } : { name: canonical }
   }
-  return raw
+  const canonical = canonicalConditionName(raw.name)
+  if (canonical === "Exhaustion") {
+    return { ...raw, name: "Exhaustion", level: raw.level ?? 1 }
+  }
+  return canonical === raw.name ? raw : { ...raw, name: canonical }
 }
 
 function activeConditionEffects(conditions: Condition[]): ConditionEffect[] {
   return conditions
-    .map(c => CONDITION_EFFECTS[c.name])
+    .map(c => CONDITION_EFFECTS_BY_LOWER[c.name.trim().toLowerCase()])
     .filter((e): e is ConditionEffect => e !== undefined)
 }
 
@@ -619,7 +670,8 @@ export function resolveAttack(options: {
   let targetDisadvantage = false
   let autoCrit = false
   for (const condition of targetConditions ?? []) {
-    if (condition.name === "Prone") {
+    const condLower = condition.name.trim().toLowerCase()
+    if (condLower === "prone") {
       if (withinFiveFeet) {
         targetAdvantage = true
       } else {
@@ -627,7 +679,7 @@ export function resolveAttack(options: {
       }
       continue
     }
-    const effect = TARGET_CONDITION_EFFECTS[condition.name]
+    const effect = TARGET_CONDITION_EFFECTS_BY_LOWER[condLower]
     if (!effect) continue
     if (effect.attackerAdvantage) targetAdvantage = true
     if (effect.attackerDisadvantage) targetDisadvantage = true
@@ -735,8 +787,17 @@ export class Character {
       throw new Error(`ac must be a positive integer, got ${params.ac}.`)
     }
     const hp = params.hp ?? params.maxHP
-    if (hp < 0) {
+    if (!Number.isFinite(hp) || hp < 0) {
       throw new Error(`hp can't be negative, got ${hp}.`)
+    }
+    if (params.tempHP !== undefined && (!Number.isFinite(params.tempHP) || params.tempHP < 0)) {
+      throw new Error(`tempHP can't be negative, got ${params.tempHP}.`)
+    }
+    if (params.gold !== undefined && (!Number.isFinite(params.gold) || params.gold < 0)) {
+      throw new Error(`gold can't be negative, got ${params.gold}.`)
+    }
+    if (params.xp !== undefined && (!Number.isFinite(params.xp) || params.xp < 0)) {
+      throw new Error(`xp can't be negative, got ${params.xp}.`)
     }
 
     this.name = params.name
@@ -946,6 +1007,9 @@ export class Character {
       requiresHearing,
       bonus = 0,
     } = options ?? {}
+    if (!Number.isFinite(bonus)) {
+      throw new Error(`bonus must be a finite number, got ${bonus}.`)
+    }
     if (this.isIncapacitated() && !isSavingThrow && requiresAction) {
       throw new Error(`${this.name} is incapacitated and cannot take actions.`)
     }
@@ -1087,7 +1151,7 @@ export class Character {
    * halved, rounding down, before anything else. Returns the resulting hp.
    */
   takeDamage(amount: number, options?: { critical?: boolean; damageType?: string; damageCapPercent?: number }): number {
-    if (amount < 0) throw new Error(`Damage can't be negative, got ${amount}.`)
+    if (!Number.isFinite(amount) || amount < 0) throw new Error(`Damage can't be negative, got ${amount}.`)
     this.lastDamageCappedFrom = undefined
     this.lastDamageCappedTo = undefined
     if (options?.damageType && this.resistanceSource(options.damageType)) amount = Math.floor(amount / 2)
@@ -1125,6 +1189,7 @@ export class Character {
   private loseHP(amount: number, options?: { critical?: boolean }): number {
     const absorbed = Math.min(this.tempHP, amount)
     this.tempHP -= absorbed
+    if (absorbed > 0 && this.tempHP === 0) this.clearTempHP()
     const remaining = amount - absorbed
     if (this.hp === 0) {
       // 5e: damage at 0 hp is a failed death save (two on a critical); damage >= max hp kills outright.
@@ -1156,6 +1221,15 @@ export class Character {
     amount: number,
     options?: { source?: string; expiresIn?: { rounds: number } | { rest: "shortRest" | "longRest" } },
   ): number {
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new Error(`tempHP can't be negative, got ${amount}.`)
+    }
+    if (options?.expiresIn && "rounds" in options.expiresIn) {
+      if (!Number.isInteger(options.expiresIn.rounds) || options.expiresIn.rounds < 1) {
+        throw new Error(`tempHP expiresIn.rounds must be a positive integer, got ${options.expiresIn.rounds}.`)
+      }
+    }
+    if (amount === 0) return this.tempHP
     if (amount >= this.tempHP) {
       this.tempHP = amount
       this.tempHPSource = options?.source
@@ -1182,7 +1256,7 @@ export class Character {
    * dead (and longRest()/spendHitDice() heal through here, so they refuse too).
    */
   heal(amount: number): number {
-    if (amount < 0) throw new Error(`Healing can't be negative, got ${amount}.`)
+    if (!Number.isFinite(amount) || amount < 0) throw new Error(`Healing can't be negative, got ${amount}.`)
     if (this.isDead()) throw new Error(`${this.name} is dead and can't be healed.`)
     const wasDown = this.hp === 0
     this.hp = Math.min(this.hp + amount, this.maxHP)
@@ -1213,6 +1287,9 @@ export class Character {
     xpForNextLevel: number | null
   } {
     const roll = options?.roll ?? true
+    if (!Number.isInteger(hitDieSize) || hitDieSize < 2) {
+      throw new Error(`hitDieSize must be an integer >= 2, got ${hitDieSize}.`)
+    }
     const currentLevel = this.level ?? 1
     if (currentLevel >= 20) {
       throw new Error(`${this.name} is already at the level cap (20).`)
@@ -1252,8 +1329,11 @@ export class Character {
     hitDieSize: number,
     options?: { roll?: boolean },
   ): { rolls: number[]; hpGained: number } {
-    if (count < 1) {
+    if (!Number.isInteger(count) || count < 1) {
       throw new Error(`count must be at least 1, got ${count}.`)
+    }
+    if (!Number.isInteger(hitDieSize) || hitDieSize < 2) {
+      throw new Error(`hitDieSize must be an integer >= 2, got ${hitDieSize}.`)
     }
     if (count > this.hitDiceRemaining) {
       throw new Error(
@@ -1286,14 +1366,15 @@ export class Character {
     this.conditions = removeConditionFromList(this.conditions, name, options)
   }
 
-  /** True if a condition with this name is active. */
+  /** True if a condition with this name is active (case-insensitive). */
   hasCondition(name: string): boolean {
-    return this.conditions.some(c => c.name === name)
+    const target = name.trim().toLowerCase()
+    return this.conditions.some(c => c.name.trim().toLowerCase() === target)
   }
 
   /** Current Exhaustion level, or 0 if not active. */
   exhaustionLevel(): number {
-    return this.conditions.find(c => c.name === "Exhaustion")?.level ?? 0
+    return this.conditions.find(c => c.name.trim().toLowerCase() === "exhaustion")?.level ?? 0
   }
 
   /** 2024 Exhaustion penalty to every d20 test: 2 per level. */
@@ -1392,11 +1473,16 @@ export class Character {
    */
   private makeRoomInSlot(
     slot?: InventoryItem["slot"],
-    options?: { hand?: "main" | "off" | "ranged"; twoHanded?: boolean; exclude?: InventoryItem },
+    options?: { hand?: "main" | "off" | "ranged"; twoHanded?: boolean; evictMainHand?: boolean; exclude?: InventoryItem },
   ): string[] {
     if (slot === "shield") {
       const toUnequip = this.inventory.filter(
-        i => i !== options?.exclude && i.equipped && (i.slot === "shield" || (i.slot === "weapon" && i.hand === "off")),
+        i =>
+          i !== options?.exclude &&
+          i.equipped &&
+          (i.slot === "shield" ||
+            (i.slot === "weapon" && i.hand === "off") ||
+            (options?.evictMainHand && i.slot === "weapon" && i.hand === "main")),
       )
       for (const i of toUnequip) {
         i.equipped = false
@@ -1413,7 +1499,9 @@ export class Character {
           return false
         }
         if (options.hand === "off") {
-          return i.slot === "shield" || (i.slot === "weapon" && i.hand === "off")
+          if (i.slot === "shield" || (i.slot === "weapon" && i.hand === "off")) return true
+          if (options.evictMainHand && i.slot === "weapon" && i.hand === "main") return true
+          return false
         }
         if (options.hand === "ranged") {
           return i.slot === "weapon" && i.hand === "ranged"
@@ -1456,6 +1544,9 @@ export class Character {
    */
   addItem(item: Omit<InventoryItem, "equipped"> & { equipped?: boolean }): { unequipped: string[] } {
     const { equipped = false, ...rest } = item
+    if (rest.quantity !== undefined && (!Number.isInteger(rest.quantity) || rest.quantity < 1)) {
+      throw new Error(`Item quantity must be a positive integer, got ${rest.quantity}.`)
+    }
     if (rest.slot === "armor" && (rest.acBonus ?? 0) > 5) {
       throw new Error(
         `acBonus ${rest.acBonus} for a slot:"armor" item looks like a full AC rating, not a bonus -- pass only the item's magical bonus on top of Character.ac (e.g. +1 Chain Mail -> acBonus: 1).`,
@@ -1465,7 +1556,9 @@ export class Character {
     const stack = rest.quantity !== undefined ? this.inventory.find(i => i.name.toLowerCase() === rest.name.toLowerCase()) : undefined
     if (stack) {
       stack.quantity = (stack.quantity ?? 1) + rest.quantity!
-      return equipped && !stack.equipped ? this.equipItem(stack.name) : { unequipped: [] }
+      return equipped && !stack.equipped
+        ? this.equipItem(stack.name, { index: this.inventory.indexOf(stack), ...(rest.hand ? { hand: rest.hand } : {}) })
+        : { unequipped: [] }
     }
     const entry: InventoryItem = { ...rest, equipped: false }
     this.inventory.push(entry)
@@ -1473,7 +1566,8 @@ export class Character {
       return { unequipped: [] }
     }
     return this.withConTracking(() => {
-      const unequipped = this.makeRoomInSlot(entry.slot, { hand: entry.hand, exclude: entry })
+      const unequipped = this.makeRoomInSlot(entry.slot, { hand: entry.slot === "weapon" ? entry.hand : undefined, exclude: entry })
+      if (entry.slot !== "weapon") entry.hand = undefined
       this.markEquipped(entry)
       return { unequipped }
     })
@@ -1486,7 +1580,7 @@ export class Character {
    */
   equipItem(
     name: string,
-    indexOrOptions?: number | { index?: number; hand?: "main" | "off" | "ranged"; twoHanded?: boolean },
+    indexOrOptions?: number | { index?: number; hand?: "main" | "off" | "ranged"; twoHanded?: boolean; evictMainHand?: boolean },
   ): { unequipped: string[] } {
     const opts = typeof indexOrOptions === "number" ? { index: indexOrOptions } : (indexOrOptions ?? {})
     const byIdx =
@@ -1497,12 +1591,18 @@ export class Character {
     if (!item) {
       throw new Error(`"${name}" is not in ${this.name}'s inventory.`)
     }
-    if (item.equipped && (!opts.hand || item.hand === opts.hand)) {
+    const effectiveHand = item.slot === "weapon" ? opts.hand : undefined
+    if (item.equipped && (!effectiveHand || item.hand === effectiveHand)) {
       return { unequipped: [] }
     }
     return this.withConTracking(() => {
-      const unequipped = this.makeRoomInSlot(item.slot, { hand: opts.hand, twoHanded: opts.twoHanded, exclude: item })
-      if (opts.hand) item.hand = opts.hand
+      const unequipped = this.makeRoomInSlot(item.slot, {
+        hand: effectiveHand,
+        twoHanded: opts.twoHanded,
+        evictMainHand: opts.evictMainHand,
+        exclude: item,
+      })
+      if (effectiveHand) item.hand = effectiveHand
       this.markEquipped(item)
       return { unequipped }
     })
@@ -1528,6 +1628,9 @@ export class Character {
    * stack, or the whole entry when count is omitted or covers the rest. Throws if no item with that name exists.
    */
   removeItem(name: string, count?: number, index?: number): void {
+    if (count !== undefined && (!Number.isInteger(count) || count < 1)) {
+      throw new Error(`count must be a positive integer, got ${count}.`)
+    }
     const resolvedIndex =
       index !== undefined && index >= 0 && index < this.inventory.length && this.inventory[index].name === name
         ? index
@@ -1545,23 +1648,35 @@ export class Character {
     this.withConTracking(() => this.inventory.splice(resolvedIndex, 1))
   }
 
-  /** Records a spell, replacing an entry of the same name; with free uses, adds or updates their resource. */
+  /** Records a spell, replacing an entry of the same name (case-insensitive); with free uses, adds or updates their resource. */
   addSpell(spell: SheetSpell, freeUses?: number, recharge: Resource["recharge"] = "longRest"): void {
-    this.spells = [...this.spells.filter(s => s.name !== spell.name), { ...spell, ...(freeUses ? { free: true } : {}) }]
-    if (freeUses) this.addResource(freeCastResource(spell.name), freeUses, recharge)
-    else this.resources = this.resources.filter(r => r.name !== freeCastResource(spell.name))
+    const targetLower = spell.name.trim().toLowerCase()
+    const freeLower = freeCastResource(spell.name).toLowerCase()
+    this.spells = [
+      ...this.spells.filter(s => s.name.trim().toLowerCase() !== targetLower),
+      { ...spell, ...(freeUses ? { free: true } : {}) },
+    ]
+    if (freeUses) {
+      this.resources = this.resources.filter(r => r.name.toLowerCase() !== freeLower || r.name === freeCastResource(spell.name))
+      this.addResource(freeCastResource(spell.name), freeUses, recharge)
+    } else {
+      this.resources = this.resources.filter(r => r.name.toLowerCase() !== freeLower)
+    }
   }
 
-  /** Removes a recorded spell and its free-cast resource. Throws if it isn't on the sheet. */
+  /** Removes a recorded spell (case-insensitive) and its free-cast resource. Throws if it isn't on the sheet. */
   removeSpell(name: string): void {
-    if (!this.spells.some(s => s.name === name)) throw new Error(`"${name}" is not among ${this.name}'s spells.`)
-    this.spells = this.spells.filter(s => s.name !== name)
-    this.resources = this.resources.filter(r => r.name !== freeCastResource(name))
+    const targetLower = name.trim().toLowerCase()
+    const match = this.spells.find(s => s.name.trim().toLowerCase() === targetLower)
+    if (!match) throw new Error(`"${name}" is not among ${this.name}'s spells.`)
+    const freeLower = freeCastResource(match.name).toLowerCase()
+    this.spells = this.spells.filter(s => s.name.trim().toLowerCase() !== targetLower)
+    this.resources = this.resources.filter(r => r.name.toLowerCase() !== freeLower)
   }
 
   /** Adds a new named resource pool at full, or updates an existing one's max/recharge (clamping current down if max shrank below it). */
   addResource(name: string, max: number, recharge: Resource["recharge"]): void {
-    if (max < 1) throw new Error(`Resource max must be at least 1, got ${max}.`)
+    if (!Number.isInteger(max) || max < 1) throw new Error(`Resource max must be at least 1, got ${max}.`)
     const existing = this.resources.find(r => r.name === name)
     if (existing) {
       // A bigger pool (e.g. Sorcery Points at a new level) adds its new uses now; a smaller one caps current.
@@ -1575,13 +1690,13 @@ export class Character {
 
   /**
    * Spends `amount` (default 1) from a named resource pool. Returns false without mutating
-   * state if `amount` is less than 1, the pool doesn't exist, or it doesn't have enough
+   * state if `amount` is less than 1, non-integer, the pool doesn't exist, or it doesn't have enough
    * remaining -- running out of a class resource is normal gameplay state to branch on, not a
    * rule violation, so this reports failure rather than throwing.
    */
   useResource(name: string, amount = 1): boolean {
     const resource = this.resources.find(r => r.name === name)
-    if (amount < 1 || !resource || resource.current < amount) {
+    if (!Number.isInteger(amount) || amount < 1 || !resource || resource.current < amount) {
       return false
     }
     resource.current -= amount
@@ -1619,7 +1734,7 @@ export class Character {
   }
 
   addGold(amount: number): void {
-    if (amount < 0) {
+    if (!Number.isFinite(amount) || amount < 0) {
       throw new Error(`addGold amount must be non-negative, got ${amount}.`)
     }
     const gold = roundGold(this.gold + amount)
@@ -1629,12 +1744,12 @@ export class Character {
   }
 
   /**
-   * Spends gold. Returns false without mutating state if `amount` is negative or exceeds the
+   * Spends gold. Returns false without mutating state if `amount` is non-finite, negative, or exceeds the
    * current balance -- running out of gold is normal gameplay state to branch on, not a rule
    * violation, mirroring useResource's convention.
    */
   spendGold(amount: number): boolean {
-    if (amount < 0 || amount > this.gold) {
+    if (!Number.isFinite(amount) || amount < 0 || amount > this.gold) {
       return false
     }
     this.gold = roundGold(this.gold - amount)
@@ -1671,6 +1786,7 @@ export class Character {
    * doesn't survive one.
    */
   shortRest(): void {
+    if (this.isDead()) throw new Error(`${this.name} is dead and can't take a short rest.`)
     // A rest outlasts almost every concentration spell (most run a minute, the longest an hour).
     this.concentration = undefined
     for (const r of this.resources) {

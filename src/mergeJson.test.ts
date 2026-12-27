@@ -40,4 +40,13 @@ describe("mergeJson (scripts/mergeJson.ts)", () => {
     assert.equal(identity({ spell: "Shield" }), JSON.stringify({ spell: "Shield" }))
     assert.equal(identity({ form: " A Cube " }), "form:a cube")
   })
+
+  test("a brand-new paired leader+follower in additions copies both arrays", () => {
+    const merged = mergeJson(
+      { other: ["a"] },
+      { limits: ["Once a day."], limitGroups: ["meter"] },
+      { limits: "limitGroups" },
+    )
+    assert.deepEqual(merged, { other: ["a"], limits: ["Once a day."], limitGroups: ["meter"] })
+  })
 })

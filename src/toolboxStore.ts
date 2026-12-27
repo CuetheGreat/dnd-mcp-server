@@ -65,11 +65,16 @@ const localFileCache = new Map<string, CachedLocalFile>()
 
 /** Safely reads an optional local JSON file under `<dataDir>/toolbox/` with mtime+size caching; returns undefined if absent or invalid. */
 export function readLocalToolboxFile<T = unknown>(filename: string, root = dataDir): T | undefined {
-  const safeName = path.basename(filename)
+  const safeName = path.basename(filename).trim()
+  if (!safeName || safeName === "." || safeName === "..") return undefined
   const filePath = path.join(toolboxDir(root), safeName)
   let st: fs.Stats
   try {
     st = fs.statSync(filePath)
+    if (!st.isFile()) {
+      localFileCache.delete(filePath)
+      return undefined
+    }
   } catch {
     localFileCache.delete(filePath)
     return undefined
@@ -106,15 +111,15 @@ export function getToolboxList<T>(
       ? (localRaw as { entries: unknown[] }).entries
       : null
 
-  if (!localArray || localArray.length === 0) return baseList
+  if (!localArray || localArray.length === 0) return [...baseList]
 
   const validLocal = options.validate ? localArray.filter(options.validate) : (localArray as T[])
-  if (validLocal.length === 0) return baseList
+  if (validLocal.length === 0) return [...baseList]
 
   if (options.mode === "merge") {
     return [...baseList, ...validLocal]
   }
-  return validLocal
+  return [...validLocal]
 }
 
 /** Lists installed local toolbox pack filenames (for diagnostics/status). */
@@ -123,8 +128,9 @@ export function listInstalledToolboxPacks(root = dataDir): string[] {
   if (!fs.existsSync(dir)) return []
   try {
     return fs
-      .readdirSync(dir)
-      .filter(f => f.toLowerCase().endsWith(".json"))
+      .readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith(".json"))
+      .map(entry => entry.name)
       .sort()
   } catch {
     return []

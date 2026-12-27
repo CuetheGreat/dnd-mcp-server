@@ -50,4 +50,23 @@ describe("toolboxStore", () => {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  test("returns defensive copies so mutating a list never corrupts cached defaults, and ignores blank/directory filenames", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-tb-safe-"))
+    try {
+      const listA = getToolboxList<string>("verbs", "verbs.json", { root: tmp })
+      const originalLen = listA.length
+      listA.push("MutatedEntry")
+      const listB = getToolboxList<string>("verbs", "verbs.json", { root: tmp })
+      assert.equal(listB.length, originalLen)
+
+      assert.equal(readLocalToolboxFile("", tmp), undefined)
+      assert.equal(readLocalToolboxFile(".", tmp), undefined)
+      fs.mkdirSync(path.join(toolboxDir(tmp), "verbs.json"), { recursive: true })
+      assert.equal(readLocalToolboxFile("verbs.json", tmp), undefined)
+      assert.deepEqual(listInstalledToolboxPacks(tmp), [])
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

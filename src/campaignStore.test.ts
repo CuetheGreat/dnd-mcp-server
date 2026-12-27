@@ -122,6 +122,11 @@ describe("list", () => {
     const names = list().campaigns.map(c => c.name).sort();
     assert.deepEqual(names, ["First Listed", "Second Listed"]);
     assert.equal(list().campaigns.find(c => c.name === "First Listed")?.currentSummary, "Summary one.");
+
+    // Active pointer casing differences still mark the campaign active in list() (consistent with isActive)
+    setActive("first listed");
+    assert.equal(list().campaigns.find(c => c.name === "First Listed")?.active, true);
+    assert.equal(list().campaigns.find(c => c.name === "Second Listed")?.active, false);
   });
 
   test("returns an empty list when nothing is saved", () => {

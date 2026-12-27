@@ -28,6 +28,7 @@ describe("toolAnnotations", () => {
     }
     assert.equal(toolAnnotations("encounter_set_zone").idempotentHint, true);
     assert.equal(toolAnnotations("encounter_move_token").idempotentHint, true);
+    assert.equal(toolAnnotations("ui_move_token").idempotentHint, true);
     assert.deepEqual(toolAnnotations("ui_get_battle_map"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(toolAnnotations("set_campaign"), { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(toolAnnotations("set_time"), { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
@@ -35,6 +36,10 @@ describe("toolAnnotations", () => {
     assert.deepEqual(toolAnnotations("get_party_sheet"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(toolAnnotations("ui_get_party_sheet"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(toolAnnotations("ui_get_character_portrait"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    assert.deepEqual(toolAnnotations("ui_list_character_portraits"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    assert.deepEqual(toolAnnotations("ui_set_character_portrait"), { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    assert.deepEqual(toolAnnotations("roll_npc"), { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    assert.deepEqual(toolAnnotations("lore_seed_choices"), { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
     assert.deepEqual(toolAnnotations("get_world_map"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(toolAnnotations("ui_get_world_map"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(toolAnnotations("ui_get_map_image"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });

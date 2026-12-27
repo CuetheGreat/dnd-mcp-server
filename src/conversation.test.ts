@@ -179,3 +179,35 @@ test("renderer scrubs enemy AC, exact HP, enemy attack/save modifiers, and DM pa
   assert.doesNotMatch(res.markdown, /vs DC 13/)
   assert.doesNotMatch(res.markdown, /2d6\+4/)
 })
+
+test("sanitizer preserves party HP after leading verbs, preserves non-HP counters, and strips DC before the colon", () => {
+  const turn = new ConversationTurn(roster, {})
+  const res = turn.render([
+    { kind: "narration", text: "You rally and push forward." },
+    {
+      kind: "mechanics",
+      text: [
+        "Heal Hero (7/10 HP) | Second Wind (0/1) | Skill Challenge (2/4) | Spell slots (1/4)",
+        "Hero DEX save vs DC 15: d20 12 + 4 = 16 → success",
+        "Goblin DEX save vs DC 13: d20 4 + 2 = 6 → failure",
+      ].join("\n"),
+      sourceTool: "character_resource",
+    },
+  ])
+  assert.match(res.markdown, /Heal Hero \(7\/10 HP\)/)
+  assert.match(res.markdown, /Second Wind \(0\/1\)/)
+  assert.match(res.markdown, /Skill Challenge \(2\/4\)/)
+  assert.match(res.markdown, /Spell slots \(1\/4\)/)
+  assert.doesNotMatch(res.markdown, /vs DC 15|vs DC 13/)
+})
+
+test("sceneBlockSchema stays flat/Gemini-compatible while strictly enforcing per-kind fields", async () => {
+  const { sceneBlockSchema } = await import("./conversation.js")
+  assert.equal(sceneBlockSchema.safeParse({ kind: "narration", text: "Ok." }).success, true)
+  assert.equal(sceneBlockSchema.safeParse({ kind: "narration" }).success, false)
+  assert.equal(sceneBlockSchema.safeParse({ kind: "narration", text: "Ok.", speaker: "Kael" }).success, false)
+  assert.equal(sceneBlockSchema.safeParse({ kind: "companion", speaker: "Kael" }).success, true)
+  assert.equal(sceneBlockSchema.safeParse({ kind: "companion", speaker: "Kael", text: "Hi" }).success, false)
+  assert.equal(sceneBlockSchema.safeParse({ kind: "mechanics", text: "Roll 15", sourceTool: "roll" }).success, true)
+  assert.equal(sceneBlockSchema.safeParse({ kind: "mechanics", text: "Roll 15" }).success, false)
+})

@@ -100,7 +100,9 @@ export function srdLookup(category: string, name: string, ruleset?: Ruleset, det
 export function srdList(category: string, ruleset?: Ruleset, limit = 100, offset = 0): { ruleset: Ruleset; total: number; offset: number; entries: unknown[] } {
   const { source: s, ruleset: chosen } = source(category, ruleset)
   const all = s.list()
-  return { ruleset: chosen, total: all.length, offset, entries: all.slice(offset, offset + limit) }
+  const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 100
+  return { ruleset: chosen, total: all.length, offset: safeOffset, entries: all.slice(safeOffset, safeOffset + safeLimit) }
 }
 
 /** Lore kinds; campaign_seed is the premise gallery start_campaign seeds from; glossary holds local setting/canon reference entries. */
@@ -116,15 +118,17 @@ const LORE: Record<LoreKind, { list: () => Array<{ name?: string; id?: string; d
   glossary: { list: listGlossary, find: findGlossary },
 }
 
-const firstSentence = (text: string) => (text.match(/^.*?[.!?](\s|$)/)?.[0] ?? text).trim()
+const firstSentence = (text: string) => (text.match(/^.*?[.!?](?:\s|$)/s)?.[0] ?? text).trim()
 
 /** A page of one lore kind: names plus a one-sentence summary each (lore_find has the full entry). */
 export function loreList(kind: LoreKind, limit = 20, offset = 0): { total: number; offset: number; entries: { name: string; summary: string }[] } {
   const all = LORE[kind].list()
+  const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 20
   return {
     total: all.length,
-    offset,
-    entries: all.slice(offset, offset + limit).map(e => ({
+    offset: safeOffset,
+    entries: all.slice(safeOffset, safeOffset + safeLimit).map(e => ({
       name: e.name ?? e.id ?? "",
       summary: firstSentence(e.description ?? e.teaser ?? ""),
     })),

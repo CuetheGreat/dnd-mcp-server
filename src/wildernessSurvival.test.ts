@@ -1,6 +1,9 @@
 import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
+import fs from "fs"
+import os from "os"
+import path from "path"
 import { resolveCampProcedure, rollSeasonalWeather } from "./wildernessSurvival.js"
 
 const seq = (...xs: number[]) => () => xs.shift() ?? 0
@@ -31,6 +34,25 @@ describe("rollSeasonalWeather", () => {
     assert.doesNotMatch(arcticSummer.label, /warm downpour|humid|muggy/i)
     const aridSpring = rollSeasonalWeather("Spring", "arid", seq(0.15)) // d20 4 + 5 = 9
     assert.doesNotMatch(aridSpring.label, /cold rain|mud|drizzle/i)
+  })
+
+  test("every arid and arctic seasonal band is reachable across d20 rolls 1..20 (no dead climate bands)", () => {
+    for (const season of ["Winter", "Spring", "Summer", "Autumn"] as const) {
+      const aridLabels = new Set<string>()
+      const arcticLabels = new Set<string>()
+      for (let face = 1; face <= 20; face++) {
+        const r = (face - 0.5) / 20
+        aridLabels.add(rollSeasonalWeather(season, "arid", () => r).label)
+        arcticLabels.add(rollSeasonalWeather(season, "arctic", () => r).label)
+      }
+      assert.equal(aridLabels.size, 5, `arid ${season} should hit all 5 weather bands, got ${aridLabels.size}`)
+      assert.ok(arcticLabels.size >= 5, `arctic ${season} should hit all weather bands, got ${arcticLabels.size}`)
+    }
+    // Invalid runtime season/climate fall back cleanly instead of producing NaN
+    const fallback = rollSeasonalWeather("Monsoon" as never, "volcanic" as never, () => 0.5)
+    assert.equal(fallback.season, "Autumn")
+    assert.equal(fallback.climate, "temperate")
+    assert.equal(Number.isFinite(fallback.total), true)
   })
 })
 
@@ -78,5 +100,36 @@ describe("resolveCampProcedure", () => {
     assert.equal(innCamp.campDc, 0)
     assert.equal(innCamp.campQuality, "secure_shelter")
     assert.doesNotMatch(innCamp.summaryLine, /vs DC/i)
+  })
+
+  test("rejects invalid local camp-disturbance categories and guards NaN numeric inputs", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-camp-"))
+    try {
+      fs.mkdirSync(path.join(tmp, "toolbox"), { recursive: true })
+      fs.writeFileSync(
+        path.join(tmp, "toolbox", "camp-disturbances.json"),
+        JSON.stringify([
+          { category: "bogus_category", text: "Should be ignored" },
+          { category: "tracks_or_scout", text: "Fresh wolf tracks circle the fire ring." },
+        ]),
+      )
+      const res = resolveCampProcedure(
+        {
+          terrain: "forest",
+          survivalTotal: Number.NaN,
+          weatherSurvivalMod: Number.NaN,
+          questPull: Number.NaN,
+          foragingTotal: Number.NaN,
+          dataRoot: tmp,
+        },
+        seq(0.01, 0, 0),
+      )
+      assert.equal(res.campQuality, "adequate")
+      assert.equal(Number.isFinite(res.disturbanceChanceOutOf20), true)
+      assert.equal(res.disturbance?.category, "tracks_or_scout")
+      assert.equal(res.foraging, undefined)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

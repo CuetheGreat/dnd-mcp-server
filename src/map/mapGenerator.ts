@@ -284,6 +284,11 @@ function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
 }
 
+/** XML comments forbid "--" and a trailing "-"; break any double hyphen so arbitrary seeds never emit invalid SVG XML. */
+function escComment(s: string): string {
+  return esc(s).replace(/--+/g, m => m.split("").join(" ")).replace(/-$/, "- ")
+}
+
 /**
  * Render a grid to a self-contained SVG string (no scripts or external references).
  * Floor cells are merged into per-row horizontal runs to keep byte size compact.
@@ -295,7 +300,7 @@ function renderSvg(g: MapGrid, palette: MapPalette, seed: string, roomsShaded: R
   parts.push(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" shape-rendering="crispEdges">`,
   )
-  parts.push(`<!-- battle map seed=${esc(seed)} (generator adapted from Campfire, MIT) -->`)
+  parts.push(`<!-- battle map seed=${escComment(seed)} (generator adapted from Campfire, MIT) -->`)
   parts.push(
     `<defs><pattern id="map-grid" width="${MAP_CELL_PX}" height="${MAP_CELL_PX}" patternUnits="userSpaceOnUse">` +
       `<path d="M ${MAP_CELL_PX} 0 L 0 0 0 ${MAP_CELL_PX}" fill="none" stroke="${palette.grid}" stroke-width="1"/></pattern></defs>`,
@@ -358,12 +363,13 @@ export interface GeneratedMapResult {
 
 /** Deterministically generate a battle map grid + SVG from the given options. */
 export function generateBattleMap(input: GenerateMapInput = {}): GeneratedMapResult {
-  const kind: MapKind = input.kind ?? "dungeon"
-  const size: MapSize = input.size ?? "small"
-  const complexity = Math.max(0, Math.min(1, input.complexity ?? 0.5))
+  const kind: MapKind = input.kind && input.kind in DEFAULT_THEME_BY_KIND ? input.kind : "dungeon"
+  const size: MapSize = input.size && input.size in MAP_SIZE_DIMS ? input.size : "small"
+  const rawComplexity = typeof input.complexity === "number" && Number.isFinite(input.complexity) ? input.complexity : 0.5
+  const complexity = Math.max(0, Math.min(1, rawComplexity))
   const seed = (input.seed && input.seed.trim()) || "encounter"
-  const theme: MapTheme = input.theme ?? DEFAULT_THEME_BY_KIND[kind]
-  const gridScale = input.gridScale ?? 5
+  const theme: MapTheme = input.theme && input.theme in MAP_THEMES ? input.theme : DEFAULT_THEME_BY_KIND[kind]
+  const gridScale = typeof input.gridScale === "number" && Number.isFinite(input.gridScale) && input.gridScale > 0 ? input.gridScale : 5
   const { w, h } = MAP_SIZE_DIMS[size]
 
   const rng = new Rng(`${kind}:${size}:${complexity}:${seed}`)

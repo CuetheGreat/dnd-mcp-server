@@ -27,14 +27,14 @@ import {
 import { addItemFromCatalog } from "./characterBuilder.js"
 import { exists, loadOrThrow, save, slugify } from "./characterStore.js"
 import { DEFAULT_CHAOS, makeImmune, parseDamageNotation, rollCheck, rollD20, rollDamage, rollNotation, type CheckResult, type DamageRollResult } from "./dice.js"
-import { Encounter, suggestEncounterDifficulty, type CombatEvent, type Combatant, type CombatantIntel, type EncounterDifficulty, type EncounterSnapshot, type MovementTrail, type TurnState } from "./encounter.js"
+import { Encounter, isCombatantDead, suggestEncounterDifficulty, type CombatEvent, type Combatant, type CombatantIntel, type EncounterDifficulty, type EncounterSnapshot, type MovementTrail, type TurnState } from "./encounter.js"
 import { fuzzyMatch } from "./fuzzyMatch.js"
 import { dataDir } from "./paths.js"
 import { generateHoard, inventoryName, lootCreature, lootTables, type CreatureLoot, type Hoard, type HoardSize, type LootItem } from "./loot.js"
 import { prepareSpell, slotResourceName, spellSlotsFor, syncSpellSlots } from "./spellcasting.js"
 import { MAX_COMBATANT_XP, exactName, findCondition, findMonsterExact, monsterStatBlock, srdSlugify, type MonsterAction, type MonsterStatBlock } from "./srd.js"
 import { attackLine, checkLine, conditionsText, d20Text, damageText, hpText } from "./summary.js"
-import { MASTERY_EFFECTS, findClass2024, findSpecies2024, parseSizeCategory, weaponProfile, type WeaponProfile } from "./srd2024.js"
+import { MASTERY_EFFECTS, findClass2024, findSpecies2024, findSpell2024, parseSizeCategory, weaponProfile, type WeaponProfile } from "./srd2024.js"
 import {
   combatantsInAoe,
   computeVisibleCells,
@@ -42,6 +42,7 @@ import {
   lineOfSightAndCover,
   moveDistanceFeet,
   normalizeTokenSize,
+  occupiedCells,
   opportunityAttackThreats,
   packCellsToRects,
   pathMovementCostFt,
@@ -166,7 +167,7 @@ export function resolveCombatant(c: CombatantInput): Combatant {
       name: c.name,
       hp: monster.hit_points,
       maxHp: monster.hit_points,
-      ac: monster.armor_class[0].value,
+      ac: monster.armor_class?.[0]?.value ?? 10,
       initiative: rollD20({ modifier: abilityModifier(monster.dexterity) }).total,
       isPersistedCharacter: false,
       xp: monster.xp,
@@ -212,7 +213,7 @@ export function startEncounter(
     seen.add(slugify(c.name))
   }
   const encounter = new Encounter(combatants)
-  const isParty = partyCombatantFilter(encounter, options?.partyMembers)
+  const isParty = isPartySide(encounter, options?.partyMembers)
   const isEnemy = encounter.enemyFilter(isParty)
   const totalEnemyCR = encounter.combatants
     .filter(isEnemy)
@@ -234,16 +235,22 @@ export function startEncounter(
   return encounter
 }
 
+function savedEncounterSnapshotPaths(root = dataDir): string[] {
+  const encountersDir = path.join(root, "encounters")
+  return [
+    path.join(root, "active-encounter.json"),
+    ...(fs.existsSync(encountersDir)
+      ? fs.readdirSync(encountersDir).filter(f => f.endsWith(".json") && !f.endsWith(".last.json")).map(f => path.join(encountersDir, f))
+      : []),
+  ]
+}
+
 /** Throws if `name` is a persisted-character combatant in the active encounter -- deleting them would make next_turn/end_encounter fail on every later call. */
 export function assertNotInEncounter(encounter: Encounter | null, name: string, root = dataDir): void {
   // Compare slugs, not raw names: deleteCharacter resolves the file by slug, so "bob_smith" deletes "Bob Smith".
   const slug = slugify(name)
   // Every saved fight, not just this process's: another campaign or session sharing data/ may have them in one.
-  const encountersDir = path.join(root, "encounters")
-  const files = [
-    path.join(root, "active-encounter.json"),
-    ...(fs.existsSync(encountersDir) ? fs.readdirSync(encountersDir).filter(f => f.endsWith(".json") && !f.endsWith(".last.json")).map(f => path.join(encountersDir, f)) : []),
-  ]
+  const files = savedEncounterSnapshotPaths(root)
   for (const fight of [encounter, ...files.map(f => loadEncounterSnapshot(f))]) {
     const combatant = fight?.combatants.find(c => c.isPersistedCharacter && slugify(c.name) === slug)
     if (combatant) {
@@ -252,11 +259,15 @@ export function assertNotInEncounter(encounter: Encounter | null, name: string, 
   }
 }
 
-/** Throws if a combatant in the active encounter is the monster `name`: attacks and loot re-resolve it by name, so removing or replacing it mid-fight would silently swap its stat block. */
-export function assertMonsterNotInEncounter(encounter: Encounter | null, name: string): void {
-  const combatant = encounter?.combatants.find(c => c.monsterName && srdSlugify(c.monsterName) === srdSlugify(name))
-  if (combatant) {
-    throw new Error(`"${combatant.name}" in the active encounter is a ${combatant.monsterName}. Call end_encounter or discard_encounter before changing it.`)
+/** Throws if a combatant in the active encounter (or any saved campaign fight) is the monster `name`: attacks and loot re-resolve it by name, so removing or replacing it mid-fight would silently swap its stat block. */
+export function assertMonsterNotInEncounter(encounter: Encounter | null, name: string, root = dataDir): void {
+  const targetSlug = srdSlugify(name)
+  const files = savedEncounterSnapshotPaths(root)
+  for (const fight of [encounter, ...files.map(f => loadEncounterSnapshot(f))]) {
+    const combatant = fight?.combatants.find(c => c.monsterName && srdSlugify(c.monsterName) === targetSlug)
+    if (combatant) {
+      throw new Error(`"${combatant.name}" in the active encounter is a ${combatant.monsterName}. Call end_encounter or discard_encounter before changing it.`)
+    }
   }
 }
 
@@ -269,6 +280,24 @@ export function partyCombatantFilter(encounter: Encounter, partyMembers: string[
   const roster = new Set(partyMembers.map(slugify))
   const onRoster = (c: Combatant) => c.isPersistedCharacter && roster.has(slugify(c.name))
   return encounter.combatants.some(onRoster) ? onRoster : c => c.isPersistedCharacter
+}
+
+/**
+ * Broad party-side predicate for Battle Map visibility, Fog LOS, Menace tracking, and player-facing
+ * masking. When persisted party members are present, includes them and non-persisted allies on their
+ * team while strictly excluding saved-sheet villains. In pure ad-hoc encounters with no persisted
+ * characters, treats combatants on team "party" (case-insensitive) as the party side.
+ */
+export function isPartySide(encounter: Encounter, partyMembers: string[] = []): (c: Combatant) => boolean {
+  const baseParty = partyCombatantFilter(encounter, partyMembers)
+  if (encounter.combatants.some(baseParty)) {
+    const isEnemy = encounter.enemyFilter(baseParty)
+    return c => (c.isPersistedCharacter ? baseParty(c) : !isEnemy(c))
+  }
+  if (encounter.combatants.some(c => c.team?.trim().toLowerCase() === "party")) {
+    return c => c.team?.trim().toLowerCase() === "party"
+  }
+  return () => false
 }
 
 /**
@@ -287,7 +316,7 @@ export function awardEncounterXP(
   const isParty = partyCombatantFilter(encounter, options.partyMembers)
   const total = encounter.totalXPEarned(isParty)
   // A hero at 0 hp who isn't dead (dying or stable) is listed as down, not a survivor, but still earns a share.
-  const living = encounter.combatants.filter(c => isParty(c) && !c.isDead)
+  const living = encounter.combatants.filter(c => isParty(c) && !isCombatantDead(c))
   const paid = living.map(c => load(c.name))
   const xpEach = paid.length > 0 ? Math.floor(total / paid.length) : 0
   options.beforeSave?.()
@@ -307,7 +336,7 @@ export function awardEncounterXP(
 /** True when the party (see partyCombatantFilter) fought and every member ended at 0 HP or dead. */
 export function isPartyDefeated(encounter: Encounter, isParty: (c: Combatant) => boolean = partyCombatantFilter(encounter)): boolean {
   const party = encounter.combatants.filter(isParty)
-  return party.length > 0 && party.every(c => c.hp <= 0 || c.isDead)
+  return party.length > 0 && party.every(c => c.hp <= 0 || isCombatantDead(c))
 }
 
 /** end_encounter's guidance when the party fell: the foes' choice is the story, not a game over. */
@@ -334,7 +363,7 @@ export function rollFightSpoils(encounter: Encounter, partyMembers?: string[], l
   const isEnemy = encounter.enemyFilter(isParty)
   const fighters = encounter.combatants.filter(isParty).map(c => load(c.name))
   const levels = fighters.map(c => c.level ?? 1)
-  const foeXPs = encounter.combatants.filter(c => c.hp <= 0 && isEnemy(c)).map(c => c.xp)
+  const foeXPs = encounter.combatants.filter(c => (c.hp <= 0 || isCombatantDead(c)) && isEnemy(c)).map(c => c.xp)
   if (levels.length === 0) return { size: null, reason: "no saved party character fought" }
   if (foeXPs.length === 0) return { size: null, reason: "no foe was defeated" }
   const { difficulty } = suggestEncounterDifficulty(levels, foeXPs)
@@ -400,10 +429,13 @@ export function applyEncounterDamage(
   amount: number,
   options?: { critical?: boolean; damageType?: string; damageCapPercent?: number; partyMembers?: string[] },
 ): Combatant & { concentrationCheck?: string; damageCappedFrom?: number; damageCappedTo?: number } {
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new Error(`Damage can't be negative, got ${amount}.`)
+  }
   const target = encounter.combatantNamed(name)
   const prevHp = target.hp
-  const isParty = partyCombatantFilter(encounter, options?.partyMembers)
-  const isEnemy = encounter.enemyFilter(isParty)(target)
+  const isParty = isPartySide(encounter, options?.partyMembers)
+  const isEnemy = !isParty(target)
   const updateMenaceForHpLoss = (afterHp: number) => {
     if (prevHp <= 0 || afterHp >= prevHp) return
     const swing = afterHp <= 0 ? encounter.menaceStep * 2 : encounter.menaceStep
@@ -411,14 +443,18 @@ export function applyEncounterDamage(
   }
   if (!target.isPersistedCharacter) {
     const own = options?.damageType ? defenseAgainst(target, options.damageType) : NO_DEFENSE
-    if (options?.damageType && amount > 0) recordObservedDefense(target, options.damageType, own)
-    const scaled = own.immune ? 0 : rollDamage(String(amount), false, own.vulnerable, own.resistant).total
+    if (options?.damageType && amount > 0 && isEnemy) recordObservedDefense(target, options.damageType, own)
+    const scaled = own.immune ? 0 : rollDamage(String(Math.round(amount)), false, own.vulnerable, own.resistant).total
     const updated = encounter.applyDamage(name, scaled)
     updateMenaceForHpLoss(updated.hp)
     return updated
   }
   const character = loadOrThrow(name)
   const prevConc = character.concentration
+  if (options?.damageType && amount > 0 && isEnemy) {
+    const own = defenseAgainst(target, options.damageType, character.resistances())
+    recordObservedDefense(target, options.damageType, own)
+  }
   character.takeDamage(amount, {
     critical: options?.critical,
     damageType: options?.damageType,
@@ -429,7 +465,10 @@ export function applyEncounterDamage(
   save(character)
   syncEncounterCombatant(encounter, character)
   if (prevConc && !character.concentration) {
-    clearSustainedSpellEffect(character.name, prevConc, { encounter })
+    clearSustainedSpellEffect(character.name, prevConc, {
+      encounter,
+      ...(options?.partyMembers ? { partyMembers: options.partyMembers } : {}),
+    })
   }
   const combatant = encounter.combatantNamed(name)
   updateMenaceForHpLoss(combatant.hp)
@@ -486,7 +525,7 @@ export function markDefeatedNPCs(
 ): string[] {
   const isEnemy = encounter.enemyFilter(isParty)
   const defeated = encounter.combatants
-    .filter(c => isEnemy(c) && c.hp <= 0 && campaign.npcs.some(npc => npc.name === c.name))
+    .filter(c => isEnemy(c) && (c.hp <= 0 || isCombatantDead(c)) && campaign.npcs.some(npc => npc.name === c.name))
     .map(c => c.name)
   for (const name of defeated) {
     campaign.updateNPC(name, { lastSeen: "Defeated in the party's last encounter." })
@@ -508,17 +547,17 @@ export function endEncounterLogText(
   const party = encounter.combatants.filter(isParty)
   const isEnemy = encounter.enemyFilter(isParty)
   const enemyName = (c: Combatant) => (defeatedNPCs.includes(c.name) ? c.name : c.monsterName ?? c.name)
-  const defeatedEnemies = encounter.combatants.filter(c => isEnemy(c) && c.hp <= 0).map(enemyName)
+  const defeatedEnemies = encounter.combatants.filter(c => isEnemy(c) && (c.hp <= 0 || isCombatantDead(c))).map(enemyName)
   const counts = new Map<string, number>()
-  for (const c of encounter.combatants) if (isEnemy(c) && c.hp > 0) counts.set(enemyName(c), (counts.get(enemyName(c)) ?? 0) + 1)
-  const standing = [...counts].map(([name, n]) => (n > 1 ? `${n} ${name}${/(s|x|ch|sh)$/.test(name) ? "es" : "s"}` : name))
-  const down = party.filter(c => !c.isDead && c.hp <= 0)
-  const fallen = party.filter(c => c.isDead)
+  for (const c of encounter.combatants) if (isEnemy(c) && c.hp > 0 && !isCombatantDead(c)) counts.set(enemyName(c), (counts.get(enemyName(c)) ?? 0) + 1)
+  const standing = [...counts].map(([name, n]) => (n > 1 ? `${n} ${name}${/(s|x|z|ch|sh)$/i.test(name) ? "es" : "s"}` : name))
+  const down = party.filter(c => !isCombatantDead(c) && c.hp <= 0)
+  const fallen = party.filter(c => isCombatantDead(c))
   const outcome = isPartyDefeated(encounter, isParty)
     ? `The party fell to ${standing.length > 0 ? standing.join(", ") : "their foes"}. ` +
       (down.length > 0 ? `Down: ${names(down)}. ` : "") +
       (fallen.length > 0 ? `Fallen: ${names(fallen)}. ` : "")
-    : `Survivors: ${names(party.filter(c => !c.isDead && c.hp > 0))}. ` +
+    : `Survivors: ${names(party.filter(c => !isCombatantDead(c) && c.hp > 0))}. ` +
       (down.length > 0 ? `Down: ${names(down)}. ` : "") +
       `Fallen: ${names(fallen)}. `
   return (
@@ -541,6 +580,8 @@ export interface EncounterAttackInput {
   action?: string
   /** A spell already read for its caster (spellcasting.ts's prepareSpell): resolved like a monster action. */
   spellAction?: MonsterAction
+  /** Optional spell range in feet (for Battle Map range warnings on spell attacks). */
+  spellRangeFt?: number
   advantage?: boolean
   disadvantage?: boolean
   vulnerable?: boolean
@@ -697,6 +738,53 @@ export function addDamageModifier(dice: string, m: number): string {
  * baseWeapon picks the dice for an "any sword" item. Extras limited to a creature type roll only
  * when `targetType` includes it.
  */
+/** Effective AC of a combatant, applying active condition/buff acBonus (Shield, Shield of Faith, Slowed) to ad-hoc/monster combatants as well as persisted characters. */
+export function effectiveCombatantAC(combatant: Combatant): number {
+  if (combatant.isPersistedCharacter) return combatant.ac
+  const condBonus = (combatant.conditions ?? []).reduce((sum, c) => sum + (c.acBonus ?? 0), 0)
+  return Math.max(1, combatant.ac + condBonus)
+}
+
+function conditionAcBonusForAdHoc(combatant: Combatant): number {
+  if (combatant.isPersistedCharacter) return 0
+  return (combatant.conditions ?? []).reduce((sum, c) => sum + (c.acBonus ?? 0), 0)
+}
+
+const INCAP_NAMES = new Set(["incapacitated", "paralyzed", "stunned", "unconscious", "petrified"])
+
+/** Mechanical attack/DEX-save modifiers from tracked non-SRD combat effects (Dodging, Blur, Faerie Fire, Haste, Slowed). */
+function combatEffectModifiers(target: Combatant, attacker: Combatant) {
+  const tConds = new Set((target.conditions ?? []).map(c => c.name.trim().toLowerCase()))
+  const aConds = new Set((attacker.conditions ?? []).map(c => c.name.trim().toLowerCase()))
+  const targetIncap = [...tConds].some(n => INCAP_NAMES.has(n))
+  const targetSpeedZero = tConds.has("grappled") || tConds.has("restrained")
+  const targetCanDodge = tConds.has("dodging") && !targetIncap && !targetSpeedZero
+  const attackerAdvantage = tConds.has("faerie fire")
+  const attackerDisadvantage =
+    (targetCanDodge && !tConds.has("blinded") && !aConds.has("invisible")) ||
+    (tConds.has("blur") && !aConds.has("blinded"))
+  const dexSaveAdvantage = targetCanDodge || tConds.has("haste")
+  const dexSaveBonus = tConds.has("slowed") ? -2 : 0
+  const effectiveTargetConditions = tConds.has("faerie fire")
+    ? (target.conditions ?? []).filter(c => c.name.trim().toLowerCase() !== "invisible")
+    : target.conditions
+  return { attackerAdvantage, attackerDisadvantage, dexSaveAdvantage, dexSaveBonus, effectiveTargetConditions }
+}
+
+/** Shared inventory weapon lookup (equipped preferred, supports baseWeapon and "+1 Longsword" naming). */
+function findInventoryWeapon(character: Character, weaponName: string): InventoryItem | undefined {
+  const key = srdSlugify(weaponName)
+  const pick = (match: (i: InventoryItem) => boolean) => {
+    const copies = character.inventory.filter(match)
+    return copies.find(i => i.equipped) ?? copies[0]
+  }
+  return (
+    pick(i => srdSlugify(i.name) === key) ??
+    pick(i => i.baseWeapon !== undefined && srdSlugify(i.baseWeapon) === key) ??
+    pick(i => i.slot === "weapon" && srdSlugify(i.name.replace(/^\s*\+\d+\s*|\s*\(?\+\d+\)?\s*$/g, "")) === key)
+  )
+}
+
 export function weaponAttack(
   character: Character,
   weaponName: string,
@@ -709,16 +797,7 @@ export function weaponAttack(
     defense?: (damageType: string) => Defense
   },
 ): WeaponAttackResult {
-  const key = srdSlugify(weaponName)
-  const pick = (match: (i: InventoryItem) => boolean) => {
-    const copies = character.inventory.filter(match)
-    return copies.find(i => i.equipped) ?? copies[0]
-  }
-  // Fallbacks: an "any sword" item built on this weapon, then a weapon-slot item named "+1 Longsword"/"Longsword +1"/"Longsword (+1)".
-  const item =
-    pick(i => srdSlugify(i.name) === key) ??
-    pick(i => i.baseWeapon !== undefined && srdSlugify(i.baseWeapon) === key) ??
-    pick(i => i.slot === "weapon" && srdSlugify(i.name.replace(/^\s*\+\d+\s*|\s*\(?\+\d+\)?\s*$/g, "")) === key)
+  const item = findInventoryWeapon(character, weaponName)
   const weapon = weaponProfile(weaponName, { baseWeapon: item?.baseWeapon })
   const mod = (a: Ability) => character.abilityModifier(a)
   const ability = options.ability ?? (weapon.finesse ? (mod("dex") > mod("str") ? "dex" : "str") : weapon.ranged ? "dex" : "str")
@@ -760,11 +839,15 @@ export function weaponAttack(
 }
 
 export function encounterAttack(encounter: Encounter, input: EncounterAttackInput): EncounterAttackOutcome {
+  const startVersion = encounter.version
   const attacker = encounter.combatantNamed(input.attacker)
   const target = encounter.combatantNamed(input.target)
   // Saved characters at 0 hp are already blocked by Unconscious; monsters/ad-hoc combatants have no such condition.
-  if (attacker.isDead) throw new Error(`${attacker.name} is dead and can't attack.`) // e.g. Exhaustion 6: dead with hp > 0, no Unconscious
+  if (isCombatantDead(attacker)) throw new Error(`${attacker.name} is dead and can't attack.`) // e.g. Exhaustion 6: dead with hp > 0, no Unconscious
   if (!attacker.isPersistedCharacter && attacker.hp <= 0) throw new Error(`${attacker.name} is at 0 HP and can't attack.`)
+  const isParty = isPartySide(encounter, input.partyMembers)
+  const attackerIsParty = isParty(attacker)
+  const targetIsParty = isParty(target)
   const gridScale = encounter.battleMap?.config.gridScale ?? 5
   const mappedDistanceFt =
     attacker.position && target.position
@@ -785,7 +868,7 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
     const interveningTokens =
       mappedDistanceFt > 5
         ? encounter.combatants
-            .filter(c => c.name !== attacker.name && c.name !== target.name && c.position && !c.isDead && c.hp > 0)
+            .filter(c => c.name !== attacker.name && c.name !== target.name && c.position && !isCombatantDead(c) && c.hp > 0)
             .map(c => ({ name: c.name, position: c.position!, sizeCategory: c.sizeCategory }))
         : []
     const los = lineOfSightAndCover(
@@ -824,7 +907,7 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
     let isPureMelee = false
 
     if (attackerChar && input.weapon) {
-      const invCopy = attackerChar.inventory.find(i => i.name.toLowerCase() === input.weapon!.toLowerCase())
+      const invCopy = findInventoryWeapon(attackerChar, input.weapon)
       try {
         const wp = weaponProfile(input.weapon, { baseWeapon: invCopy?.baseWeapon })
         if (wp.ranged) {
@@ -844,6 +927,12 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
       }
     } else if (input.spellAction && input.spellAction.toHit !== undefined) {
       isRangedAttack = /ranged\s+spell attack/i.test(input.spellAction.desc)
+      if (isRangedAttack && input.spellRangeFt && input.spellRangeFt > 0) {
+        longRange = input.spellRangeFt
+      } else if (/melee\s+spell attack/i.test(input.spellAction.desc)) {
+        isPureMelee = true
+        reachFt = 5
+      }
     } else if (!attacker.isPersistedCharacter && !input.spellAction && input.action) {
       const blk = statBlockFor(attacker)
       if (blk) {
@@ -883,13 +972,17 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
         autoDisadvReasons.push(`long range (${mappedDistanceFt}/${normalRange} ft)`)
         tacticalTags.push(`Long Range disadv. (${mappedDistanceFt} ft)`)
       }
-      // 5e rule: making a ranged attack while an enemy (non-incapacitated) is within 5 ft imposes Disadvantage
-      const crowdingFoe = attacker.team
+      // 5e rule: making a ranged attack while a seeing, non-incapacitated enemy is within 5 ft imposes Disadvantage
+      const attackerTeam = attacker.team?.trim().toLowerCase()
+      const attackerInvisible = (attacker.conditions ?? []).some(x => x.name.trim().toLowerCase() === "invisible")
+      const crowdingFoe = !attackerInvisible
         ? encounter.combatants.find(c => {
-            if (c.name === attacker.name || !c.position || c.isDead || c.hp <= 0) return false
-            if (!c.team || c.team === attacker.team) return false
-            const conds = (c.conditions ?? []).map(x => x.name.toLowerCase())
-            if (conds.some(x => x === "incapacitated" || x === "paralyzed" || x === "stunned" || x === "unconscious" || x === "petrified")) return false
+            if (c.name === attacker.name || !c.position || isCombatantDead(c) || c.hp <= 0) return false
+            const cTeam = c.team?.trim().toLowerCase()
+            const isHostile = attackerTeam && cTeam ? cTeam !== attackerTeam : isParty(c) !== attackerIsParty
+            if (!isHostile) return false
+            const conds = (c.conditions ?? []).map(x => x.name.trim().toLowerCase())
+            if (conds.some(x => INCAP_NAMES.has(x) || x === "blinded")) return false
             return tokenDistanceFeet(attacker.position!, attacker.sizeCategory, c.position, c.sizeCategory, gridScale) <= 5
           })
         : undefined
@@ -914,10 +1007,12 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
   }
 
   const cover = effectiveCoverGrade ? COVER_BONUS[effectiveCoverGrade] : 0
-  const targetAC = target.ac + cover
+  const condAcBonus = conditionAcBonusForAdHoc(target)
+  const targetAC = effectiveCombatantAC(target) + cover
+  const effectMods = combatEffectModifiers(target, attacker)
   const flags = {
-    advantage: input.advantage,
-    disadvantage: input.disadvantage || autoDisadvantage,
+    advantage: input.advantage || effectMods.attackerAdvantage,
+    disadvantage: input.disadvantage || autoDisadvantage || effectMods.attackerDisadvantage,
     vulnerable: input.vulnerable,
     resistant: input.resistant,
     immune: input.immune,
@@ -931,7 +1026,7 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
   const defense = (type: string): Defense => {
     const own = defenseAgainst(target, type, targetResistances)
     if (own.conditional) conditionalDefenses.add(own.conditional)
-    if (!target.isPersistedCharacter && type.trim()) observedDefenseChecks.push({ type, def: own })
+    if (!targetIsParty && type.trim()) observedDefenseChecks.push({ type, def: own })
     return own
   }
   const defended = (type: string) => withOverrides(defense(type), input)
@@ -950,7 +1045,7 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
       ...flags,
       ability: input.ability,
       proficient: input.proficient,
-      targetConditions: target.conditions,
+      targetConditions: effectMods.effectiveTargetConditions,
       withinFiveFeet,
       targetName: target.name,
       targetType: statBlockFor(target)?.type,
@@ -968,7 +1063,7 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
     attack = loadOrThrow(attacker.name).attack(input.ability, input.damageNotation, targetAC, {
       ...flags,
       proficient: input.proficient,
-      targetConditions: target.conditions,
+      targetConditions: effectMods.effectiveTargetConditions,
       withinFiveFeet,
     })
     damageTotal = attack.damage?.total ?? 0
@@ -993,7 +1088,7 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
         modifier: action.toHit,
         targetAC,
         damageNotation: first.split(" ")[0],
-        targetConditions: target.conditions,
+        targetConditions: effectMods.effectiveTargetConditions,
         withinFiveFeet,
       })
       if (attack.damage) {
@@ -1012,23 +1107,26 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
       }
       if (frenzy) line += " (Blood Frenzy: advantage)"
     } else if (action.dc) {
-      const ability = ABILITY_KEYS[action.dc.ability]
+      const ability = ABILITY_KEYS[action.dc.ability.slice(0, 3).toLowerCase()]
+      if (!ability) throw new Error(`Unrecognized saving throw ability "${action.dc.ability}" on ${action.name}.`)
+      const dexExtraBonus = ability === "dex" ? cover + effectMods.dexSaveBonus : 0
+      const saveAdv = Boolean(input.advantage) || (ability === "dex" && effectMods.dexSaveAdvantage)
       let result: CheckResult
       if (targetCharacter) {
         const character = targetCharacter
         result = character.rollAbilityCheck(ability, action.dc.value, {
           isSavingThrow: true,
-          bonus: ability === "dex" ? cover : 0,
+          bonus: dexExtraBonus,
           proficient: character.savingThrowProficiencies?.includes(ability) ?? false,
-          advantage: input.advantage,
+          advantage: saveAdv,
           disadvantage: input.disadvantage,
         })
       } else {
         const targetBlock = statBlockFor(target)
         const conditions = saveConditionEffects(target.conditions ?? [], ability)
         result = rollCheck(action.dc.value, {
-          modifier: (targetBlock ? (targetBlock.saves[ability] ?? abilityModifier(targetBlock.abilities[ability])) : 0) + (ability === "dex" ? cover : 0) - exhaustionPenalty(target.conditions ?? []),
-          advantage: input.advantage,
+          modifier: (targetBlock ? (targetBlock.saves[ability] ?? abilityModifier(targetBlock.abilities[ability])) : 0) + dexExtraBonus - exhaustionPenalty(target.conditions ?? []),
+          advantage: saveAdv,
           disadvantage: input.disadvantage || conditions.disadvantage,
         })
         if (conditions.autoFail) result.success = false
@@ -1050,7 +1148,11 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
         const scaled = rollDamage(String(afterSave(g.total)), false, g.defended.vulnerable, g.defended.resistant)
         return sum + (g.defended.immune ? 0 : scaled.total)
       }, 0)
-      const resistedNote = parts.some(p => p.defended.immune) ? " (immune)" : parts.some(p => p.defended.resistant) ? " (resisted)" : ""
+      const defNotes: string[] = []
+      if (parts.some(p => p.defended.immune)) defNotes.push("immune")
+      if (parts.some(p => p.defended.resistant)) defNotes.push("resisted")
+      if (parts.some(p => p.defended.vulnerable)) defNotes.push("vulnerable")
+      const resistedNote = defNotes.length ? ` (${defNotes.join(", ")})` : ""
       line =
         checkLine(`${target.name} ${ability} save vs ${attacker.name}'s ${action.name}`, result) +
         (rolled.length > 0 ? `, takes ${damageTotal}${result.success && action.dc.onSave === "half" ? " (half)" : ""}${resistedNote} of ${rolled.map(damageText).join(" + ")}` : "")
@@ -1058,6 +1160,12 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
       throw new Error(`${action.name} isn't an attack or a save -- resolve its parts one call at a time: ${action.desc}`)
     }
   }
+
+  const touchedTarget = attack
+    ? (attack.hit || damageTotal > 0)
+    : save
+      ? (!save.success || save.onSave === "half")
+      : damageTotal > 0
 
   const updated: Combatant & { concentrationCheck?: string; damageCappedFrom?: number; damageCappedTo?: number } =
     damageTotal > 0
@@ -1071,50 +1179,47 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
   const capSuffix = updated.damageCappedFrom !== undefined ? ` (capped from ${updated.damageCappedFrom})` : ""
 
   // Record tabletop-faithful observable combat intel (witnessed actions, deduced AC range, triggered resistances)
-  let intelChanged = false
-  if (!attacker.isPersistedCharacter) {
-    const witnessedAction = input.spellAction?.name ?? input.action
-    if (witnessedAction && recordObservedAction(attacker, witnessedAction)) intelChanged = true
+  if (!attackerIsParty) {
+    const witnessedAction = input.spellAction?.name ?? input.action ?? input.weapon
+    if (witnessedAction) recordObservedAction(attacker, witnessedAction)
     const block = statBlockFor(attacker)
     if (
       attacker.turnState?.actionUsed &&
-      block?.actions.some(a => a.name.toLowerCase() === "multiattack") &&
-      recordObservedAction(attacker, "Multiattack")
+      block?.actions.some(a => a.name.toLowerCase() === "multiattack")
     ) {
-      intelChanged = true
+      recordObservedAction(attacker, "Multiattack")
     }
   }
-  if (!target.isPersistedCharacter) {
+  if (!targetIsParty) {
     if (attack && !attack.roll.isCriticalMiss && !attack.roll.isCriticalHit) {
-      if (recordObservedAcRoll(target, attack.roll.total - cover, attack.hit)) intelChanged = true
+      recordObservedAcRoll(target, attack.roll.total - cover - condAcBonus, attack.hit)
     }
-    if (damageTotal > 0 || observedDefenseChecks.some(c => c.def.immune)) {
+    if (touchedTarget) {
       for (const check of observedDefenseChecks) {
-        if (recordObservedDefense(target, check.type, check.def)) intelChanged = true
+        recordObservedDefense(target, check.type, check.def)
       }
     }
-  }
-  if (damageTotal === 0 && intelChanged) {
-    // Ensure ui_get_battle_map polling picks up AC deductions / witnessed actions even on a miss
-    encounter.version++
   }
 
   if (!input.spellAction) {
     const summary = attack
       ? attack.hit
         ? `hit ${target.name} for ${appliedDamage}${capSuffix} (${updated.hp}/${updated.maxHp})`
-        : `missed ${target.name}`
+        : appliedDamage > 0
+          ? `grazed ${target.name} for ${appliedDamage}${capSuffix} (${updated.hp}/${updated.maxHp})`
+          : `missed ${target.name}`
       : save
         ? `${target.name} ${save.success ? "saved" : "failed"} vs ${input.action ?? "attack"}${appliedDamage > 0 ? ` (${appliedDamage}${capSuffix} dmg → ${updated.hp}/${updated.maxHp})` : ""}`
         : `attacked ${target.name}`
     encounter.recordEvent({ actor: attacker.name, target: target.name, kind: "attack", summary })
   }
-  const conditional = [...conditionalDefenses]
+  if (encounter.version === startVersion) {
+    // Ensure ui_get_battle_map polling and withSavedEncounter persist miss events & intel updates
+    encounter.version++
+  }
+  const conditional = touchedTarget ? [...conditionalDefenses] : []
 
   // Build spoiler-free player-facing roll line (keeps party rolls & HP exact; masks enemy AC, exact HP, attack/save modifiers, and hidden monster traits)
-  const isParty = partyCombatantFilter(encounter, input.partyMembers)
-  const attackerIsParty = isParty(attacker)
-  const targetIsParty = isParty(target)
   const playerTargetStatus = targetIsParty
     ? `${hpText(updated.name, updated.hp, updated.maxHp)}${concentrationText(updated)}`
     : `${updated.name} (${combatantWoundState(updated)})`
@@ -1123,7 +1228,8 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
     if (attackerIsParty) {
       const acPart = targetIsParty ? ` vs AC ${attack.targetAC}` : ""
       if (!attack.hit) {
-        playerLine = `${attacker.name} attacks ${target.name}: ${d20Text(attack.roll)}${acPart} → miss`
+        const grazePart = appliedDamage > 0 ? `; ${mastery ?? `${appliedDamage} damage`}${capSuffix} → ${playerTargetStatus}` : ""
+        playerLine = `${attacker.name} attacks ${target.name}: ${d20Text(attack.roll)}${acPart} → miss${grazePart}`
       } else {
         const hitLabel = attack.roll.isCriticalHit || attack.damage?.critical ? "critical hit" : "hit"
         const dmgPart = attack.damage && appliedDamage === attack.damage.total && !capSuffix
@@ -1133,7 +1239,8 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
       }
     } else {
       if (!attack.hit) {
-        playerLine = `${attacker.name} attacks ${target.name} → miss`
+        const grazePart = appliedDamage > 0 ? `; ${appliedDamage} damage${capSuffix} → ${playerTargetStatus}` : ""
+        playerLine = `${attacker.name} attacks ${target.name} → miss${grazePart}`
       } else {
         const hitLabel = attack.roll.isCriticalHit || attack.damage?.critical ? "critical hit" : "hit"
         playerLine = `${attacker.name} attacks ${target.name} → ${hitLabel}, ${appliedDamage} damage${capSuffix} → ${playerTargetStatus}`
@@ -1203,7 +1310,8 @@ export function attacksPerAction(combatant: Combatant): number {
       .reduce((most, f) => Math.max(most, EXTRA_ATTACK_FEATURES[f.name]), 1)
   }
   const multiattack = statBlockFor(combatant)?.actions.find(a => a.name.toLowerCase() === "multiattack")
-  const word = multiattack && /\bmakes? (\w+)/i.exec(multiattack.desc)?.[1]?.toLowerCase()
+  const word = multiattack && /\bmakes?\s+(?:either\s+)?(\w+)/i.exec(multiattack.desc)?.[1]?.toLowerCase()
+  if (word && /^\d+$/.test(word)) return Math.max(1, Number.parseInt(word, 10))
   return (word && NUMBER_WORDS[word]) || 1
 }
 
@@ -1280,15 +1388,20 @@ export function attackOnTurn(
   return outcome
 }
 
-/** A monster's stat-block action by its exact name, if the attacker has one. */
+/** A monster's stat-block action (using the same fuzzy match as encounterAttack so typos can't bypass recharge/1-per-day/action costs). */
 function namedMonsterAction(attacker: Combatant, name: string | undefined): MonsterAction | undefined {
   const block = !attacker.isPersistedCharacter && name ? statBlockFor(attacker) : undefined
-  return block && block.actions.some(a => a.name.toLowerCase() === name!.trim().toLowerCase()) ? monsterAction(block, name!) : undefined
+  if (!block || !name) return undefined
+  try {
+    return monsterAction(block, name)
+  } catch {
+    return undefined
+  }
 }
 
 /** Start of a monster's turn: each used recharge action comes back on a d6 at or above its number. Returns what was rolled. */
 export function rollRecharges(encounter: Encounter, combatant: Combatant): string[] {
-  if (!combatant.recharging) return []
+  if (!combatant.recharging?.length || combatant.hp <= 0 || isCombatantDead(combatant)) return []
   const actions = statBlockFor(combatant)?.actions ?? []
   const waiting: string[] = []
   const lines = combatant.recharging.map(name => {
@@ -1371,6 +1484,10 @@ export function castSpell(
     throw new Error(`${spell.name} isn't on the ${caster.characterClass} spell list. Pass dmOverride with the reason if a feature grants it (e.g. "Life Domain spell").`)
   }
   const inFight = encounter?.combatants.some(c => c.name === caster.name) ?? false
+  const startVersion = inFight && encounter ? encounter.version : 0
+  const matchedEffect = findKnownCombatEffect(spell.name)
+  const setupSpellEffect = !spell.healing && matchedEffect?.setupEffect ? matchedEffect : undefined
+  const saveDebuffEffect = !spell.healing && matchedEffect?.saveEffect && spell.action.dc && spell.action.damage.length === 0 ? matchedEffect : undefined
   const aoeCoverByTarget = new Map<string, "half" | "three-quarters">()
   let aoeTargets: string[] | undefined
   let aoeBlockedByCover: string[] | undefined
@@ -1381,12 +1498,28 @@ export function castSpell(
     if (!inFight || !encounter?.battleMap) {
       throw new Error(`cast_spell with aoe requires an active encounter with a battle map containing ${caster.name}.`)
     }
+    if (!Number.isFinite(input.aoe.x) || !Number.isFinite(input.aoe.y)) {
+      throw new Error(`Invalid AoE origin coordinates: (${input.aoe.x}, ${input.aoe.y}).`)
+    }
     const map = encounter.battleMap
     const shape: AoeShape = input.aoe.shape ?? spell.aoeShape ?? "circle"
     const sizeFt = input.aoe.sizeFt ?? spell.aoeSizeFt ?? 15
+    if (!Number.isFinite(sizeFt) || sizeFt <= 0) {
+      throw new Error(`AoE sizeFt must be positive, got ${sizeFt}.`)
+    }
+    if (input.aoe.widthFt !== undefined && (!Number.isFinite(input.aoe.widthFt) || input.aoe.widthFt <= 0)) {
+      throw new Error(`AoE widthFt must be positive, got ${input.aoe.widthFt}.`)
+    }
+    const angleDeg = input.aoe.angleDeg ?? 0
+    if (!Number.isFinite(angleDeg)) {
+      throw new Error(`AoE angleDeg must be finite, got ${angleDeg}.`)
+    }
     const gridScale = map.config.gridScale
     const grid = generateBattleMap(map.config).grid
     const casterCombatant = encounter.combatantNamed(caster.name)
+    const casterTeam = casterCombatant.team?.trim().toLowerCase()
+    const aoeParty = isPartySide(encounter, input.partyMembers)
+    const casterIsParty = aoeParty(casterCombatant)
     const excludeCaster = input.aoe.excludeCaster ?? (shape === "cone" || shape === "line")
     const excludeAllies = input.aoe.excludeAllies ?? false
     const previewTemplate: AoeTemplate = {
@@ -1396,12 +1529,20 @@ export function castSpell(
       x: Math.max(0, Math.min(map.config.widthCells, input.aoe.x)),
       y: Math.max(0, Math.min(map.config.heightCells, input.aoe.y)),
       sizeFt,
-      angleDeg: input.aoe.angleDeg ?? 0,
+      angleDeg,
       ...(input.aoe.widthFt !== undefined ? { widthFt: input.aoe.widthFt } : {}),
     }
     resolvedAoeTemplate = previewTemplate
+    // When a cone/line originates inside the caster's own cell (e.g. standing in a doorway), exclude caster cells from blocking origin LOS.
+    const casterCells =
+      casterCombatant.position && (shape === "cone" || shape === "line")
+        ? occupiedCells(casterCombatant.position, casterCombatant.sizeCategory)
+        : []
+    const originInCaster = casterCells.some(
+      cell => Math.floor(previewTemplate.x) === cell.x && Math.floor(previewTemplate.y) === cell.y,
+    )
     const candidates = combatantsInAoe(
-      encounter.combatants.filter(c => !c.isDead && c.hp > 0),
+      encounter.combatants.filter(c => !isCombatantDead(c) && c.hp > 0),
       previewTemplate,
       gridScale,
     )
@@ -1409,13 +1550,17 @@ export function castSpell(
     aoeBlockedByCover = []
     for (const c of candidates) {
       if (excludeCaster && c.name === caster.name) continue
-      if (excludeAllies && casterCombatant.team && c.team === casterCombatant.team) continue
+      if (excludeAllies && ((casterTeam && c.team?.trim().toLowerCase() === casterTeam) || (casterIsParty && aoeParty(c)))) continue
       const los = lineOfSightAndCover(
         grid,
         map.objects,
         { x: previewTemplate.x, y: previewTemplate.y },
         tokenCenter(c.position!, c.sizeCategory),
-        { toPos: c.position, toSize: c.sizeCategory },
+        {
+          ...(originInCaster ? { excludeCells: casterCells } : {}),
+          toPos: c.position,
+          toSize: c.sizeCategory,
+        },
       )
       if (los.blocked) {
         aoeBlockedByCover.push(c.name)
@@ -1431,7 +1576,9 @@ export function castSpell(
     }
   }
 
-  const resolvesAgainstTargets = spell.action.toHit !== undefined || spell.action.dc !== undefined || spell.action.damage.length > 0
+  const resolvesAgainstTargets =
+    !setupSpellEffect &&
+    (spell.action.toHit !== undefined || spell.action.dc !== undefined || spell.action.damage.length > 0)
   if (targets.length > 0 && resolvesAgainstTargets && !inFight) {
     throw new Error(`${spell.name} resolves against combatants: cast it in an encounter that includes ${caster.name}, or roll its dice with roll and apply them yourself.`)
   }
@@ -1468,18 +1615,23 @@ export function castSpell(
   if (caster.spells.length && !spell.sheet && spell.level > 0) lines.push(`(${spell.name} isn't on ${caster.name}'s recorded spells)`)
   let replacedConc: string | undefined
   if (spell.concentration) {
-    if (caster.concentration && caster.concentration !== spell.name) {
+    if (caster.concentration) {
       replacedConc = caster.concentration
-      const msg = `${caster.name} stops concentrating on ${caster.concentration}`
-      lines.push(msg)
-      playerLines.push(msg)
+      if (caster.concentration !== spell.name) {
+        const msg = `${caster.name} stops concentrating on ${caster.concentration}`
+        lines.push(msg)
+        playerLines.push(msg)
+      }
     }
     caster.concentration = spell.name
   }
   save(caster)
   if (inFight && encounter) syncEncounterCombatant(encounter, caster)
   if (replacedConc) {
-    clearSustainedSpellEffect(caster.name, replacedConc, { encounter: inFight ? encounter : null })
+    clearSustainedSpellEffect(caster.name, replacedConc, {
+      encounter: inFight ? encounter : null,
+      ...(input.partyMembers ? { partyMembers: input.partyMembers } : {}),
+    })
   }
   if (commitTurn) {
     commitTurn()
@@ -1500,16 +1652,19 @@ export function castSpell(
     }
   }
 
-  const knownSpellEffect = !spell.healing && spell.action.toHit === undefined && !spell.action.dc && spell.action.damage.length === 0
-    ? KNOWN_COMBAT_EFFECTS.find(e => e.name.toLowerCase() === spell.name.toLowerCase())
-    : undefined
-  const isParty = inFight && encounter ? partyCombatantFilter(encounter, input.partyMembers) : () => true
+  const knownSpellEffect =
+    setupSpellEffect ??
+    (!spell.healing && spell.action.toHit === undefined && !spell.action.dc && spell.action.damage.length === 0
+      ? matchedEffect
+      : undefined)
+  const isParty = inFight && encounter ? isPartySide(encounter, input.partyMembers) : () => true
 
   if (knownSpellEffect) {
     const effectTargets = targets.length > 0 ? targets : (knownSpellEffect.selfDefault ? [caster.name] : [])
     for (const target of effectTargets) {
       changeCondition(inFight ? encounter : null, target, knownSpellEffect.name, {
         add: true,
+        ...(inFight && knownSpellEffect.durationMinutes === 0 ? { roundsRemaining: 1 } : {}),
         ...(spell.concentration ? { sourceCaster: caster.name } : {}),
       })
       const acTag = knownSpellEffect.acBonus
@@ -1526,7 +1681,9 @@ export function castSpell(
         const amount = full ? (inFight ? encounter!.combatantNamed(target).maxHp : loadOrThrow(target).maxHP) : rollDamage(spell.healing).total
         const after = inFight ? healInEncounter(encounter!, target, amount) : healSaved(target, amount)
         lines.push(`${target} regains ${full ? "all its HP" : `${amount} (${spell.healing})`} → ${hpText(after.name, after.hp, after.maxHp)}`)
-        const targetIsParty = !inFight || isParty(after as Combatant)
+        const targetIsParty = inFight
+          ? isParty(after as Combatant)
+          : !input.partyMembers?.length || input.partyMembers.some(m => slugify(m) === slugify(after.name))
         playerLines.push(
           targetIsParty
             ? `${target} regains ${full ? "all its HP" : `${amount} (${spell.healing})`} → ${hpText(after.name, after.hp, after.maxHp)}`
@@ -1537,32 +1694,58 @@ export function castSpell(
           attacker: caster.name,
           target,
           spellAction: spell.action,
+          spellRangeFt: spell.rangeFt,
           ...(aoeCoverByTarget.has(target) ? { cover: aoeCoverByTarget.get(target) } : {}),
           ...(input.damageCapPercent !== undefined ? { damageCapPercent: input.damageCapPercent } : {}),
           ...(input.partyMembers ? { partyMembers: input.partyMembers } : {}),
         })
         lines.push(res.line)
         playerLines.push(res.playerLine)
+        if (saveDebuffEffect && res.save && !res.save.success) {
+          changeCondition(encounter!, target, saveDebuffEffect.name, {
+            add: true,
+            ...(spell.concentration ? { sourceCaster: caster.name } : {}),
+          })
+          const acTag = saveDebuffEffect.acBonus
+            ? ` (${saveDebuffEffect.acBonus > 0 ? "+" : ""}${saveDebuffEffect.acBonus} AC)`
+            : ""
+          const msg = `${target} gains ▼ ${saveDebuffEffect.name}${acTag}`
+          lines.push(msg)
+          playerLines.push(msg)
+        }
       } else if (spell.action.damage.length) {
-        const [dice, ...type] = spell.action.damage[0].split(" ")
-        const rolled = rollDamage(dice)
-        const after = applyEncounterDamage(encounter!, target, rolled.total, {
-          damageType: type.join(" "),
-          ...(input.damageCapPercent !== undefined ? { damageCapPercent: input.damageCapPercent } : {}),
-          ...(input.partyMembers ? { partyMembers: input.partyMembers } : {}),
+        const targetComb = encounter!.combatantNamed(target)
+        const targetIsParty = isParty(targetComb)
+        const targetRes = targetComb.isPersistedCharacter ? loadOrThrow(targetComb.name).resistances() : []
+        const parts = spell.action.damage.map(part => {
+          const [dice, ...typeParts] = part.split(" ")
+          const dmgType = typeParts.join(" ")
+          const own = dmgType ? defenseAgainst(targetComb, dmgType, targetRes) : NO_DEFENSE
+          const rolled = rollDamage(dice, false, own.vulnerable, own.resistant)
+          if (own.immune) makeImmune(rolled)
+          if (!targetIsParty && dmgType) recordObservedDefense(targetComb, dmgType, own)
+          return { rolled, dmgType }
         })
+        const totalDamage = parts.reduce((sum, p) => sum + p.rolled.total, 0)
+        const after: Combatant & { concentrationCheck?: string; damageCappedFrom?: number; damageCappedTo?: number } =
+          totalDamage > 0
+            ? applyEncounterDamage(encounter!, target, totalDamage, {
+                ...(input.damageCapPercent !== undefined ? { damageCapPercent: input.damageCapPercent } : {}),
+                ...(input.partyMembers ? { partyMembers: input.partyMembers } : {}),
+              })
+            : targetComb
+        const dmgSummary = parts.map(p => `${damageText(p.rolled)}${p.dmgType ? ` ${p.dmgType}` : ""}`).join(" + ")
         const capNote = after.damageCappedFrom !== undefined ? ` (capped to ${after.damageCappedTo} from ${after.damageCappedFrom})` : ""
-        lines.push(`${target} takes ${damageText(rolled)} ${type.join(" ")}${capNote} → ${hpText(after.name, after.hp, after.maxHp)}${concentrationText(after)}`)
-        const targetIsParty = isParty(after)
+        lines.push(`${target} takes ${dmgSummary}${capNote} → ${hpText(after.name, after.hp, after.maxHp)}${concentrationText(after)}`)
         playerLines.push(
           targetIsParty
-            ? `${target} takes ${damageText(rolled)} ${type.join(" ")}${capNote} → ${hpText(after.name, after.hp, after.maxHp)}${concentrationText(after)}`
-            : `${target} takes ${damageText(rolled)} ${type.join(" ")} → ${after.name} (${combatantWoundState(after)})`,
+            ? `${target} takes ${dmgSummary}${capNote} → ${hpText(after.name, after.hp, after.maxHp)}${concentrationText(after)}`
+            : `${target} takes ${dmgSummary} → ${after.name} (${combatantWoundState(after)})`,
         )
       }
     }
   }
-  if (targets.length === 0 && (spell.action.damage.length || spell.healing)) {
+  if (targets.length === 0 && !knownSpellEffect && (spell.action.damage.length || spell.healing)) {
     const noTargetMsg = `(no targets: ${spell.healing ? `heals ${spell.healing}` : spell.action.damage.join(" + ")}${spell.action.dc ? `, DC ${spell.saveDC} ${spell.action.dc.ability} save` : ""}${spell.action.toHit !== undefined ? `, +${spell.attackBonus} to hit` : ""})`
     lines.push(noTargetMsg)
     playerLines.push(noTargetMsg)
@@ -1574,6 +1757,9 @@ export function castSpell(
       kind: "spell",
       summary: `cast ${spell.name}${targets.length ? ` on ${targets.join(", ")}` : ""}`,
     })
+    if (encounter.version === startVersion) {
+      encounter.version++
+    }
   }
   const slotsLeft = spell.level > 0 && !free ? loadOrThrow(caster.name).getResource(slotResourceName(spell.slotLevel))?.current : undefined
   if (slotsLeft !== undefined) {
@@ -1625,7 +1811,11 @@ export function encounterSnapshotFile(campaignName: string | null = activeCampai
   // another session with no campaign is mid-fight in it; move this to start/switch_campaign if that bites.
   if (!fs.existsSync(file) && fs.existsSync(legacy)) {
     fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.renameSync(legacy, file)
+    try {
+      fs.renameSync(legacy, file)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
+    }
   }
   return file
 }
@@ -1702,8 +1892,14 @@ export function loadEncounterSnapshot(file = encounterSnapshotFile()): Encounter
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null // another session deleted it after the exists check
     const aside = `${file}.corrupt-${Date.now()}`
-    fs.renameSync(file, aside)
-    console.error(`Moved unreadable encounter snapshot ${file} to ${aside}: ${(error as Error).message}`)
+    try {
+      fs.renameSync(file, aside)
+      console.error(`Moved unreadable encounter snapshot ${file} to ${aside}: ${(error as Error).message}`)
+    } catch (renameErr) {
+      if ((renameErr as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.error(`Failed to move unreadable encounter snapshot ${file}: ${(renameErr as Error).message}`)
+      }
+    }
     return null
   }
 }
@@ -1767,50 +1963,85 @@ export function adjustHpInEncounter(
 /** Common 5e spell buffs, tactical stances, and combat debuffs recognized alongside the 15 SRD conditions. */
 const KNOWN_COMBAT_EFFECTS: readonly {
   name: string
+  /** Optional SRD spell name when distinct from the condition label (e.g. Slow -> Slowed, Silence -> Silenced). */
+  spellName?: string
   kind: "buff" | "debuff"
   note: string
   acBonus?: number
   selfDefault?: boolean
+  /** True for non-damaging setup/buff spells that apply their condition directly on cast (even when Open5e JSON erroneously tags attack_roll/saving_throw). */
+  setupEffect?: boolean
+  /** True for save-based debuff spells that roll a save per target and apply this condition on a failed save. */
+  saveEffect?: boolean
   /** 5e duration in minutes (0 = combat-turn only, 1 = 1 min, 10 = 10 min, 60 = 1 hr, 480 = 8 hr). */
   durationMinutes?: number
   concentration?: boolean
 }[] = [
-  { name: "Bless", kind: "buff", note: "+1d4 to attack rolls and saving throws.", durationMinutes: 1, concentration: true },
-  { name: "Shield of Faith", kind: "buff", note: "+2 bonus to AC.", acBonus: 2, durationMinutes: 10, concentration: true },
-  { name: "Mage Armor", kind: "buff", note: "Base AC becomes 13 + DEX modifier.", selfDefault: true, durationMinutes: 480 },
-  { name: "Haste", kind: "buff", note: "+2 AC, doubled speed, Adv on DEX saves, extra action.", acBonus: 2, durationMinutes: 1, concentration: true },
-  { name: "Guidance", kind: "buff", note: "+1d4 to one ability check.", durationMinutes: 1, concentration: true },
+  { name: "Bless", kind: "buff", note: "+1d4 to attack rolls and saving throws.", setupEffect: true, durationMinutes: 1, concentration: true },
+  { name: "Shield of Faith", kind: "buff", note: "+2 bonus to AC.", acBonus: 2, setupEffect: true, durationMinutes: 10, concentration: true },
+  { name: "Mage Armor", kind: "buff", note: "Base AC becomes 13 + DEX modifier.", selfDefault: true, setupEffect: true, durationMinutes: 480 },
+  { name: "Haste", kind: "buff", note: "+2 AC, doubled speed, Adv on DEX saves, extra action.", acBonus: 2, setupEffect: true, durationMinutes: 1, concentration: true },
+  { name: "Guidance", kind: "buff", note: "+1d4 to one ability check.", setupEffect: true, durationMinutes: 1, concentration: true },
   { name: "Dodging", kind: "buff", note: "Attacks against you have Disadvantage; Adv on DEX saves.", durationMinutes: 0 },
+  { name: "Disengaging", kind: "buff", note: "Movement does not provoke Opportunity Attacks until end of turn.", durationMinutes: 0 },
   { name: "Rage", kind: "buff", note: "Resistance to B/P/S damage, bonus melee damage, Adv on STR checks/saves.", durationMinutes: 1 },
-  { name: "Heroism", kind: "buff", note: "Immune to Frightened; gain temporary HP at the start of each turn.", durationMinutes: 1, concentration: true },
-  { name: "Sanctuary", kind: "buff", note: "Attackers must succeed on a WIS save to target you.", durationMinutes: 1 },
-  { name: "Barkskin", kind: "buff", note: "AC cannot be less than 17.", durationMinutes: 60 },
-  { name: "Aid", kind: "buff", note: "Hit point maximum and current HP increased.", durationMinutes: 480 },
+  { name: "Heroism", kind: "buff", note: "Immune to Frightened; gain temporary HP at the start of each turn.", setupEffect: true, durationMinutes: 1, concentration: true },
+  { name: "Sanctuary", kind: "buff", note: "Attackers must succeed on a WIS save to target you.", setupEffect: true, durationMinutes: 1 },
+  { name: "Barkskin", kind: "buff", note: "AC cannot be less than 17.", setupEffect: true, durationMinutes: 60 },
+  { name: "Aid", kind: "buff", note: "Hit point maximum and current HP increased.", setupEffect: true, durationMinutes: 480 },
   { name: "Bardic Inspiration", kind: "buff", note: "Add inspiration die to one d20 Test.", durationMinutes: 10 },
-  { name: "Blur", kind: "buff", note: "Attacks against you have Disadvantage.", selfDefault: true, durationMinutes: 1, concentration: true },
-  { name: "Mirror Image", kind: "buff", note: "Illusory duplicates may intercept incoming attacks.", selfDefault: true, durationMinutes: 1 },
-  { name: "Protection from Evil and Good", kind: "buff", note: "Aberrations, celestials, elementals, fey, fiends, undead have Disadvantage on attacks.", durationMinutes: 10, concentration: true },
-  { name: "Warding Bond", kind: "buff", note: "+1 AC & saves, resistance to all damage (bonded ally shares damage).", acBonus: 1, durationMinutes: 60 },
+  { name: "Blur", kind: "buff", note: "Attacks against you have Disadvantage.", selfDefault: true, setupEffect: true, durationMinutes: 1, concentration: true },
+  { name: "Mirror Image", kind: "buff", note: "Illusory duplicates may intercept incoming attacks.", selfDefault: true, setupEffect: true, durationMinutes: 1 },
+  { name: "Protection from Evil and Good", kind: "buff", note: "Aberrations, celestials, elementals, fey, fiends, undead have Disadvantage on attacks.", setupEffect: true, durationMinutes: 10, concentration: true },
+  { name: "Warding Bond", kind: "buff", note: "+1 AC & saves, resistance to all damage (bonded ally shares damage).", acBonus: 1, setupEffect: true, durationMinutes: 60 },
   { name: "Spirit Guardians", kind: "buff", note: "Enemies starting turn nearby take radiant/necrotic damage and halved speed.", selfDefault: true, durationMinutes: 10, concentration: true },
-  { name: "Shield", kind: "buff", note: "+5 AC until start of next turn (including triggering attack).", acBonus: 5, selfDefault: true, durationMinutes: 0 },
-  { name: "Bane", kind: "debuff", note: "-1d4 to attack rolls and saving throws.", durationMinutes: 1, concentration: true },
-  { name: "Hex", kind: "debuff", note: "+1d6 necrotic damage on caster's hits; Disadvantage on chosen ability checks.", durationMinutes: 60, concentration: true },
-  { name: "Hunter's Mark", kind: "debuff", note: "+1d6 weapon damage on caster's hits; Adv on checks to track.", durationMinutes: 60, concentration: true },
-  { name: "Faerie Fire", kind: "debuff", note: "Attacks against target have Advantage; cannot benefit from Invisible.", durationMinutes: 1, concentration: true },
-  { name: "Slowed", kind: "debuff", note: "Halved speed, -2 AC and DEX saves, no reactions, limited action.", acBonus: -2, durationMinutes: 1, concentration: true },
+  { name: "Shield", kind: "buff", note: "+5 AC until start of next turn (including triggering attack).", acBonus: 5, selfDefault: true, setupEffect: true, durationMinutes: 0 },
+  { name: "Bane", kind: "debuff", note: "-1d4 to attack rolls and saving throws.", saveEffect: true, durationMinutes: 1, concentration: true },
+  { name: "Hex", kind: "debuff", note: "+1d6 necrotic damage on caster's hits; Disadvantage on chosen ability checks.", setupEffect: true, durationMinutes: 60, concentration: true },
+  { name: "Hunter's Mark", kind: "debuff", note: "+1d6 weapon damage on caster's hits; Adv on checks to track.", setupEffect: true, durationMinutes: 60, concentration: true },
+  { name: "Faerie Fire", kind: "debuff", note: "Attacks against target have Advantage; cannot benefit from Invisible.", saveEffect: true, durationMinutes: 1, concentration: true },
+  { name: "Slowed", spellName: "Slow", kind: "debuff", note: "Halved speed, -2 AC and DEX saves, no reactions, limited action.", acBonus: -2, saveEffect: true, durationMinutes: 1, concentration: true },
   { name: "Vexed", kind: "debuff", note: "Next attack against target by the attacker has Advantage (2024 Mastery).", durationMinutes: 0 },
   { name: "Sapped", kind: "debuff", note: "Disadvantage on next attack roll before attacker's next turn (2024 Mastery).", durationMinutes: 0 },
   { name: "Cursed", kind: "debuff", note: "Afflicted by an ongoing curse." },
   { name: "Marked", kind: "debuff", note: "Marked by a hostile ability or spell.", durationMinutes: 1 },
-  { name: "Silenced", kind: "debuff", note: "Cannot cast Verbal spells or speak audibly.", durationMinutes: 10, concentration: true },
+  { name: "Silenced", spellName: "Silence", kind: "debuff", note: "Cannot cast Verbal spells or speak audibly.", setupEffect: true, durationMinutes: 10, concentration: true },
   { name: "Burning", kind: "debuff", note: "Takes ongoing fire damage at the start of turn until extinguished.", durationMinutes: 1 },
 ]
 
-/** Default duration in minutes for a spell/effect name (falls back to 10 min for unlisted concentration spells like Sleep). */
+function findKnownCombatEffect(name: string) {
+  const lower = name.trim().toLowerCase()
+  return KNOWN_COMBAT_EFFECTS.find(e => e.name.toLowerCase() === lower || e.spellName?.toLowerCase() === lower)
+}
+
+function parseSpellDurationMinutes(duration: string | undefined): number | undefined {
+  if (!duration) return undefined
+  const m = /^(\d+)\s*(round|minute|hour|day)s?$/i.exec(duration.trim())
+  if (!m) return undefined
+  const n = Number(m[1])
+  const unit = m[2].toLowerCase()
+  if (unit === "round") return Math.max(0, (n * 6) / 60)
+  if (unit === "minute") return n
+  if (unit === "hour") return n * 60
+  if (unit === "day") return n * 1440
+  return undefined
+}
+
+/** Default duration in minutes for a spell/effect name (checks KNOWN_COMBAT_EFFECTS, then exact 2024 SRD spell duration, falling back to 10 min for unlisted concentration spells). */
 function effectDurationMinutes(name: string, isConcentrationSpell = false): number | undefined {
-  const known = KNOWN_COMBAT_EFFECTS.find(e => e.name.toLowerCase() === name.trim().toLowerCase())
+  const known = findKnownCombatEffect(name)
   if (known?.durationMinutes !== undefined) return known.durationMinutes
-  return isConcentrationSpell ? 10 : undefined
+  if (isConcentrationSpell) {
+    try {
+      const sp = exactName(findSpell2024(name) as { name: string; duration?: string }, name, "SRD 2024 spell")
+      const parsed = parseSpellDurationMinutes(sp.duration)
+      if (parsed !== undefined) return parsed
+    } catch {
+      // unlisted or custom concentration spell
+    }
+    return 10
+  }
+  return undefined
 }
 
 function resolveCleanupPartyNames(explicit?: string[], encounter?: Encounter | null): string[] {
@@ -1843,20 +2074,27 @@ export function clearSustainedSpellEffect(
   const targetLower = spellName.trim().toLowerCase()
   const casterLower = casterName.trim().toLowerCase()
   if (!targetLower) return []
+  const mappedEffect = findKnownCombatEffect(spellName)
+  const targetNames = new Set<string>([targetLower])
+  if (mappedEffect) {
+    targetNames.add(mappedEffect.name.toLowerCase())
+    if (mappedEffect.spellName) targetNames.add(mappedEffect.spellName.toLowerCase())
+  }
   const cleared: string[] = []
   const enc = options.encounter ?? null
 
   const matchesEffect = (c: { name: string; sourceCaster?: string }) => {
-    if (c.name.trim().toLowerCase() !== targetLower) return false
+    if (!targetNames.has(c.name.trim().toLowerCase())) return false
     return !c.sourceCaster || c.sourceCaster.trim().toLowerCase() === casterLower
   }
 
   if (enc) {
     for (const comb of enc.combatants) {
       if (comb.isPersistedCharacter) continue
-      if ((comb.conditions ?? []).some(matchesEffect)) {
-        enc.removeCondition(comb.name, spellName)
-        cleared.push(`${comb.name} (-${spellName})`)
+      const hits = (comb.conditions ?? []).filter(matchesEffect)
+      for (const hit of hits) {
+        enc.removeCondition(comb.name, hit.name)
+        cleared.push(`${comb.name} (-${hit.name})`)
       }
     }
   }
@@ -1866,12 +2104,14 @@ export function clearSustainedSpellEffect(
     if (!exists(name)) continue
     try {
       const char = loadOrThrow(name)
-      const hit = char.conditions.find(matchesEffect)
-      if (!hit) continue
-      char.removeCondition(hit.name)
+      const hits = char.conditions.filter(matchesEffect)
+      if (hits.length === 0) continue
+      for (const hit of hits) {
+        char.removeCondition(hit.name)
+        cleared.push(`${char.name} (-${hit.name})`)
+      }
       save(char)
       syncEncounterCombatant(enc, char)
-      cleared.push(`${char.name} (-${hit.name})`)
     } catch {
       // ignore missing/corrupt entry
     }
@@ -1892,6 +2132,7 @@ export function expireTemporaryEffects(options: {
   const { maxDurationMinutes, endCombat = false, encounter = null } = options
   const names = resolveCleanupPartyNames(options.partyMembers, encounter)
   const expired: string[] = []
+  const expiredConc: Array<{ caster: string; spell: string }> = []
 
   for (const name of names) {
     if (!exists(name)) continue
@@ -1906,6 +2147,7 @@ export function expireTemporaryEffects(options: {
           char.concentration = undefined
           changed = true
           expired.push(`${char.name} (concentration ended: ${oldSpell})`)
+          expiredConc.push({ caster: char.name, spell: oldSpell })
         }
       }
 
@@ -1933,6 +2175,12 @@ export function expireTemporaryEffects(options: {
     }
   }
 
+  for (const { caster, spell } of expiredConc) {
+    for (const c of clearSustainedSpellEffect(caster, spell, { encounter, partyMembers: names })) {
+      if (!expired.includes(c)) expired.push(c)
+    }
+  }
+
   return expired
 }
 
@@ -1948,8 +2196,7 @@ export function resolveConditionOrEffect(
   const trimmed = input.trim()
   if (!trimmed) throw new Error("Condition or effect name cannot be empty.")
   if (trimmed.length > 48) throw new Error(`Condition/effect name must be 48 characters or fewer, got "${trimmed}".`)
-  const lower = trimmed.toLowerCase()
-  const known = KNOWN_COMBAT_EFFECTS.find(e => e.name.toLowerCase() === lower)
+  const known = findKnownCombatEffect(trimmed)
   if (known) {
     return {
       name: known.name,
@@ -1979,7 +2226,7 @@ export function toggleConditionInEncounter(
   encounter: Encounter,
   name: string,
   condition: string,
-  options?: { kind?: "buff" | "debuff"; note?: string; roundsRemaining?: number },
+  options?: { kind?: "buff" | "debuff"; note?: string; roundsRemaining?: number; partyMembers?: string[] },
 ): Combatant {
   const combatant = encounter.combatantNamed(name)
   const resolved = resolveConditionOrEffect(condition, options?.kind, options?.note)
@@ -1995,6 +2242,7 @@ export function toggleConditionInEncounter(
         })
   }
   const character = loadOrThrow(name)
+  const prevConc = character.concentration
   if (has) character.removeCondition(resolved.name)
   else
     character.addCondition(resolved.name, {
@@ -2005,6 +2253,12 @@ export function toggleConditionInEncounter(
     })
   save(character)
   syncEncounterCombatant(encounter, character)
+  if (prevConc && !character.concentration) {
+    clearSustainedSpellEffect(character.name, prevConc, {
+      encounter,
+      ...(options?.partyMembers ? { partyMembers: options.partyMembers } : {}),
+    })
+  }
   return encounter.combatantNamed(name)
 }
 
@@ -2038,15 +2292,23 @@ export function applyDamage(
   if (inFight(encounter, name)) {
     const targetBefore = encounter.combatantNamed(name)
     const beforeHp = targetBefore.hp
-    const own = options.damageType ? defenseAgainst(targetBefore, options.damageType) : NO_DEFENSE
+    const beforeTempHp = targetBefore.tempHp ?? 0
+    const savedRes = targetBefore.isPersistedCharacter ? loadOrThrow(targetBefore.name).resistances() : []
+    const own = options.damageType ? defenseAgainst(targetBefore, options.damageType, savedRes) : NO_DEFENSE
     const conditional = own.conditional
     const updated = applyEncounterDamage(encounter, name, amount, options)
     const note = conditional ? ` (not applied, DM's call: ${updated.name} has "${conditional}")` : ""
     const capNote = updated.damageCappedFrom !== undefined ? ` (capped from ${updated.damageCappedFrom})` : ""
-    const isParty = partyCombatantFilter(encounter, options.partyMembers)
-    const dealt = Math.max(0, beforeHp - updated.hp)
+    const isParty = isPartySide(encounter, options.partyMembers)
+    const dealt = Math.max(0, beforeHp + beforeTempHp - (updated.hp + (updated.tempHp ?? 0)))
     const dmgTypeTag = options.damageType ? ` ${options.damageType}` : ""
     const scalingTag = own.immune ? " (immune)" : own.resistant ? " (resisted)" : own.vulnerable ? " (vulnerable)" : ""
+    encounter.recordEvent({
+      actor: updated.name,
+      target: updated.name,
+      kind: "damage",
+      summary: `took ${dealt}${dmgTypeTag} damage${scalingTag}${capNote} (${updated.hp}/${updated.maxHp})`,
+    })
     const playerLine = isParty(updated)
       ? hpText(updated.name, updated.hp, updated.maxHp) + capNote + concentrationText(updated)
       : `${updated.name} takes ${dealt}${dmgTypeTag} damage${scalingTag} → ${updated.name} (${combatantWoundState(updated)})`
@@ -2058,20 +2320,39 @@ export function applyDamage(
   }
   const character = loadOrThrow(name)
   const prevConc = character.concentration
+  const beforeHp = character.hp
+  const beforeTempHp = character.tempHP
   const resistedBy = options.damageType ? character.resistanceSource(options.damageType) : undefined
-  const newHP = character.takeDamage(amount, options)
+  const isPartyRoster =
+    !options.partyMembers?.length || options.partyMembers.some(m => slugify(m) === slugify(character.name))
+  const newHP = character.takeDamage(amount, {
+    critical: options.critical,
+    damageType: options.damageType,
+    ...(isPartyRoster && options.damageCapPercent !== undefined ? { damageCapPercent: options.damageCapPercent } : {}),
+  })
   const damageCappedFrom = character.lastDamageCappedFrom
   save(character)
   syncEncounterCombatant(encounter, character)
   if (prevConc && !character.concentration) {
-    clearSustainedSpellEffect(character.name, prevConc, { encounter })
+    clearSustainedSpellEffect(character.name, prevConc, {
+      encounter,
+      ...(options.partyMembers ? { partyMembers: options.partyMembers } : {}),
+    })
   }
+  const dealt = Math.max(0, beforeHp + beforeTempHp - (newHP + character.tempHP))
+  const dmgTypeTag = options.damageType ? ` ${options.damageType}` : ""
+  const line =
+    hpText(character.name, newHP, character.maxHP) +
+    (resistedBy ? ` (${options.damageType} resisted: ${resistedBy})` : "") +
+    (damageCappedFrom !== undefined ? ` (capped from ${damageCappedFrom})` : "") +
+    concentrationText(character)
   return {
-    line:
-      hpText(character.name, newHP, character.maxHP) +
-      (resistedBy ? ` (${options.damageType} resisted: ${resistedBy})` : "") +
-      (damageCappedFrom !== undefined ? ` (capped from ${damageCappedFrom})` : "") +
-      concentrationText(character),
+    line,
+    ...(!isPartyRoster
+      ? {
+          playerLine: `${character.name} takes ${dealt}${dmgTypeTag} damage → ${character.name} (${woundStateFromNumbers(newHP, character.maxHP, character.isDead())})`,
+        }
+      : {}),
     data: {
       name: character.name,
       ...(resistedBy ? { resistedBy } : {}),
@@ -2086,17 +2367,42 @@ export function applyDamage(
 }
 
 /** heal: same routing as applyDamage. */
-export function healTarget(encounter: Encounter | null, name: string, amount: number): RoutedResult {
+export function healTarget(
+  encounter: Encounter | null,
+  name: string,
+  amount: number,
+  options: { partyMembers?: string[] } = {},
+): RoutedResult {
   if (inFight(encounter, name)) {
+    const beforeHp = encounter.combatantNamed(name).hp
     const updated = healInEncounter(encounter, name, amount)
-    return { line: hpText(updated.name, updated.hp, updated.maxHp), data: { ...updated, combatOver: encounter.isCombatOver(), version: encounter.version } }
+    const gained = Math.max(0, updated.hp - beforeHp)
+    const isParty = isPartySide(encounter, options.partyMembers)
+    encounter.recordEvent({
+      actor: updated.name,
+      target: updated.name,
+      kind: "heal",
+      summary: `healed ${gained} (${updated.hp}/${updated.maxHp})`,
+    })
+    const line = hpText(updated.name, updated.hp, updated.maxHp)
+    const playerLine = isParty(updated)
+      ? line
+      : `${updated.name} regains vitality → ${updated.name} (${combatantWoundState(updated)})`
+    return { line, playerLine, data: { ...updated, combatOver: encounter.isCombatOver(), version: encounter.version } }
   }
   const character = loadOrThrow(name)
   const newHP = character.heal(amount)
   save(character)
   syncEncounterCombatant(encounter, character)
+  const isPartyRoster =
+    !options.partyMembers?.length || options.partyMembers.some(m => slugify(m) === slugify(character.name))
   return {
     line: hpText(character.name, newHP, character.maxHP),
+    ...(!isPartyRoster
+      ? {
+          playerLine: `${character.name} regains vitality → ${character.name} (${woundStateFromNumbers(newHP, character.maxHP, character.isDead())})`,
+        }
+      : {}),
     data: { name: character.name, hp: newHP, maxHP: character.maxHP, tempHP: character.tempHP, deathSaveFailures: character.deathSaveFailures, isDead: character.isDead() },
   }
 }
@@ -2110,8 +2416,8 @@ export function changeCondition(
   name: string,
   condition: string,
   change:
-    | { add: true; level?: number; roundsRemaining?: number; kind?: "buff" | "debuff"; note?: string; sourceCaster?: string }
-    | { add: false; levels?: number },
+    | { add: true; level?: number; roundsRemaining?: number; kind?: "buff" | "debuff"; note?: string; sourceCaster?: string; partyMembers?: string[] }
+    | { add: false; levels?: number; partyMembers?: string[] },
 ): RoutedResult {
   const resolved = change.add
     ? resolveConditionOrEffect(condition, change.kind, change.note)
@@ -2137,6 +2443,7 @@ export function changeCondition(
     return { line: conditionsText(combatant.name, combatant.conditions), data: { name: combatant.name, conditions: combatant.conditions } }
   }
   const character = loadOrThrow(name)
+  const prevConc = character.concentration
   if (change.add) {
     character.addCondition(resolved.name, {
       level: change.level,
@@ -2151,6 +2458,12 @@ export function changeCondition(
   }
   save(character)
   syncEncounterCombatant(encounter, character)
+  if (prevConc && !character.concentration) {
+    clearSustainedSpellEffect(character.name, prevConc, {
+      encounter,
+      ...(change.partyMembers ? { partyMembers: change.partyMembers } : {}),
+    })
+  }
   if (inFight(encounter, name)) {
     encounter.recordEvent({
       actor: character.name,
@@ -2166,7 +2479,7 @@ export function changeCondition(
 /** loot_creature target "all": searches every downed, unsearched non-character combatant, in turn order. Throws when there is none. */
 export function lootAllCombatants(encounter: Encounter, lootedBy?: string, recentTrinkets: string[] = []): (CreatureLoot & { note?: string })[] {
   if (lootedBy) loadOrThrow(lootedBy)
-  const bodies = encounter.combatants.filter(c => !c.isPersistedCharacter && c.hp <= 0 && !c.looted)
+  const bodies = encounter.combatants.filter(c => !c.isPersistedCharacter && (c.hp <= 0 || isCombatantDead(c)) && !c.looted)
   if (bodies.length === 0) throw new Error("No downed, unsearched creature is left in this fight.")
   return bodies.map(c => lootCombatant(encounter, c.name, lootedBy, recentTrinkets))
 }
@@ -2178,6 +2491,9 @@ export function lootAllCombatants(encounter: Encounter, lootedBy?: string, recen
 export function checkFightCombatants(lastFight: { monster: string; count: number } | undefined): CombatantInput[] {
   if (!lastFight) throw new Error("No encounter_check fight is waiting: roll one with encounter_check, or list the combatants.")
   const { monster, count } = lastFight
+  if (!Number.isInteger(count) || count < 1 || count > 100) {
+    throw new Error(`Invalid encounter_check group count: ${count}.`)
+  }
   return Array.from({ length: count }, (_, i) => ({ name: count === 1 ? monster : `${monster} ${i + 1}`, modifier: 0, monster, team: "enemies" }))
 }
 
@@ -2279,12 +2595,7 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
   const autoPlace = options.autoPlace ?? true
   const placed: Record<string, { x: number; y: number }> = {}
   if (autoPlace) {
-    const hasPersisted = encounter.combatants.some(c => c.isPersistedCharacter)
-    const partyFilter = partyCombatantFilter(encounter, options.partyMembers)
-    const isParty = (c: Combatant) =>
-      hasPersisted
-        ? partyFilter(c) || (!c.isPersistedCharacter && c.team?.toLowerCase() === "party")
-        : c.team?.toLowerCase() === "party"
+    const isParty = isPartySide(encounter, options.partyMembers)
     const placements = autoPlaceCombatants(
       generated.grid,
       generated.rooms,
@@ -2352,10 +2663,10 @@ function computePartyFogVisibility(encounter: Encounter, radiusOverrideFt?: numb
   const h = map.config.heightCells
   const radiusFt = radiusOverrideFt ?? map.fog.visionRadiusFt ?? 30
   const radiusCells = Math.max(1, Math.ceil(radiusFt / map.config.gridScale))
-  const isParty = partyCombatantFilter(encounter, partyMembers)
+  const isParty = isPartySide(encounter, partyMembers)
 
   const placedParty = encounter.combatants.filter(c => c.position && isParty(c))
-  const consciousParty = placedParty.filter(c => c.hp > 0)
+  const consciousParty = placedParty.filter(c => c.hp > 0 && !isCombatantDead(c))
   let anchors = consciousParty.length > 0 ? consciousParty : placedParty
   if (anchors.length === 0) {
     const active = encounter.getCurrentTurn()
@@ -2395,6 +2706,7 @@ function computePartyFogVisibility(encounter: Encounter, radiusOverrideFt?: numb
     activeRects: packCellsToRects(activeCells, w, h, "vis"),
     exploredRects: packCellsToRects(exploredCells, w, h, "exp"),
     radiusFt,
+    anchorCount: anchors.length,
   }
 }
 
@@ -2402,11 +2714,47 @@ function computePartyFogVisibility(encounter: Encounter, radiusOverrideFt?: numb
 export function revealFogAroundParty(encounter: Encounter, radiusFt = 30, partyMembers?: string[]): FogRect[] {
   const map = encounter.battleMap
   if (!map) throw new Error("No battle map is active for this encounter. Call encounter_generate_map first.")
+  if (!Number.isFinite(radiusFt) || radiusFt <= 0) {
+    throw new Error(`revealPartyRadiusFt must be positive, got ${radiusFt}.`)
+  }
   map.fog.visionRadiusFt = radiusFt
   const { losCells, exploredCells } = computePartyFogVisibility(encounter, radiusFt, partyMembers)
   map.fog.explored = packCellsToRects(exploredCells, map.config.widthCells, map.config.heightCells, "exp")
   encounter.version++
   return packCellsToRects(losCells, map.config.widthCells, map.config.heightCells, "fog")
+}
+
+/** Max melee reach in feet for a combatant (reads SRD monster melee actions or equipped reach weapons; defaults to 5 ft). */
+function combatantMeleeReachFt(c: Combatant): number {
+  let reach = 5
+  if (c.monsterName) {
+    try {
+      const blk = statBlockFor(c)
+      for (const act of blk?.actions ?? []) {
+        if (!/\bmelee\b/i.test(act.desc)) continue
+        const m = /reach\s+(\d+)\s*ft/i.exec(act.desc)
+        if (m) reach = Math.max(reach, Number(m[1]))
+      }
+    } catch {
+      // ignore
+    }
+  } else if (c.isPersistedCharacter) {
+    try {
+      const char = loadOrThrow(c.name)
+      for (const item of char.inventory) {
+        if (!item.equipped) continue
+        try {
+          const wp = weaponProfile(item.name, { baseWeapon: item.baseWeapon })
+          if (!wp.ranged && wp.reachFt) reach = Math.max(reach, wp.reachFt)
+        } catch {
+          // non-weapon item
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return reach
 }
 
 /** Place or move a combatant on the active battle map, reporting feet moved, Difficult Terrain cost, Opportunity Attack triggers, distances, overlapping AoEs, and non-blocking terrain/overlap warnings. */
@@ -2421,8 +2769,10 @@ export function moveTokenInEncounter(
   if (!map) throw new Error("No battle map is active for this encounter. Call encounter_generate_map first.")
   const before = encounter.combatantNamed(name).position
   const combatant = encounter.setTokenPosition(name, x, y)
+  const isParty = isPartySide(encounter, options?.partyMembers)
+  const moverIsParty = isParty(combatant)
   const gridScale = map.config.gridScale
-  const pathCost = before ? pathMovementCostFt(map.objects, before, combatant.position!, gridScale) : undefined
+  const pathCost = before ? pathMovementCostFt(map.objects, before, combatant.position!, gridScale, "5e", combatant.sizeCategory) : undefined
   const movedFt = pathCost?.baseFt
   const effectiveCostFt = pathCost?.effectiveFt
   const difficultCells = pathCost?.difficultCells ?? 0
@@ -2432,8 +2782,8 @@ export function moveTokenInEncounter(
     if (encounter.getCurrentTurn().name === combatant.name) {
       movementUsedFt = (combatant.turnState?.movementUsedFt ?? 0) + effectiveCostFt
       combatant.turnState = { ...combatant.turnState, movementUsedFt }
-      if (!combatant.isPersistedCharacter) recordObservedMovement(combatant, movementUsedFt)
-    } else if (!combatant.isPersistedCharacter) {
+      if (!moverIsParty) recordObservedMovement(combatant, movementUsedFt)
+    } else if (!moverIsParty) {
       recordObservedMovement(combatant, effectiveCostFt)
     }
     encounter.recordEvent({
@@ -2446,8 +2796,7 @@ export function moveTokenInEncounter(
 
   // Auto-update party Line-of-Sight fog memory whenever a party token moves or is placed.
   if (map.fog.enabled) {
-    const isParty = partyCombatantFilter(encounter, options?.partyMembers)
-    if (isParty(combatant) || !encounter.combatants.some(c => isParty(c))) {
+    if (moverIsParty || !encounter.combatants.some(c => isParty(c))) {
       revealFogAroundParty(encounter, map.fog.visionRadiusFt ?? 30, options?.partyMembers)
     }
   }
@@ -2461,8 +2810,25 @@ export function moveTokenInEncounter(
   if (difficultCells > 0) {
     warnings.push(`crossed ${difficultCells} difficult terrain cell${difficultCells === 1 ? "" : "s"} (${effectiveCostFt} ft cost)`)
   }
+  const reachByName = new Map<string, number>()
+  if (before) {
+    for (const other of encounter.combatants) {
+      if (other.name !== combatant.name && other.position && !isCombatantDead(other) && other.hp > 0) {
+        reachByName.set(other.name, combatantMeleeReachFt(other))
+      }
+    }
+  }
+  const hasPartySide = encounter.combatants.some(isParty)
   const opportunityAttacks = before
-    ? opportunityAttackThreats(combatant, before, combatant.position!, encounter.combatants, gridScale)
+    ? opportunityAttackThreats(combatant, before, combatant.position!, encounter.combatants, gridScale, {
+        reachByName,
+        isHostile: (m, o) => {
+          const mTeam = m.team?.trim().toLowerCase()
+          const oTeam = o.team?.trim().toLowerCase()
+          if (mTeam && oTeam) return mTeam !== oTeam
+          return hasPartySide ? isParty(m) !== isParty(o) : false
+        },
+      })
     : []
   if (opportunityAttacks.length > 0) {
     warnings.push(`provokes Opportunity Attack from ${opportunityAttacks.join(", ")}`)
@@ -2492,7 +2858,7 @@ export function moveTokenInEncounter(
       gridScale,
     )
     distancesFt[other.name] = dist
-    if (dist === 0) warnings.push(`overlapping ${other.name}`)
+    if (dist === 0 && !isCombatantDead(other) && other.hp > 0) warnings.push(`overlapping ${other.name}`)
   }
 
   const insideAoes = map.aoes
@@ -2561,6 +2927,19 @@ export function updateEncounterAoe(encounter: Encounter, input: AoeInput) {
   if (!input.shape || input.x === undefined || input.y === undefined || input.sizeFt === undefined) {
     throw new Error("Placing an AoE requires `shape`, `x`, `y`, and `sizeFt`.")
   }
+  if (!Number.isFinite(input.x) || !Number.isFinite(input.y)) {
+    throw new Error(`Invalid AoE coordinates: (${input.x}, ${input.y}).`)
+  }
+  if (!Number.isFinite(input.sizeFt) || input.sizeFt <= 0) {
+    throw new Error(`AoE sizeFt must be positive, got ${input.sizeFt}.`)
+  }
+  if (input.widthFt !== undefined && (!Number.isFinite(input.widthFt) || input.widthFt <= 0)) {
+    throw new Error(`AoE widthFt must be positive, got ${input.widthFt}.`)
+  }
+  const angleDeg = input.angleDeg ?? 0
+  if (!Number.isFinite(angleDeg)) {
+    throw new Error(`AoE angleDeg must be finite, got ${angleDeg}.`)
+  }
   const aoe: AoeTemplate = {
     id: input.id?.trim() || shortId("aoe"),
     shape: input.shape,
@@ -2568,7 +2947,7 @@ export function updateEncounterAoe(encounter: Encounter, input: AoeInput) {
     x: Math.max(0, Math.min(map.config.widthCells, input.x)),
     y: Math.max(0, Math.min(map.config.heightCells, input.y)),
     sizeFt: input.sizeFt,
-    angleDeg: input.angleDeg ?? 0,
+    angleDeg,
     ...(input.widthFt !== undefined ? { widthFt: input.widthFt } : {}),
     ...(input.color ? { color: input.color } : {}),
   }
@@ -2596,13 +2975,21 @@ export interface MapObjectInput {
 }
 
 /** Place, update, or remove a tactical object/terrain marker on the active battle map. */
-export function updateEncounterMapObject(encounter: Encounter, input: MapObjectInput) {
+export function updateEncounterMapObject(
+  encounter: Encounter,
+  input: MapObjectInput,
+  options?: { partyMembers?: string[] },
+) {
   const map = encounter.battleMap
   if (!map) throw new Error("No battle map is active for this encounter. Call encounter_generate_map first.")
   if (input.remove) {
     if (!input.id) throw new Error("Pass `id` to remove a map object.")
+    const prev = map.objects.find(o => o.id === input.id)
     const removed = encounter.removeMapObject(input.id)
     if (!removed) throw new Error(`Map object "${input.id}" not found.`)
+    if (map.fog.enabled && (prev?.kind === "wall" || prev?.kind === "door")) {
+      revealFogAroundParty(encounter, map.fog.visionRadiusFt ?? 30, options?.partyMembers)
+    }
     return { line: `Removed map object ${input.id}.`, removed: input.id, objects: map.objects, version: encounter.version }
   }
   const existing = input.id?.trim() ? map.objects.find(o => o.id === input.id!.trim()) : undefined
@@ -2612,6 +2999,14 @@ export function updateEncounterMapObject(encounter: Encounter, input: MapObjectI
   if (!kind || rawX === undefined || rawY === undefined) {
     throw new Error("Placing a map object requires `kind`, `x`, and `y` (or an existing `id` to update).")
   }
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+    throw new Error(`Invalid map object coordinates: (${rawX}, ${rawY}).`)
+  }
+  const rawW = input.widthCells ?? existing?.widthCells ?? 1
+  const rawH = input.heightCells ?? existing?.heightCells ?? 1
+  if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW < 1 || rawH < 1) {
+    throw new Error(`Map object dimensions must be at least 1x1, got ${rawW}x${rawH}.`)
+  }
   const ox = Math.max(0, Math.min(map.config.widthCells - 1, Math.round(rawX)))
   const oy = Math.max(0, Math.min(map.config.heightCells - 1, Math.round(rawY)))
   const hidden = input.hidden !== undefined ? input.hidden : existing?.hidden
@@ -2619,18 +3014,21 @@ export function updateEncounterMapObject(encounter: Encounter, input: MapObjectI
   const effect = input.effect !== undefined ? input.effect : existing?.effect
   const color = input.color !== undefined ? input.color : existing?.color
   const obj: MapObject = {
-    id: existing?.id ?? input.id?.trim() ?? shortId("obj"),
+    id: existing?.id ?? (input.id?.trim() || shortId("obj")),
     kind,
     ...(label ? { label } : {}),
     ...(effect ? { effect } : {}),
     ...(hidden !== undefined ? { hidden } : {}),
     x: ox,
     y: oy,
-    widthCells: Math.max(1, Math.min(map.config.widthCells - ox, Math.round(input.widthCells ?? existing?.widthCells ?? 1))),
-    heightCells: Math.max(1, Math.min(map.config.heightCells - oy, Math.round(input.heightCells ?? existing?.heightCells ?? 1))),
+    widthCells: Math.max(1, Math.min(map.config.widthCells - ox, Math.round(rawW))),
+    heightCells: Math.max(1, Math.min(map.config.heightCells - oy, Math.round(rawH))),
     ...(color ? { color } : {}),
   }
   encounter.upsertMapObject(obj)
+  if (map.fog.enabled && (obj.kind === "wall" || obj.kind === "door" || existing?.kind === "wall" || existing?.kind === "door")) {
+    revealFogAroundParty(encounter, map.fog.visionRadiusFt ?? 30, options?.partyMembers)
+  }
   const verb = existing ? (input.hidden === false && existing.hidden ? "Revealed" : "Updated") : "Placed"
   const line = `${verb} ${obj.label ? `${obj.label} (${obj.kind})` : obj.kind} at (${obj.x}, ${obj.y}) [${obj.widthCells}×${obj.heightCells}]`
   return { line, object: obj, objects: map.objects, version: encounter.version }
@@ -2675,8 +3073,9 @@ export function updateEncounterFog(encounter: Encounter, input: FogUpdateInput) 
     actions.push(`revealed (${rect.x},${rect.y}) ${rect.w}×${rect.h}`)
   }
   if (input.revealPartyRadiusFt !== undefined) {
-    const rects = revealFogAroundParty(encounter, input.revealPartyRadiusFt, input.partyMembers)
-    actions.push(`revealed ${input.revealPartyRadiusFt} ft around ${rects.length} party token(s)`)
+    const { anchorCount } = computePartyFogVisibility(encounter, input.revealPartyRadiusFt, input.partyMembers)
+    revealFogAroundParty(encounter, input.revealPartyRadiusFt, input.partyMembers)
+    actions.push(`revealed ${input.revealPartyRadiusFt} ft around ${anchorCount} party token(s)`)
   }
   const line = `Fog of war: ${actions.length ? actions.join("; ") : map.fog.enabled ? "enabled" : "disabled"}`
   return { line, fog: map.fog, version: encounter.version }
@@ -2696,8 +3095,8 @@ export function woundStateFromNumbers(hp: number, maxHp: number, isDead = false)
   return "Wounded"
 }
 
-export function combatantWoundState(c: Pick<Combatant, "hp" | "maxHp" | "isDead">): WoundState {
-  return woundStateFromNumbers(c.hp, c.maxHp, Boolean(c.isDead))
+export function combatantWoundState(c: Pick<Combatant, "hp" | "maxHp" | "isDead" | "conditions">): WoundState {
+  return woundStateFromNumbers(c.hp, c.maxHp, isCombatantDead(c))
 }
 
 function pushUniqueCI(list: string[], value: string): boolean {
@@ -2881,11 +3280,12 @@ export function revealCombatantIntel(encounter: Encounter, input: RevealIntelInp
   const combatant = encounter.combatantNamed(input.name)
   const intel = ensureIntel(combatant)
   const block = statBlockFor(combatant)
+  const savedSheet = !block && combatant.isPersistedCharacter ? (() => { try { return loadOrThrow(combatant.name) } catch { return undefined } })() : undefined
   const revealed: string[] = []
 
   if (input.exactAc) {
     intel.exactAcKnown = true
-    revealed.push(`AC ${combatant.ac}`)
+    revealed.push(`AC ${effectiveCombatantAC(combatant)}`)
   }
   if (input.exactSpeed) {
     intel.exactSpeedKnown = true
@@ -2906,6 +3306,12 @@ export function revealCombatantIntel(encounter: Encounter, input: RevealIntelInp
         intel.observedVulnerabilities ??= []
         for (const v of block.vulnerabilities) pushUniqueCI(intel.observedVulnerabilities, v)
       }
+    } else if (savedSheet) {
+      const sheetRes = savedSheet.resistances()
+      if (sheetRes.length) {
+        intel.observedResistances ??= []
+        for (const r of sheetRes) pushUniqueCI(intel.observedResistances, r)
+      }
     }
     const parts = [
       intel.observedVulnerabilities?.length ? `Vuln: ${intel.observedVulnerabilities.join(", ")}` : "",
@@ -2916,14 +3322,28 @@ export function revealCombatantIntel(encounter: Encounter, input: RevealIntelInp
   }
   if (input.traits) {
     intel.revealedTraits ??= []
-    const allTraits = [...(block?.specialAbilities ?? []), ...(block?.reactions ?? [])]
+    const allTraits = block
+      ? [...block.specialAbilities, ...block.reactions]
+      : savedSheet
+        ? savedSheet.traits.map(t => t.name)
+        : []
     for (const t of allTraits) pushUniqueCI(intel.revealedTraits, t)
     revealed.push(allTraits.length ? `Traits: ${allTraits.join(", ")}` : "No special traits")
   }
-  if (input.actions && block) {
-    intel.observedActions ??= []
-    for (const a of block.actions) pushUniqueCI(intel.observedActions, a.name)
-    revealed.push(`Actions: ${block.actions.map(a => a.name).join(", ")}`)
+  if (input.actions) {
+    if (block) {
+      intel.observedActions ??= []
+      for (const a of block.actions) pushUniqueCI(intel.observedActions, a.name)
+      revealed.push(`Actions: ${block.actions.map(a => a.name).join(", ")}`)
+    } else if (savedSheet) {
+      const gear = extractPartyVisibleGear(savedSheet.name)
+      const acts = [...gear.visibleWeapons, ...savedSheet.spells.map(s => s.name)]
+      if (acts.length) {
+        intel.observedActions ??= []
+        for (const a of acts) pushUniqueCI(intel.observedActions, a)
+        revealed.push(`Actions: ${acts.join(", ")}`)
+      }
+    }
   }
   if (input.visibleGear?.length) {
     intel.visibleGear ??= []
@@ -2936,7 +3356,7 @@ export function revealCombatantIntel(encounter: Encounter, input: RevealIntelInp
     revealed.push(`Note added`)
   }
 
-  encounter.version++
+  if (revealed.length > 0) encounter.version++
   return {
     line: `Intel revealed for ${combatant.name}: ${revealed.length ? revealed.join(" · ") : "no changes"}`,
     intel,
@@ -2969,7 +3389,7 @@ export function buildBattleMapAppPayload(
 ) {
   const map = encounter.battleMap
   const mapSvg = map ? renderBattleMapSvg(map.config) : null
-  const isParty = partyCombatantFilter(encounter, options.partyMembers)
+  const isParty = isPartySide(encounter, options.partyMembers)
   const fogActive = Boolean(map?.fog.enabled)
   const computedFog = fogActive && map ? computePartyFogVisibility(encounter, undefined, options.partyMembers) : null
   const isCellRevealed = (x: number, y: number): boolean => {
@@ -3013,11 +3433,12 @@ export function buildBattleMapAppPayload(
     const woundState = combatantWoundState(c)
     if (party) {
       const gear = c.isPersistedCharacter ? extractPartyVisibleGear(c.name) : { visibleArmor: [], visibleWeapons: [] }
+      const effectivePartyAc = effectiveCombatantAC(c)
       const playerIntel: PlayerCombatantIntel = {
         visibleArmor: gear.visibleArmor,
         visibleWeapons: gear.visibleWeapons,
         visibleGear: c.intel?.visibleGear ?? [],
-        acDisplay: String(c.ac),
+        acDisplay: String(effectivePartyAc),
         exactAcKnown: true,
         knownSpeed: c.speed !== undefined ? `${c.speed} ft.` : undefined,
         observedActions: [],
@@ -3029,17 +3450,25 @@ export function buildBattleMapAppPayload(
       }
       return {
         ...c,
+        ac: effectivePartyAc,
         isParty: true,
-        isDown: c.hp <= 0,
+        isDown: c.hp <= 0 || isCombatantDead(c),
         woundState,
-        acDisplay: String(c.ac),
+        acDisplay: String(effectivePartyAc),
         exactAcKnown: true,
         playerIntel,
       }
     }
 
-    const obs = vis ? extractObservableMonsterInfo(c.monsterName) : { visibleArmor: [], visibleWeapons: [] }
+    const obs: ObservableMonsterInfo = !vis
+      ? { visibleArmor: [], visibleWeapons: [] }
+      : c.monsterName
+        ? extractObservableMonsterInfo(c.monsterName)
+        : c.isPersistedCharacter
+          ? { creatureType: "Humanoid", ...extractPartyVisibleGear(c.name) }
+          : { visibleArmor: [], visibleWeapons: [] }
     const { acDisplay, exactAcKnown } = formatKnownAc(c)
+    const effectiveAc = effectiveCombatantAC(c)
     const intel = c.intel ?? {}
     const safeTurnState: TurnState | undefined = c.turnState
       ? {
@@ -3057,7 +3486,7 @@ export function buildBattleMapAppPayload(
       visibleArmor: obs.visibleArmor,
       visibleWeapons: obs.visibleWeapons,
       visibleGear: vis ? (intel.visibleGear ?? []) : [],
-      acDisplay,
+      acDisplay: exactAcKnown ? String(effectiveAc) : acDisplay,
       exactAcKnown,
       ...(intel.observedMaxMoveFt !== undefined ? { observedMaxMoveFt: intel.observedMaxMoveFt } : {}),
       ...(intel.exactSpeedKnown ? { knownSpeed: obs.speedText ?? `${c.speed ?? 30} ft.` } : {}),
@@ -3070,21 +3499,29 @@ export function buildBattleMapAppPayload(
       notes: intel.notes ?? [],
     }
 
+    const safeEnemyConditions = vis
+      ? (c.conditions ?? []).map(cond =>
+          cond.note
+            ? { ...cond, note: cond.note.replace(/\b\d+\s*\/\s*\d+\s*hp\b/gi, "HP hidden") }
+            : cond,
+        )
+      : []
+
     return {
       name: c.name,
       initiative: c.initiative,
       isPersistedCharacter: false,
       isParty: false,
       team: c.team,
-      ...(vis ? { conditions: c.conditions } : { conditions: [] }),
+      conditions: safeEnemyConditions,
       ...(vis ? { zone: c.zone } : {}),
       sizeCategory: vis ? c.sizeCategory : undefined,
-      isDead: c.isDead,
-      isDown: c.hp <= 0,
-      woundState: vis ? woundState : (c.isDead ? "Dead" : "Unseen"),
-      acDisplay,
+      isDead: vis ? isCombatantDead(c) : false,
+      isDown: vis ? c.hp <= 0 || isCombatantDead(c) : false,
+      woundState: vis ? woundState : "Unseen",
+      acDisplay: exactAcKnown ? String(effectiveAc) : acDisplay,
       exactAcKnown,
-      ...(exactAcKnown ? { ac: c.ac } : {}),
+      ...(exactAcKnown ? { ac: effectiveAc } : {}),
       ...(intel.exactSpeedKnown && c.speed !== undefined ? { speed: c.speed } : {}),
       ...(vis && c.tempHp ? { tempHp: c.tempHp, ...(c.tempHpSource ? { tempHpSource: c.tempHpSource } : {}) } : {}),
       ...(vis && c.concentratingOn ? { concentratingOn: c.concentratingOn } : {}),
@@ -3112,11 +3549,28 @@ export function buildBattleMapAppPayload(
     }
   }
 
-  // Mask enemy exact HP fractions like "(6/11)" -> "(Wounded)" in recent event summaries
+  const hiddenEnemySet = new Set(
+    fogActive ? encounter.combatants.filter(c => !(visibleByName.get(c.name) ?? true)).map(c => c.name) : [],
+  )
+  const allNamesLongestFirst = encounter.combatants.map(c => c.name).sort((a, b) => b.length - a.length)
+  const scrubHiddenNamesInText = (text: string, onlyNames?: ReadonlySet<string>): string => {
+    const targets = onlyNames ?? hiddenEnemySet
+    if (targets.size === 0 || allNamesLongestFirst.length === 0) return text
+    const pattern = allNamesLongestFirst.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")
+    return text.replace(new RegExp(`(?<!\\w)(?:${pattern})(?!\\w)`, "g"), match => (targets.has(match) ? "unseen foe" : match))
+  }
+
+  // Mask enemy exact HP fractions like "(6/11)" or "→ 0/7" -> "(Wounded)"/"→ Down" and scrub hidden fog-enemy names in recent event summaries
   const maskEnemyEventSummary = (ev: CombatEvent): string => {
+    let summary = ev.summary
+    if (hiddenEnemySet.size > 0 && ev.kind === "spell") {
+      summary = scrubHiddenNamesInText(summary)
+    }
     const targetIsEnemy = ev.target ? !(partyByName.get(ev.target) ?? false) : !(partyByName.get(ev.actor) ?? false)
-    if (!targetIsEnemy) return ev.summary
-    return ev.summary.replace(/\((\d+)\/(\d+)\)/g, (_match, cur, max) => `(${woundStateFromNumbers(Number(cur), Number(max))})`)
+    if (!targetIsEnemy) return summary
+    return summary
+      .replace(/\((\d+)\/(\d+)\)/g, (_match, cur, max) => `(${woundStateFromNumbers(Number(cur), Number(max))})`)
+      .replace(/→\s*(\d+)\/(\d+)/g, (_match, cur, max) => `→ ${woundStateFromNumbers(Number(cur), Number(max))}`)
   }
 
   // Fog-safe recent events: hide hidden-enemy moves, mask unseen attackers targeting visible/party heroes, mask enemy exact HP
@@ -3129,9 +3583,17 @@ export function buildBattleMapAppPayload(
       continue
     }
     if (actorVis) {
-      recentEvents.push({ ...ev, summary: maskEnemyEventSummary(ev) })
+      if (ev.target && !targetVis && fogActive) {
+        const scrubbed = scrubHiddenNamesInText(maskEnemyEventSummary(ev), new Set([ev.target]))
+        recentEvents.push({ ...ev, target: "Unseen foe", summary: scrubbed })
+      } else {
+        recentEvents.push({ ...ev, summary: maskEnemyEventSummary(ev) })
+      }
     } else if (targetVis) {
-      recentEvents.push({ ...ev, actor: "Unseen foe", summary: maskEnemyEventSummary(ev) })
+      const scrubbed = fogActive
+        ? scrubHiddenNamesInText(maskEnemyEventSummary(ev), new Set([ev.actor]))
+        : maskEnemyEventSummary(ev)
+      recentEvents.push({ ...ev, actor: "Unseen foe", summary: scrubbed })
     }
   }
 
@@ -3158,11 +3620,15 @@ export function buildBattleMapAppPayload(
           .map(o => (o.kind === "trap" && o.hidden !== false ? { ...o, effect: undefined } : o)),
       }
     : undefined
-  const sanitizedCurrent = playerByName.get(baseView.currentTurn.name) ?? playerCombatants[encounter.turnIndex]
-  const sanitizedUpcoming = baseView.upcoming.map(u => ({
-    ...u,
-    combatant: playerByName.get(u.combatant.name) ?? u.combatant,
-  }))
+  const sanitizedCurrent =
+    playerByName.get(baseView.currentTurn.name) ?? playerCombatants[encounter.turnIndex % playerCombatants.length]
+  const sanitizedUpcoming = baseView.upcoming.map(u => {
+    const entry = playerByName.get(u.combatant.name)
+    return {
+      ...u,
+      combatant: entry ? { ...entry, turnState: undefined } : u.combatant,
+    }
+  })
 
   const fogView =
     fogActive && computedFog

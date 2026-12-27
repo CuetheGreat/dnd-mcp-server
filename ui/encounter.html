@@ -23,6 +23,7 @@
     --accent: #A15A2A;
     --accent-soft: #EADFCF;
     --good: #3F7A56;
+    --wounded-fg: #4C6E1E;
     --warn: #A9791F;
     --danger: #9B2C2C;
     --danger-soft: #F3D9D6;
@@ -53,6 +54,7 @@
     --accent: #D08A4C;
     --accent-soft: #3A2C1C;
     --good: #7BAE8C;
+    --wounded-fg: #A8CF74;
     --warn: #D6B04C;
     --danger: #E28080;
     --danger-soft: #3A2222;
@@ -115,7 +117,7 @@
     padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); letter-spacing: .01em;
   }
   .wound-pill.healthy { background: var(--buff-bg); color: var(--buff-fg); border-color: var(--buff-bd); }
-  .wound-pill.wounded { background: rgba(154,185,106,0.16); color: #9ec46a; border-color: rgba(154,185,106,0.42); }
+  .wound-pill.wounded { background: rgba(154,185,106,0.16); color: var(--wounded-fg); border-color: rgba(154,185,106,0.42); }
   .wound-pill.bloodied { background: var(--temp-bg); color: var(--temp-fg); border-color: var(--temp-bd); }
   .wound-pill.critical, .wound-pill.down { background: var(--debuff-bg); color: var(--debuff-fg); border-color: var(--debuff-bd); }
   .ac-unk { color: var(--ink-soft); opacity: 0.85; }
@@ -328,6 +330,7 @@
   let lastVersion = null
   let lastError = null
   let inFlight = false
+  let queuedForceRefresh = false
   let autoSync = true
   let justSynced = false
   let lastNotice = null
@@ -384,7 +387,7 @@
       activeTipId = id
       const metaHtml = data.meta && data.meta.length
         ? `<div class="tip-meta">${data.meta.map(m => {
-            const cls = typeof m === "object" && m.cls ? ` ${m.cls}` : ""
+            const cls = typeof m === "object" && m.cls ? ` ${esc(m.cls)}` : ""
             const txt = typeof m === "object" ? m.text : m
             return `<span class="tip-pill${cls}">${esc(txt)}</span>`
           }).join("")}</div>`
@@ -496,15 +499,19 @@
       pendingRefresh = true
       return
     }
-    if (inFlight) return
+    if (inFlight) {
+      if (force) queuedForceRefresh = true
+      return
+    }
     inFlight = true
     pendingRefresh = false
     try {
       const args = !force && lastVersion !== null ? { sinceVersion: lastVersion } : {}
       const result = await callTool("ui_get_battle_map", args)
       const text = result.content && result.content[result.content.length - 1] && result.content[result.content.length - 1].text
-      if (result.isError) throw new Error(text || "Failed to load encounter")
+      if (result.isError || !text) throw new Error(text || "Failed to load encounter")
       const payload = JSON.parse(text)
+      lastError = null
       if (payload.unchanged) return
       lastVersion = typeof payload.version === "number" ? payload.version : (payload.encounter ? payload.encounter.version : -1)
       state = payload.encounter || null
@@ -520,9 +527,15 @@
       }, 550)
     } catch (error) {
       // Never fall back to DM-only get_encounter (which exposes raw enemy HP/AC and Menace Points).
-      render(error.message || "Failed to load battle map")
+      const msg = error && error.message ? error.message : "Failed to load battle map"
+      lastError = msg
+      render(msg)
     } finally {
       inFlight = false
+      if (queuedForceRefresh && !isDragging) {
+        queuedForceRefresh = false
+        refresh(true)
+      }
     }
   }
 
@@ -704,34 +717,77 @@
     return `${ox + px * half},${oy + py * half} ${fx + px * half},${fy + py * half} ${fx - px * half},${fy - py * half} ${ox - px * half},${oy - py * half}`
   }
 
-  // Client-side AoE hit estimation for player AoE measurement tool
+  // Client-side AoE hit estimation matching server geometry.ts (footprint circle-to-square & SAT)
+  function tokenFootprintHalf(sizeCategory) {
+    const s = (sizeCategory || "").trim().toLowerCase()
+    if (s === "tiny") return 0.25
+    if (s === "small") return 0.375
+    if (s === "large") return 1
+    if (s === "huge") return 1.5
+    if (s === "gargantuan") return 2
+    return 0.5
+  }
+
+  function polygonsOverlap(a, b) {
+    const eps = 1e-9
+    for (const poly of [a, b]) {
+      for (let i = 0; i < poly.length; i++) {
+        const p1 = poly[i], p2 = poly[(i + 1) % poly.length]
+        const dx = p2.x - p1.x, dy = p2.y - p1.y
+        const len = Math.hypot(dx, dy)
+        if (!(len > eps)) continue
+        const ax = -dy / len, ay = dx / len
+        let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity
+        for (const v of a) { const d = v.x * ax + v.y * ay; if (d < minA) minA = d; if (d > maxA) maxA = d }
+        for (const v of b) { const d = v.x * ax + v.y * ay; if (d < minB) minB = d; if (d > maxB) maxB = d }
+        if (!(maxA > minB + eps && maxB > minA + eps)) return false
+      }
+    }
+    return true
+  }
+
   function previewAoeVisibleHits(aoe, gridScale, bm) {
-    if (!state) return []
+    if (!state || !(gridScale > 0) || !(aoe.sizeFt > 0)) return []
     const hits = []
+    const eps = 1e-9
     const lenCells = aoe.sizeFt / gridScale
+    const widthCells = (aoe.widthFt || gridScale) / gridScale
     const rad = ((aoe.angleDeg || 0) * Math.PI) / 180
     const dirX = Math.cos(rad), dirY = Math.sin(rad)
     const perpX = -dirY, perpY = dirX
+    let aoeVerts = null
+    if (aoe.shape !== "circle") {
+      const fx = aoe.x + dirX * lenCells, fy = aoe.y + dirY * lenCells
+      if (aoe.shape === "cone") {
+        const half = lenCells / 2
+        aoeVerts = [{ x: aoe.x, y: aoe.y }, { x: fx + perpX * half, y: fy + perpY * half }, { x: fx - perpX * half, y: fy - perpY * half }]
+      } else {
+        const half = aoe.shape === "cube" ? lenCells / 2 : widthCells / 2
+        aoeVerts = [
+          { x: aoe.x + perpX * half, y: aoe.y + perpY * half },
+          { x: fx + perpX * half, y: fy + perpY * half },
+          { x: fx - perpX * half, y: fy - perpY * half },
+          { x: aoe.x - perpX * half, y: aoe.y - perpY * half },
+        ]
+      }
+    }
     for (const c of state.combatants) {
       if (!c.position || !isCombatantVisible(c, bm)) continue
       const span = tokenSpan(c.sizeCategory)
+      const cx = c.position.x + span / 2
+      const cy = c.position.y + span / 2
+      const half = tokenFootprintHalf(c.sizeCategory)
       let hit = false
-      for (let dy = 0; dy < span && !hit; dy++) {
-        for (let dx = 0; dx < span && !hit; dx++) {
-          const cx = c.position.x + dx + 0.5
-          const cy = c.position.y + dy + 0.5
-          const rx = cx - aoe.x, ry = cy - aoe.y
-          if (aoe.shape === "circle") {
-            if (Math.hypot(rx, ry) <= lenCells + 0.01) hit = true
-          } else {
-            const along = rx * dirX + ry * dirY
-            const across = Math.abs(rx * perpX + ry * perpY)
-            if (along >= 0 && along <= lenCells + 0.01) {
-              const halfW = aoe.shape === "cone" ? along / 2 : aoe.shape === "cube" ? lenCells / 2 : 0.5
-              if (across <= halfW + 0.01) hit = true
-            }
-          }
-        }
+      if (aoe.shape === "circle") {
+        const dx = Math.max(0, Math.abs(aoe.x - cx) - half)
+        const dy = Math.max(0, Math.abs(aoe.y - cy) - half)
+        hit = Math.hypot(dx, dy) < lenCells - eps
+      } else {
+        const tokPoly = [
+          { x: cx - half, y: cy - half }, { x: cx + half, y: cy - half },
+          { x: cx + half, y: cy + half }, { x: cx - half, y: cy + half },
+        ]
+        hit = polygonsOverlap(tokPoly, aoeVerts)
       }
       if (hit) hits.push(c.name)
     }
@@ -857,7 +913,7 @@
     for (const zone of ["melee", "near", "far"]) {
       const box = el("div", { className: "zone" }, el("b", { textContent: zone }))
       for (const c of state.combatants.filter(c => c.zone === zone && isCombatantVisible(c, state.battleMap))) {
-        box.append(el("span", { className: `ztoken${c.isPersistedCharacter ? " party" : ""}`, textContent: c.name }))
+        box.append(el("span", { className: `ztoken${isPartyCombatant(c) ? " party" : ""}`, textContent: c.name }))
       }
       zones.append(box)
     }
@@ -1059,7 +1115,7 @@
       }
       g.append(svgEl("circle", { cx: aoe.x * CELL_PX, cy: aoe.y * CELL_PX, r: 3.5, fill: color }))
       const badge = svgEl("text", {
-        x: aoe.x * CELL_PX, y: aoe.y * CELL_PX - 6, "text-anchor": "middle",
+        x: aoe.x * CELL_PX, y: Math.max(12, aoe.y * CELL_PX - 6), "text-anchor": "middle",
         fill: "#fff", stroke: "#111", "stroke-width": 2.5, "paint-order": "stroke",
         "font-size": 10, "font-weight": 700, "pointer-events": "none",
       })
@@ -1295,7 +1351,7 @@
     svg.append(cameraG)
     viewport.append(svg, hudBadge)
 
-    const camKey = `${cfg.seed}:${cfg.widthCells}x${cfg.heightCells}`
+    const camKey = `${cfg.seed}:${cfg.kind}:${cfg.widthCells}x${cfg.heightCells}`
     if (ui.cameraKey !== camKey) {
       ui.zoom = 1
       ui.panX = 0
@@ -1506,6 +1562,7 @@
         finishDragCleanup(false)
         render(null)
       } else {
+        if (active.kind === "ruler" && ui.previewAoe) drawAoePreview(previewG, ui.previewAoe, gridScale, bm)
         finishDragCleanup(false)
       }
     })
@@ -1516,6 +1573,7 @@
       drag = null
       viewport.classList.remove("panning")
       previewG.replaceChildren()
+      if (ui.previewAoe) drawAoePreview(previewG, ui.previewAoe, gridScale, bm)
       if (active.kind === "token") {
         active.node.classList.remove("dragging")
         const span = tokenSpan(active.combatant.sizeCategory)
@@ -1628,7 +1686,7 @@
     }
     const hits = previewAoeVisibleHits(aoe, gridScale, bm)
     const lbl = svgEl("text", {
-      x: aoe.x * CELL_PX, y: aoe.y * CELL_PX - 8, "text-anchor": "middle",
+      x: aoe.x * CELL_PX, y: Math.max(12, aoe.y * CELL_PX - 8), "text-anchor": "middle",
       fill: "#fff", stroke: "#111", "stroke-width": 3, "paint-order": "stroke", "font-size": 11, "font-weight": 700,
     })
     lbl.textContent = `${aoe.shape} ${aoe.sizeFt}ft (${hits.length} hit${hits.length === 1 ? "" : "s"})`
@@ -1727,7 +1785,7 @@
     if (lastNotice && !isRecap) {
       root.append(el("div", {
         className: "banner",
-        style: "cursor:pointer;border-color:rgba(245,158,11,0.55);color:#fcd34d;",
+        style: "cursor:pointer;border-color:var(--warn);color:var(--ink);",
         title: "Click to dismiss",
         textContent: `⚠ ${lastNotice}`,
         onclick: () => { lastNotice = null; render(null) },

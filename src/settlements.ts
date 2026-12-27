@@ -128,10 +128,10 @@ export function normalizeSettlementProfile(raw: unknown): SettlementProfile | un
   const law = LAW_STRICTNESS.includes(s.lawStrictness as LawStrictness) ? (s.lawStrictness as LawStrictness) : "moderate"
   const districts: SettlementDistrict[] = Array.isArray(s.districts)
     ? s.districts
-        .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === "object" && typeof (d as { name?: unknown }).name === "string"))
+        .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === "object" && typeof (d as { name?: unknown }).name === "string" && String((d as { name: string }).name).trim().length > 0))
         .map(d => ({
           name: String(d.name).trim(),
-          type: typeof d.type === "string" ? d.type.trim() : "general",
+          type: typeof d.type === "string" && d.type.trim() ? d.type.trim() : "general",
           disturbanceDc: typeof d.disturbanceDc === "number" && Number.isFinite(d.disturbanceDc) ? Math.round(d.disturbanceDc) : 13,
         }))
     : []
@@ -161,7 +161,9 @@ export function generateSettlement(
     { value: "large_city", weight: 1 },
     { value: "metropolis", weight: 1 },
   ]
-  const size = options.size ?? weightedPick(sizeWeights, s => s.weight, rng).value
+  const size = options.size && SETTLEMENT_SIZES.includes(options.size)
+    ? options.size
+    : weightedPick(sizeWeights, s => s.weight, rng).value
   const spec = SIZE_SPECS[size]
   const population = spec.popMin + Math.floor(rng() * (spec.popMax - spec.popMin + 1))
 
@@ -172,14 +174,16 @@ export function generateSettlement(
     { value: "strict", weight: 3 },
     { value: "martial", weight: 1 },
   ]
-  const lawStrictness = options.lawStrictness ?? weightedPick(lawWeights, l => l.weight, rng).value
+  const lawStrictness = options.lawStrictness && LAW_STRICTNESS.includes(options.lawStrictness)
+    ? options.lawStrictness
+    : weightedPick(lawWeights, l => l.weight, rng).value
   const disorderMod = DISORDER_BY_LAW[lawStrictness]
 
   const distCount = spec.minDistricts + Math.floor(rng() * (spec.maxDistricts - spec.minDistricts + 1))
   const districts = pickDistinct(DISTRICT_TEMPLATES, distCount, rng)
   const demographics = uniformPick(DEMOGRAPHICS, rng)
   const notableFeature = uniformPick(NOTABLE_FEATURES, rng)
-  const name = options.name?.trim() || `${size.replace("_", " ")} settlement`
+  const name = options.name?.trim() || `${size.replace(/_/g, " ")} settlement`
 
   const profile: SettlementProfile = {
     size,
@@ -194,7 +198,7 @@ export function generateSettlement(
   return {
     name,
     profile,
-    summaryLine: `Settlement "${name}" (${size.replace("_", " ")}, pop ~${population}, law: ${lawStrictness}, disorder ${modStr}, ${districts.length} district(s))`,
+    summaryLine: `Settlement "${name}" (${size.replace(/_/g, " ")}, pop ~${population}, law: ${lawStrictness}, disorder ${modStr}, ${districts.length} district(s))`,
   }
 }
 
@@ -225,18 +229,24 @@ export function rollDistrictEvent(
   quickCitizen: string
   summaryLine: string
 } {
-  const districtType = (options.districtType ?? "general").trim().toLowerCase()
-  const disorderMod = options.disorderMod ?? 0
-  const disturbanceDc = options.disturbanceDc ?? DISTRICT_DEFAULT_DC[districtType] ?? 13
+  const districtType = (options.districtType ?? "general").trim().toLowerCase() || "general"
+  const disorderMod = options.disorderMod !== undefined && Number.isFinite(options.disorderMod) ? Math.round(options.disorderMod) : 0
+  const disturbanceDc =
+    options.disturbanceDc !== undefined && Number.isFinite(options.disturbanceDc)
+      ? Math.round(options.disturbanceDc)
+      : (DISTRICT_DEFAULT_DC[districtType] ?? 13)
   const roll = rollDie(20, rng)
   const total = roll + disorderMod
   const disturbanceTriggered = total >= disturbanceDc
 
-  const localDist = readLocalToolboxFile<Record<string, string[]>>("urban-disturbances.json", options.dataRoot)
+  const localDist = readLocalToolboxFile<Record<string, unknown>>("urban-disturbances.json", options.dataRoot)
   const defaultDist = loadToolboxDefaults().urbanDisturbances as Record<string, string[]>
+  const cleanStrings = (arr: unknown): string[] => (Array.isArray(arr) ? arr.filter(isNonEmptyString) : [])
+  const localTyped = cleanStrings(localDist?.[districtType])
+  const localGeneral = cleanStrings(localDist?.general)
   const pool =
-    (Array.isArray(localDist?.[districtType]) && localDist[districtType].length ? localDist[districtType] : undefined) ??
-    (Array.isArray(localDist?.general) && localDist.general.length ? localDist.general : undefined) ??
+    (localTyped.length ? localTyped : undefined) ??
+    (localGeneral.length ? localGeneral : undefined) ??
     defaultDist[districtType] ??
     defaultDist.general
 
@@ -279,7 +289,9 @@ export function generateTavern(
   const prefixes = defaults.tavernPrefixes as string[]
   const suffixes = defaults.tavernSuffixes as string[]
   const name = `${uniformPick(prefixes, rng)} ${uniformPick(suffixes, rng)}`
-  const quality = options.quality ?? uniformPick([...MERCHANT_QUALITIES], rng)
+  const quality = options.quality && MERCHANT_QUALITIES.includes(options.quality)
+    ? options.quality
+    : uniformPick([...MERCHANT_QUALITIES], rng)
   const rates: Record<MerchantQuality, { room: number; meal: number; atmo: string }> = {
     poor: { room: 0.2, meal: 0.1, atmo: "Low rafters thick with peat smoke, sticky benches, and watered ale." },
     modest: { room: 0.5, meal: 0.3, atmo: "Warm hearth, honest mutton stew, and noisy regulars trading local news." },
@@ -297,10 +309,12 @@ export function generateTavern(
     root: options.dataRoot,
     validate: isNonEmptyString,
   })
-  const count = Math.max(1, Math.min(4, Math.round(options.rumorCount ?? 2)))
+  const rawRumorCount = options.rumorCount !== undefined && Number.isFinite(options.rumorCount) ? options.rumorCount : 2
+  const count = Math.max(1, Math.min(4, Math.round(rawRumorCount)))
   const rumors: string[] = []
-  if (options.campaignHooks?.length) {
-    const hook = uniformPick(options.campaignHooks, rng)
+  const validHooks = (options.campaignHooks ?? []).map(h => h.trim()).filter(Boolean)
+  if (validHooks.length) {
+    const hook = uniformPick(validHooks, rng)
     rumors.push(`Local talk connects to an active thread: ${hook}`)
   }
   const extraNeeded = Math.max(0, count - rumors.length)
@@ -353,6 +367,17 @@ export interface MerchantStockItem {
   rarity?: string
 }
 
+/** Cached gold values for immutable built-in SRD items (homebrew items are always priced live). */
+const srdGoldValueCache = new Map<string, number | undefined>()
+
+function cachedItemValueInGold(name: string, isHomebrew?: boolean): number | undefined {
+  if (isHomebrew) return itemValueInGold(name)
+  if (srdGoldValueCache.has(name)) return srdGoldValueCache.get(name)
+  const value = itemValueInGold(name)
+  srdGoldValueCache.set(name, value)
+  return value
+}
+
 /**
  * Dynamically generates realistic, catalog-validated merchant inventory sized by settlementSize,
  * merchantType, and quality. Every entry passes srd.ts validateShopStock for immediate buy_item use.
@@ -373,33 +398,50 @@ export function generateMerchantStock(
   stock: MerchantStockItem[]
   summaryLine: string
 } {
-  const settlementSize = options.settlementSize ?? "small_town"
-  const merchantType = options.merchantType ?? "general"
-  const quality = options.quality ?? "modest"
+  const settlementSize = options.settlementSize && SETTLEMENT_SIZES.includes(options.settlementSize) ? options.settlementSize : "small_town"
+  const merchantType = options.merchantType && MERCHANT_TYPES.includes(options.merchantType) ? options.merchantType : "general"
+  const quality = options.quality && MERCHANT_QUALITIES.includes(options.quality) ? options.quality : "modest"
   const spec = SIZE_SPECS[settlementSize]
   const baseMult = QUALITY_PRICE_MULT[quality]
-  const targetCount = Math.max(3, Math.min(18, Math.round(options.itemCount ?? (settlementSize === "thorp" || settlementSize === "hamlet" ? 6 : 10))))
+  const rawItemCount =
+    options.itemCount !== undefined && Number.isFinite(options.itemCount)
+      ? options.itemCount
+      : (settlementSize === "thorp" || settlementSize === "hamlet" ? 6 : 10)
+  const targetCount = Math.max(3, Math.min(18, Math.round(rawItemCount)))
 
   const filterRe = MERCHANT_FILTERS[merchantType]
   const rawEquip = listEquipment()
   const filteredNames = rawEquip.filter(e => filterRe.test(e.name))
-  const priceEquipmentPool = (list: { name: string }[]) =>
-    list
-      .map(e => ({ name: e.name, value: itemValueInGold(e.name) }))
-      .filter((e): e is { name: string; value: number } => e.value !== undefined && e.value > 0 && e.value <= spec.maxGp)
+  const priceEquipmentPool = (list: { name: string; homebrew?: true }[]) => {
+    const seen = new Set<string>()
+    const out: { name: string; value: number; homebrew?: true }[] = []
+    for (const e of list) {
+      const key = e.name.toLowerCase()
+      if (seen.has(key)) continue
+      const value = cachedItemValueInGold(e.name, e.homebrew)
+      if (value !== undefined && value > 0 && value <= spec.maxGp) {
+        seen.add(key)
+        out.push({ name: e.name, value, ...(e.homebrew ? { homebrew: true as const } : {}) })
+      }
+    }
+    return out
+  }
 
   // Filter by merchant specialty BEFORE pricing so we only read ~15-30 SRD files instead of ~240+.
   let equipPool = priceEquipmentPool(filteredNames)
   if (equipPool.length < 3) {
-    // Only sample a bounded fallback slice if a specialty has too few affordable items in small hamlets.
-    const fallbackNames = pickDistinct(rawEquip, Math.min(rawEquip.length, 40), rng)
-    equipPool = priceEquipmentPool(fallbackNames)
+    // Keep affordable specialty items and supplement with a bounded fallback slice in small settlements.
+    const existingKeys = new Set(equipPool.map(e => e.name.toLowerCase()))
+    const remaining = rawEquip.filter(e => !existingKeys.has(e.name.toLowerCase()))
+    const fallbackNames = pickDistinct(remaining, Math.min(remaining.length, 40), rng)
+    equipPool = [...equipPool, ...priceEquipmentPool(fallbackNames)]
   }
 
-  const toShopPrice = (name: string, catalogGp: number): number => {
+  const toShopPrice = (name: string, catalogGp: number, isHomebrew?: boolean): number => {
     const jitter = 0.92 + rng() * 0.16 // +/-8% local haggle variance
     const raw = catalogGp * baseMult * jitter
-    const floor = salePrice(name)
+    // SRD equipment and magic items always sell at half market value; call salePrice directly for homebrew/unknown.
+    const floor = isHomebrew ? salePrice(name) : catalogGp / 2
     const ceiling = catalogGp * 3
     const clamped = Math.min(ceiling, Math.max(floor, raw))
     const rounded = clamped >= 5 ? Math.round(clamped) : Number(clamped.toFixed(2))
@@ -416,7 +458,7 @@ export function generateMerchantStock(
   const mundanePicked = pickDistinct(equipPool, Math.max(2, targetCount - magicSlots), rng)
   const stock: MerchantStockItem[] = mundanePicked.map(item => ({
     itemName: item.name,
-    price: toShopPrice(item.name, item.value),
+    price: toShopPrice(item.name, item.value, item.homebrew),
     catalogGp: item.value,
   }))
 
@@ -432,8 +474,8 @@ export function generateMerchantStock(
         seenMagic.add(key)
         return true
       })
-      .map(m => ({ name: m.name, rarity: m.rarity, value: RARITY_VALUE_GP[m.rarity.toLowerCase()] }))
-      .filter((m): m is { name: string; rarity: string; value: number } => m.value !== undefined && m.value <= spec.maxGp * 2)
+      .map(m => ({ name: m.name, rarity: m.rarity, homebrew: m.homebrew, value: RARITY_VALUE_GP[m.rarity.toLowerCase()] }))
+      .filter((m): m is { name: string; rarity: string; homebrew: true | undefined; value: number } => m.value !== undefined && m.value <= spec.maxGp * 2)
     const magicRe = MAGIC_MERCHANT_FILTERS[merchantType]
     const typedMagicPool = magicRe ? allMagicPool.filter(m => magicRe.test(m.name)) : allMagicPool
     const magicPool = typedMagicPool.length > 0 ? typedMagicPool : allMagicPool
@@ -441,12 +483,12 @@ export function generateMerchantStock(
     let addedMagic = 0
     for (const m of magicCandidates) {
       if (addedMagic >= magicSlots) break
-      if (stock.some(s => s.itemName === m.name)) continue
-      const catalogGp = itemValueInGold(m.name)
+      if (stock.some(s => s.itemName.toLowerCase() === m.name.toLowerCase())) continue
+      const catalogGp = cachedItemValueInGold(m.name, m.homebrew)
       if (catalogGp === undefined || catalogGp <= 0 || catalogGp > spec.maxGp * 2) continue
       stock.push({
         itemName: m.name,
-        price: toShopPrice(m.name, catalogGp),
+        price: toShopPrice(m.name, catalogGp, m.homebrew),
         catalogGp,
         rarity: m.rarity,
       })
@@ -464,6 +506,6 @@ export function generateMerchantStock(
     quality,
     priceMultiplier: baseMult,
     stock,
-    summaryLine: `Merchant stock (${merchantType}, ${quality}, ${settlementSize.replace("_", " ")}): ${stock.length} item(s) priced ${stock[0]?.price ?? 0}-${stock[stock.length - 1]?.price ?? 0} gp`,
+    summaryLine: `Merchant stock (${merchantType}, ${quality}, ${settlementSize.replace(/_/g, " ")}): ${stock.length} item(s) priced ${stock[0]?.price ?? 0}-${stock[stock.length - 1]?.price ?? 0} gp`,
   }
 }

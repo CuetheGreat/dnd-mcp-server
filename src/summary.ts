@@ -97,9 +97,19 @@ export function turnLine(state: {
 type LootedItem = { name: string; rarity?: string; spell?: string }
 const lootedItemText = (i: LootedItem) => (i.rarity ? `${i.name} (${i.rarity.toLowerCase()} magic item${i.spell ? `, ${i.spell}` : ""})` : i.name)
 
-/** "Goblin carried: Scimitar, Leather Armor, 4 sp → Thorn" -- coins under 1 gp shown as sp. */
+function formatSubGoldCoins(gp: number): string[] {
+  if (!(gp > 0)) return []
+  if (gp >= 1) return [`${gp} gp`]
+  const cp = Math.round(gp * 100)
+  if (cp <= 0) return []
+  if (cp % 10 === 0) return [`${cp / 10} sp`]
+  if (cp < 10) return [`${cp} cp`]
+  return [`${Math.floor(cp / 10)} sp ${cp % 10} cp`]
+}
+
+/** "Goblin carried: Scimitar, Leather Armor, 4 sp → Thorn" -- coins under 1 gp shown accurately as sp/cp. */
 export function lootLine(loot: { creature: string; items: LootedItem[]; gp: number }, lootedBy?: string): string {
-  const coins = loot.gp <= 0 ? [] : [loot.gp < 1 ? `${Math.round(loot.gp * 10)} sp` : `${loot.gp} gp`]
+  const coins = formatSubGoldCoins(loot.gp)
   const things = [...loot.items.map(lootedItemText), ...coins]
   return `${loot.creature} carried: ${things.length > 0 ? things.join(", ") : "nothing of value"}${lootedBy && things.length > 0 ? ` → ${lootedBy}` : ""}`
 }
@@ -113,16 +123,16 @@ export function lootAllLine(bodies: { creature: string; items: LootedItem[]; gp:
 /** "Stash (rolled): 85 gp; A jade hairpin carved as a coiled river eel (25 gp); Cloak of Billowing (common magic item) → Thorn". */
 export function hoardLine(hoard: { size: string; sizeRolled: boolean; gp: number; valuables: { name: string }[]; items: LootedItem[] }, takenBy?: string): string {
   const things = [...(hoard.gp > 0 ? [`${hoard.gp} gp`] : []), ...hoard.valuables.map(v => v.name), ...hoard.items.map(lootedItemText)]
-  const size = `${hoard.size[0].toUpperCase()}${hoard.size.slice(1)}${hoard.sizeRolled ? " (rolled)" : ""}`
+  const size = `${hoard.size.charAt(0).toUpperCase()}${hoard.size.slice(1)}${hoard.sizeRolled ? " (rolled)" : ""}`
   return `${size}: ${things.length > 0 ? things.join("; ") : "nothing of value"}${takenBy && things.length > 0 ? ` → ${takenBy}` : ""}`
 }
 
 /** 'Oracle (even): "Is the bridge guarded?" d100 44 → yes, but. Event (chaos 5): npc acts | spark: Betray / Supplies'. */
 export function oracleLine(question: string, result: OracleAnswerResult): string {
   const shiftNote = result.skillShift
-    ? ` [shifted ${result.skillShift.steps > 0 ? "+" : ""}${result.skillShift.steps} from ${result.skillShift.from.replace("_", " ")}]`
+    ? ` [shifted ${result.skillShift.steps > 0 ? "+" : ""}${result.skillShift.steps} from ${result.skillShift.from.replace(/_/g, " ")}]`
     : ""
-  const parts = [`Oracle (${result.likelihoodRolled ? "rolled: " : ""}${result.likelihood.replace("_", " ")}${shiftNote}): "${question}" d100 ${result.roll} → ${result.answer}.`]
+  const parts = [`Oracle (${result.likelihoodRolled ? "rolled: " : ""}${result.likelihood.replace(/_/g, " ")}${shiftNote}): "${question}" d100 ${result.roll} → ${result.answer}.`]
   if (result.extremeInterrupt) {
     parts.push(`Extreme interrupt: ${result.extremeInterrupt === "windfall_event" ? "unexpected windfall/event (01)" : "sudden combat/complication (100)"}.`)
   }
@@ -131,7 +141,7 @@ export function oracleLine(question: string, result: OracleAnswerResult): string
   if (event) {
     const r = event.referent
     // This line is shown to the player: a secret appears only as a clue, and an NPC (maybe one the party hasn't met) is never named.
-    const what = r?.kind === "secret" ? "a clue surfaces" : `${event.focus.replace("_", " ")}${r && r.kind !== "npc" ? ` → ${r.name}` : ""}`
+    const what = r?.kind === "secret" ? "a clue surfaces" : `${event.focus.replace(/_/g, " ")}${r && r.kind !== "npc" ? ` → ${r.name}` : ""}`
     parts.push(`Event (chaos ${result.chaos}): ${what} | spark: ${event.spark.verb} / ${event.spark.noun}`)
   }
   return parts.join(" ")
@@ -152,6 +162,6 @@ export function encounterCheckLine(check: EncounterCheck & { thread?: ThreadResu
   if (e) return `${head} encounter, ${e.difficulty}${e.signsFirst ? ", signs first" : ""}; reaction 2d6 ${e.reaction.roll} ${e.reaction.attitude}, ${e.distanceFeet} ft`
   const lull = check.chance === 0 ? " (lull)" : ""
   const t = check.thread
-  const what = !t ? EMPTY_CHECK[check.outcome] : t.kind === "escalation" ? `a threat grows (${t.stage}/${t.stages})` : t.kind === "climax" ? "a threat comes to a head" : t.kind === "gathering" ? "signs of a gathering threat" : "a new threat stirs"
+  const what = !t ? (EMPTY_CHECK[check.outcome] ?? check.outcome) : t.kind === "escalation" ? `a threat grows (${t.stage}/${t.stages})` : t.kind === "climax" ? "a threat comes to a head" : t.kind === "gathering" ? "signs of a gathering threat" : "a new threat stirs"
   return `${head} no fight${lull}; d8 ${check.d8}: ${what}`
 }

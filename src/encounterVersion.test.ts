@@ -144,36 +144,36 @@ describe("version surfacing in tool responses", () => {
     assert.equal(response.version, before + 2);
   });
 
-  test("apply_damage against a persisted-character combatant raises version by 2, not 1", () => {
+  test("apply_damage against a persisted-character combatant raises version by 3 (setHp, setConditions, recordEvent)", () => {
     const character = makePersistedCharacter("Jester");
     const encounter = new Encounter([asCombatant(character)]);
     const before = encounter.version;
     const response = encounterApplyDamageResponse(encounter, "Jester", 3);
-    assert.equal(response.version, before + 2);
+    assert.equal(response.version, before + 3);
   });
 
-  test("apply_damage against an ad-hoc combatant raises version by 1", () => {
+  test("apply_damage against an ad-hoc combatant raises version by 2 (applyDamage, recordEvent)", () => {
     const encounter = new Encounter([makeAdHocCombatant({ name: "Goblin" })]);
     const before = encounter.version;
     const response = encounterApplyDamageResponse(encounter, "Goblin", 3);
-    assert.equal(response.version, before + 1);
+    assert.equal(response.version, before + 2);
   });
 
-  test("heal against a persisted-character combatant raises version by 2, not 1", () => {
+  test("heal against a persisted-character combatant raises version by 3 (setHp, setConditions, recordEvent)", () => {
     const character = makePersistedCharacter("Fjord");
     character.takeDamage(5);
     save(character);
     const encounter = new Encounter([asCombatant(character, { hp: character.hp })]);
     const before = encounter.version;
     const response = encounterHealResponse(encounter, "Fjord", 2);
-    assert.equal(response.version, before + 2);
+    assert.equal(response.version, before + 3);
   });
 
-  test("heal against an ad-hoc combatant raises version by 1", () => {
+  test("heal against an ad-hoc combatant raises version by 2 (heal, recordEvent)", () => {
     const encounter = new Encounter([makeAdHocCombatant({ name: "Goblin", hp: 3 })]);
     const before = encounter.version;
     const response = encounterHealResponse(encounter, "Goblin", 2);
-    assert.equal(response.version, before + 1);
+    assert.equal(response.version, before + 2);
   });
 
   test("get_encounter's response includes the current version with no dedicated code path", () => {

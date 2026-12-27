@@ -103,4 +103,12 @@ describe("seedBattlefieldFeatures", () => {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  test("handles NaN/negative counts cleanly and assigns sequential feat_N ids without gaps", () => {
+    const cave = generateBattleMap({ kind: "cave", size: "small", seed: "seq-ids", theme: "cavern" })
+    assert.deepEqual(seedBattlefieldFeatures(cave.grid, cave.rooms, "cavern", Number.NaN, "seq-ids"), { objects: [], features: [] })
+    assert.deepEqual(seedBattlefieldFeatures(cave.grid, cave.rooms, "cavern", -2, "seq-ids"), { objects: [], features: [] })
+    const seeded = seedBattlefieldFeatures(cave.grid, cave.rooms, "cavern", 3, "seq-ids")
+    assert.deepEqual(seeded.objects.map(o => o.id), seeded.objects.map((_, i) => `feat_${i + 1}`))
+  })
 })

@@ -93,7 +93,10 @@ function findByName<T extends { name: string }>(
   category: string,
 ): T {
   const normalized = name.trim().toLowerCase()
-  const exact = items.find(item => item.name.toLowerCase() === normalized)
+  if (!normalized) {
+    throw new Error(`Lore ${category} "${name}" not found`)
+  }
+  const exact = items.find(item => item.name.trim().toLowerCase() === normalized)
   if (exact) {
     return exact
   }

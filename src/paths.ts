@@ -7,4 +7,4 @@ import { fileURLToPath } from "url"
  * smoke tests that must not touch a real campaign).
  */
 export const dataDir =
-  process.env.DND_MCP_DATA_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), "../data")
+  process.env.DND_MCP_DATA_DIR?.trim() || path.join(path.dirname(fileURLToPath(import.meta.url)), "../data")

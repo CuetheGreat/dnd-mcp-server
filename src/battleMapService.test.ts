@@ -19,6 +19,7 @@ import {
   expireTemporaryEffects,
   formatKnownAc,
   generateEncounterMap,
+  isPartySide,
   lastEncounterRecapFile,
   loadEncounterSnapshot,
   loadLastEncounterRecap,
@@ -853,5 +854,188 @@ describe("encounter battle-map service integration", () => {
       if (characterExists(heroName)) deleteCharacter(heroName)
       if (characterExists(villainName)) deleteCharacter(villainName)
     }
+  })
+
+  test("ad-hoc party fog never teleports onto enemies on enemy turn, and Battle Map payload scrubs save HP, hidden spell targets, condition HP notes, and upcoming turnState", () => {
+    const enc = new Encounter([
+      { name: "Scout", hp: 20, maxHp: 20, ac: 14, initiative: 18, isPersistedCharacter: false, xp: 0, team: "party", sizeCategory: "Medium" },
+      { name: "Hidden Foe", hp: 12, maxHp: 12, ac: 12, initiative: 10, isPersistedCharacter: false, xp: 50, team: "enemies", monsterName: "Bandit", sizeCategory: "Medium" },
+    ])
+    generateEncounterMap(enc, { kind: "wilderness", size: "small", complexity: 0, seed: "adhoc-fog-turn", fogEnabled: true, revealPartyRadiusFt: 20 })
+    updateEncounterMapObject(enc, { id: "wall", kind: "wall", label: "Wall", x: 0, y: 5, widthCells: 20, heightCells: 1 })
+    moveTokenInEncounter(enc, "Scout", 2, 2)
+    moveTokenInEncounter(enc, "Hidden Foe", 2, 10)
+
+    // Advance turn to Hidden Foe: fog MUST stay anchored on Scout, NOT teleport to Hidden Foe!
+    endTurn(enc)
+    assert.equal(enc.getCurrentTurn().name, "Hidden Foe")
+    const inRects = (x: number, y: number, rects: { x: number; y: number; w: number; h: number }[]) =>
+      rects.some(r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    const p = buildBattleMapAppPayload(enc) as any
+    assert.equal(inRects(2, 2, p.fogView.active), true)
+    assert.equal(inRects(2, 10, p.fogView.active), false, "fog must stay on party on enemy turn")
+    assert.equal(p.encounter.combatants.find((c: any) => c.name === "Scout").isParty, true)
+    const foe = p.encounter.combatants.find((c: any) => c.name === "Hidden Foe")
+    assert.equal(foe.hiddenInFog, true)
+    assert.equal(foe.isDown, false)
+
+    // Hidden foe dropped to 0 HP in fog must not leak isDown: true
+    enc.applyDamage("Hidden Foe", 12)
+    const pDeadHidden = buildBattleMapAppPayload(enc) as any
+    assert.equal(pDeadHidden.encounter.combatants.find((c: any) => c.name === "Hidden Foe").isDown, false)
+
+    // Multi-target spell event mentioning a hidden enemy scrubs their name, and save event masks "→ 0/12"
+    enc.recordEvent({ actor: "Scout", kind: "spell", summary: "cast Fireball on Hidden Foe, Bandit 2" })
+    enc.recordEvent({ actor: "Scout", target: "Hidden Foe", kind: "attack", summary: "Hidden Foe failed vs Fire Breath (20 dmg → 0/12)" })
+    const pEv = buildBattleMapAppPayload(enc) as any
+    assert.ok(pEv.encounter.recentEvents.every((e: any) => !e.summary.includes("Hidden Foe") && !e.summary.includes("0/12")))
+
+    // Visible enemy condition note with exact HP "(8/82 HP)" is scrubbed, and updateEncounterFog reports anchor count (1), not rect count
+    enc.combatantNamed("Hidden Foe").hp = 12
+    moveTokenInEncounter(enc, "Hidden Foe", 4, 2)
+    changeCondition(enc, "Hidden Foe", "Cursed", { add: true, note: "Bleeding (8/82 HP)" })
+    const pNote = buildBattleMapAppPayload(enc) as any
+    const noteText = pNote.encounter.combatants.find((c: any) => c.name === "Hidden Foe").conditions[0].note
+    assert.doesNotMatch(noteText, /8\/82 HP/)
+
+    const fogMsg = updateEncounterFog(enc, { revealPartyRadiusFt: 25 })
+    assert.match(fogMsg.line, /around 1 party token\(s\)/)
+
+    // Invalid AoE/object coordinates throw cleanly
+    assert.throws(() => updateEncounterAoe(enc, { shape: "circle", x: Number.NaN, y: 2, sizeFt: 10 }), /Invalid AoE/)
+    assert.throws(() => updateEncounterAoe(enc, { shape: "line", x: 2, y: 2, sizeFt: 20, widthFt: 0 }), /widthFt must be positive/)
+    assert.throws(() => updateEncounterMapObject(enc, { kind: "wall", x: Number.NaN, y: 2 }), /Invalid map object/)
+  })
+
+  test("saved-sheet villain tracks AC bounds, resistances, visible gear, and Study reveals, and corpses do not trigger overlap warnings", () => {
+    const heroName = "VillainIntelHero"
+    const villainName = "VillainIntelBoss"
+    saveCharacter(new Character({
+      name: heroName,
+      characterClass: "Fighter",
+      level: 3,
+      abilityScores: { str: 16, dex: 12, con: 14, int: 10, wis: 10, cha: 10 },
+      maxHP: 28,
+      ac: 16,
+    }))
+    saveCharacter(new Character({
+      name: villainName,
+      characterClass: "Fighter",
+      level: 3,
+      abilityScores: { str: 16, dex: 12, con: 14, int: 12, wis: 10, cha: 12 },
+      maxHP: 32,
+      ac: 16,
+      inventory: [
+        { name: "Chain Mail", equipped: true, slot: "armor" },
+        { name: "Greataxe", equipped: true, slot: "weapon" },
+      ],
+      traits: [{ name: "Fire Ward", resistances: ["fire"] }],
+    }))
+    try {
+      const partyMembers = [heroName]
+      const enc = startEncounter(null, [
+        { name: heroName, modifier: 5, team: "party" },
+        { name: villainName, modifier: 1, team: "enemies", xp: 450 },
+      ], { partyMembers })
+      generateEncounterMap(enc, { kind: "wilderness", size: "small", complexity: 0, seed: "v-intel", fogEnabled: false, partyMembers })
+      moveTokenInEncounter(enc, heroName, 5, 5, { partyMembers })
+      moveTokenInEncounter(enc, villainName, 6, 5, { partyMembers })
+
+      // Visible equipped armor/weapons show for visible saved-sheet villain
+      const p1 = buildBattleMapAppPayload(enc, { partyMembers }) as any
+      const v1 = p1.encounter.combatants.find((c: any) => c.name === villainName)
+      assert.deepEqual(v1.playerIntel.visibleArmor, ["Chain Mail"])
+      assert.deepEqual(v1.playerIntel.visibleWeapons, ["Greataxe"])
+
+      // Applying fire damage records villain's observed fire resistance; Study reveals traits & defenses
+      applyEncounterDamage(enc, villainName, 10, { damageType: "fire", partyMembers })
+      assert.deepEqual(enc.combatantNamed(villainName).intel?.observedResistances, ["fire"])
+      const study = revealCombatantIntel(enc, { name: villainName, defenses: true, traits: true, actions: true })
+      assert.match(study.line, /Res: fire/)
+      assert.match(study.line, /Fire Ward/)
+      assert.match(study.line, /Greataxe/)
+
+      // Stepping onto a downed enemy's cell does not warn "overlapping"
+      applyEncounterDamage(enc, villainName, 100, { partyMembers })
+      const stepOver = moveTokenInEncounter(enc, heroName, 6, 5, { partyMembers })
+      assert.equal((stepOver.warnings ?? []).some(w => w.includes("overlapping")), false)
+    } finally {
+      if (characterExists(heroName)) deleteCharacter(heroName)
+      if (characterExists(villainName)) deleteCharacter(villainName)
+    }
+  })
+
+  test("teamless persisted PC + ad-hoc team 'party' hireling share party side for masking, fog, OA, and Exhaustion 6 woundState", () => {
+    const heroName = `TeamlessHero_${Date.now()}`
+    saveCharacter(new Character({
+      name: heroName,
+      characterClass: "Fighter",
+      level: 3,
+      abilityScores: { str: 16, dex: 12, con: 14, int: 10, wis: 10, cha: 10 },
+      maxHP: 28,
+      ac: 16,
+    }))
+    try {
+      const partyMembers = [heroName]
+      const enc = new Encounter([
+        { name: heroName, hp: 28, maxHp: 28, ac: 16, initiative: 20, isPersistedCharacter: true, xp: 0 }, // team: undefined
+        { name: "Hireling", hp: 14, maxHp: 14, ac: 13, initiative: 15, isPersistedCharacter: false, xp: 25, team: "party" },
+        { name: "Goblin", hp: 7, maxHp: 7, ac: 15, initiative: 10, isPersistedCharacter: false, xp: 50, team: "enemies" },
+      ])
+      const isParty = isPartySide(enc, partyMembers)
+      assert.equal(isParty(enc.combatantNamed(heroName)), true)
+      assert.equal(isParty(enc.combatantNamed("Hireling")), true)
+      assert.equal(isParty(enc.combatantNamed("Goblin")), false)
+
+      generateEncounterMap(enc, { kind: "wilderness", size: "small", complexity: 0, seed: "teamless-pc", fogEnabled: false, partyMembers })
+      moveTokenInEncounter(enc, heroName, 5, 5, { partyMembers })
+      moveTokenInEncounter(enc, "Hireling", 5, 6, { partyMembers })
+      moveTokenInEncounter(enc, "Goblin", 6, 5, { partyMembers })
+
+      // Moving away from both Hireling and Goblin triggers OA ONLY from Goblin, never Hireling
+      const moveAway = moveTokenInEncounter(enc, heroName, 3, 5, { partyMembers })
+      assert.deepEqual(moveAway.opportunityAttacks, ["Goblin"])
+
+      // Battle map exposes Hireling HP (party ally), masks Goblin HP, and marks Exhaustion-6 monster as Dead
+      enc.addCondition("Goblin", "exhaustion", { level: 6 })
+      const payload = buildBattleMapAppPayload(enc, { partyMembers }) as any
+      const hirelingView = payload.encounter.combatants.find((c: any) => c.name === "Hireling")
+      const goblinView = payload.encounter.combatants.find((c: any) => c.name === "Goblin")
+      assert.equal(hirelingView.hp, 14)
+      assert.equal(goblinView.hp, undefined)
+      assert.equal(goblinView.woundState, "Dead")
+      assert.equal(combatantWoundState(enc.combatantNamed("Goblin")), "Dead")
+
+      // Boundary-aware hidden-name scrubbing in fog events & blank map object id guard
+      enc.addCondition("Hireling", "Shield of Faith", { acBonus: 2 })
+      const pBuff = buildBattleMapAppPayload(enc, { partyMembers }) as any
+      assert.equal(pBuff.encounter.combatants.find((c: any) => c.name === "Hireling").ac, 15)
+      const blankIdObj = updateEncounterMapObject(enc, { id: "   ", kind: "prop", label: "Crate", x: 2, y: 2 })
+      assert.ok((blankIdObj.object?.id.length ?? 0) > 0)
+    } finally {
+      if (characterExists(heroName)) deleteCharacter(heroName)
+    }
+  })
+
+  test("fog event scrubbing uses boundary-aware longest-first replacement and scrubs unseen actor names from summary", () => {
+    const enc = new Encounter([
+      { name: "Scout", hp: 20, maxHp: 20, ac: 14, initiative: 18, isPersistedCharacter: false, xp: 0, team: "party" },
+      { name: "Goblin", hp: 7, maxHp: 7, ac: 13, initiative: 12, isPersistedCharacter: false, xp: 50, team: "enemies" },
+      { name: "Goblin 1", hp: 7, maxHp: 7, ac: 13, initiative: 11, isPersistedCharacter: false, xp: 50, team: "enemies" },
+      { name: "Goblin Slayer", hp: 20, maxHp: 20, ac: 15, initiative: 15, isPersistedCharacter: false, xp: 0, team: "party" },
+    ])
+    generateEncounterMap(enc, { kind: "wilderness", size: "small", complexity: 0, seed: "scrub-bounds", fogEnabled: true, revealPartyRadiusFt: 15 })
+    moveTokenInEncounter(enc, "Scout", 2, 2)
+    moveTokenInEncounter(enc, "Goblin Slayer", 3, 2)
+    moveTokenInEncounter(enc, "Goblin", 17, 12)
+    moveTokenInEncounter(enc, "Goblin 1", 18, 12)
+    enc.recordEvent({ actor: "Scout", kind: "spell", summary: "cast Fireball on Goblin, Goblin 1, Goblin Slayer" })
+    enc.recordEvent({ actor: "Goblin", target: "Scout", kind: "attack", summary: "Goblin shot Scout for 4 (16/20)" })
+    const payload = buildBattleMapAppPayload(enc) as any
+    const spellEv = payload.encounter.recentEvents.find((e: any) => e.kind === "spell")
+    assert.equal(spellEv.summary, "cast Fireball on unseen foe, unseen foe, Goblin Slayer")
+    const ambushEv = payload.encounter.recentEvents.find((e: any) => e.kind === "attack")
+    assert.equal(ambushEv.actor, "Unseen foe")
+    assert.doesNotMatch(ambushEv.summary, /\bGoblin\b/)
   })
 })

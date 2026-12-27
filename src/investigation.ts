@@ -39,16 +39,40 @@ export const CLUE_SPEND_COSTS: Record<Exclude<ClueSpendKind, "custom">, { cost: 
 /** Cleans saved clues on campaign load. */
 export function normalizeDiscoveredClues(raw: unknown): DiscoveredClue[] | undefined {
   if (!Array.isArray(raw)) return undefined
+  const usedIds = new Set<string>()
+  let maxNum = 0
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue
+    const e = item as Record<string, unknown>
+    if (typeof e.id === "string" && e.id.trim()) {
+      const id = e.id.trim()
+      usedIds.add(id)
+      const m = /^clue_(\d+)$/.exec(id)
+      if (m) maxNum = Math.max(maxNum, Number(m[1]))
+    }
+  }
+  const assignedIds = new Set<string>()
+  const nextId = () => {
+    let candidate: string
+    do {
+      candidate = `clue_${++maxNum}`
+    } while (usedIds.has(candidate) || assignedIds.has(candidate))
+    return candidate
+  }
   const out: DiscoveredClue[] = []
   for (const item of raw) {
     if (!item || typeof item !== "object") continue
     const e = item as Record<string, unknown>
     if (typeof e.text !== "string" || !e.text.trim()) continue
+    const explicitId = typeof e.id === "string" && e.id.trim() ? e.id.trim() : undefined
+    const id = explicitId && !assignedIds.has(explicitId) ? explicitId : nextId()
+    assignedIds.add(id)
+    const addedAt = typeof e.addedAt === "string" && e.addedAt.trim() ? e.addedAt.trim() : new Date().toISOString()
     out.push({
-      id: typeof e.id === "string" && e.id.trim() ? e.id.trim() : `clue_${out.length + 1}`,
+      id,
       text: e.text.trim(),
       ...(typeof e.quest === "string" && e.quest.trim() ? { quest: e.quest.trim() } : {}),
-      addedAt: typeof e.addedAt === "string" ? e.addedAt : new Date().toISOString(),
+      addedAt,
     })
   }
   return out.length ? out : undefined

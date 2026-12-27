@@ -5,7 +5,8 @@ import fs from "fs"
 import os from "os"
 import path from "path"
 import { Campaign } from "./campaign.js"
-import { createCampaignEffect, expireCampaignEffectsOnRest, rollBane, rollBoon, rollDailyFate } from "./boonsBanesFate.js"
+import { createCampaignEffect, expireCampaignEffectsOnRest, normalizeCampaignEffects, rollBane, rollBoon, rollDailyFate } from "./boonsBanesFate.js"
+import { normalizeDiscoveredClues } from "./investigation.js"
 
 const seq = (...xs: number[]) => () => xs.shift() ?? 0
 
@@ -103,5 +104,62 @@ describe("boonsBanesFate & investigation", () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  test("generates unique effect IDs, sanitizes charges/normalization, and resolves tier formulas in bane removal", () => {
+    const e1 = createCampaignEffect("boon", { name: "  Focus  ", duration: "charges", charges: Number.NaN, effect: " +1d4 " }, "  ", 0)
+    const e2 = createCampaignEffect("boon", { name: "Focus", duration: "charges", charges: 2.6, effect: "+1d4" }, "Kai", 0)
+    assert.notEqual(e1.id, e2.id)
+    assert.equal(e1.name, "Focus")
+    assert.equal(e1.target, "Party")
+    assert.equal(e1.chargesLeft, 1)
+    assert.equal(e2.chargesLeft, 3)
+
+    const norm = normalizeCampaignEffects([
+      { kind: "boon", name: "   ", effect: "blank name dropped", duration: "quest" },
+      { kind: "bane", name: "Jinx", effect: "-1d4", duration: "charges", chargesLeft: Number.POSITIVE_INFINITY },
+      { kind: "boon", name: "Ward", effect: "+1 AC", duration: "long_rest", chargesLeft: 3 },
+    ])
+    assert.equal(norm?.length, 2)
+    assert.equal(norm![0].chargesLeft, 1)
+    assert.equal(norm![1].chargesLeft, undefined)
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-bane-rem-"))
+    try {
+      fs.mkdirSync(path.join(tmp, "toolbox"), { recursive: true })
+      fs.writeFileSync(
+        path.join(tmp, "toolbox", "banes.json"),
+        JSON.stringify([
+          { name: "Bad Charges", duration: "charges", charges: 0, effect: "Should be rejected" },
+          { name: "Bog Rot", duration: "removable", effect: "Take 1d4 per tier poison.", removal: "DC 12 + tier Medicine check" },
+        ]),
+      )
+      const rolled = rollBane(() => 0, tmp, 12) // Tier 3
+      assert.equal(rolled.name, "Bog Rot")
+      assert.equal(rolled.effect, "Take 3d4 poison.")
+      assert.equal(rolled.removal, "DC 15 Medicine check")
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+
+    // Collision-free fallback IDs and trimmed addedAt in normalizeDiscoveredClues & normalizeCampaignEffects
+    const clues = normalizeDiscoveredClues([
+      { text: "Missing ID first", addedAt: "   " },
+      { id: "clue_1", text: "Explicit clue_1 second", addedAt: " 2026-01-01T00:00:00Z " },
+      { id: "clue_1", text: "Duplicate clue_1 third", addedAt: "" },
+    ])
+    assert.equal(clues?.length, 3)
+    assert.equal(new Set(clues!.map(c => c.id)).size, 3)
+    assert.equal(clues![1].id, "clue_1")
+    assert.equal(clues![1].addedAt, "2026-01-01T00:00:00Z")
+    assert.ok(clues![0].addedAt.length > 0 && clues![2].addedAt.length > 0)
+
+    const effects = normalizeCampaignEffects([
+      { kind: "boon", name: "First", effect: "e1", duration: "quest" },
+      { id: "boon_1", kind: "boon", name: "Second", effect: "e2", duration: "quest" },
+      { id: "boon_1", kind: "boon", name: "Dup", effect: "e3", duration: "quest" },
+    ])
+    assert.equal(effects?.length, 3)
+    assert.equal(new Set(effects!.map(e => e.id)).size, 3)
   })
 })

@@ -1080,4 +1080,34 @@ describe("levelUpTo (create_character_from_srd's level)", () => {
     assert.throws(() => levelUpTo(character, 2, { subclass: "Champion" }), /takes one at level 3/);
     assert.throws(() => levelUpTo(character, 5, { subclass: "Champion", feats: [...feats, { level: 5, featChoice: "Alert" }] }), /level 5 grants no feat choice/);
   });
+
+  test("levelUpTo honors maxHp: true (soloRules.maxHpPerLevel)", () => {
+    const avg = new Character(buildCharacterFromSRD(baseOptions));
+    const max = new Character(buildCharacterFromSRD(baseOptions));
+    levelUpTo(avg, 3, { subclass: "Champion" });
+    levelUpTo(max, 3, { subclass: "Champion", maxHp: true });
+    // Fighter d10: avg is 6/level, max is 10/level -> +4 per level across 2 level-ups = +8 HP
+    assert.equal(max.maxHP - avg.maxHP, 8);
+  });
+
+  test("resolveLevelUp validates before mutating, rejects orphan feat options and duplicate Tough, and buildCharacterFromSRD requires exact class", () => {
+    const c = new Character(buildCharacterFromSRD(baseOptions));
+    const snapshotBefore = JSON.stringify(c.toJSON());
+    assert.throws(() => resolveLevelUp(c, { roll: false, subclass: "Champion" }), /grants its subclass at level 3/);
+    assert.equal(JSON.stringify(c.toJSON()), snapshotBefore, "failed level-up must not partially mutate character");
+
+    assert.throws(() => resolveLevelUp(c, { roll: false, abilityScoreIncrease: { str: 2 } }), /Pass featChoice/);
+    assert.equal(JSON.stringify(c.toJSON()), snapshotBefore);
+
+    // Build exact class check
+    assert.throws(() => buildCharacterFromSRD({ ...baseOptions, class: "Fight" }), /closest is "Fighter"/);
+
+    // Duplicate Tough refused at level 4
+    c.backgroundFeat = "Tough";
+    resolveLevelUp(c, { roll: false });
+    resolveLevelUp(c, { roll: false, subclass: "Champion" });
+    const at3 = JSON.stringify(c.toJSON());
+    assert.throws(() => resolveLevelUp(c, { roll: false, featChoice: "Tough" }), /already has the "Tough" feat/);
+    assert.equal(JSON.stringify(c.toJSON()), at3);
+  });
 });

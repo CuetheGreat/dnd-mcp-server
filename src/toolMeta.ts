@@ -6,8 +6,8 @@
  */
 
 const READ_ONLY = [
-  /^(get|list|srd|lore|ui_get)_/,
-  /^roll(?!_boon_bane$)/,
+  /^(get|list|srd|lore(?!_seed_choices$)|ui_get|ui_list)_/,
+  /^roll(?!_(?:boon_bane|npc)$)/,
   /^(oracle|suggest_encounter_difficulty|ability_score_generator|character_ability_check|encounter_tactics|stock_location)$/,
 ]
 // a removed condition is trivially re-added, so remove_condition stays non-destructive
@@ -19,7 +19,7 @@ const DESTRUCTIVE = [
 ]
 // upsert_* writes the same record however often it's repeated (remove: true included), and isn't marked
 // destructive, so the campaign-memory calls the DM makes every scene don't each raise a warning.
-const IDEMPOTENT = [/^(update|set|upsert)_/, /_set_/, /^(switch_campaign|encounter_move_token)$/]
+const IDEMPOTENT = [/^(update|set|upsert)_/, /_set_(?!character_portrait$)/, /^(switch_campaign|encounter_move_token|ui_move_token)$/]
 
 /** Tools the DM uses nearly every turn: clients that defer tool definitions load these up front. */
 export const ALWAYS_LOAD = new Set([

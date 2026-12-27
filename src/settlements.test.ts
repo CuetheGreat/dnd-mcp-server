@@ -1,6 +1,9 @@
 import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
+import fs from "fs"
+import os from "os"
+import path from "path"
 import {
   MERCHANT_QUALITIES,
   MERCHANT_TYPES,
@@ -8,6 +11,7 @@ import {
   generateMerchantStock,
   generateSettlement,
   generateTavern,
+  normalizeSettlementProfile,
   rollDistrictEvent,
 } from "./settlements.js"
 import { validateShopStock } from "./srd.js"
@@ -84,5 +88,40 @@ describe("settlements", () => {
       }
     }
     assert.equal(sawPotionOfHealing, true, "expected Potion of Healing to stock cleanly at 50 gp catalog value")
+  })
+
+  test("small-settlement specialty merchants retain affordable specialty items and settlement/district/tavern helpers sanitize bad inputs", () => {
+    // A thorp armorer (maxGp 25) has Shield (10 gp), Padded (5 gp), Leather (10 gp), Hide (10 gp) — all affordable armor stays in pool
+    const thorpArmorer = generateMerchantStock({ settlementSize: "thorp", merchantType: "armorer", quality: "modest" }, () => 0.1)
+    assert.ok(thorpArmorer.stock.some(i => /armor|shield|leather|hide|padded/i.test(i.itemName)))
+
+    // Blank district names are dropped by normalizeSettlementProfile
+    const prof = normalizeSettlementProfile({
+      size: "village",
+      population: 400,
+      lawStrictness: "moderate",
+      districts: [
+        { name: "   ", type: "market", disturbanceDc: 13 },
+        { name: "Dockside", type: "   ", disturbanceDc: 11 },
+      ],
+    })
+    assert.deepEqual(prof?.districts, [{ name: "Dockside", type: "general", disturbanceDc: 11 }])
+
+    // Blank hooks are skipped in generateTavern and invalid local urban-disturbances entries fall back to defaults
+    const tav = generateTavern({ quality: "modest", campaignHooks: ["   "], rumorCount: Number.NaN }, () => 0.1)
+    assert.equal(tav.rumors.length, 2)
+    assert.ok(tav.rumors.every(r => !r.includes("active thread:")))
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-dist-"))
+    try {
+      fs.mkdirSync(path.join(tmp, "toolbox"), { recursive: true })
+      fs.writeFileSync(path.join(tmp, "toolbox", "urban-disturbances.json"), JSON.stringify({ docks: ["", "   "] }))
+      const ev = rollDistrictEvent({ districtType: "docks", disturbanceDc: 5, disorderMod: Number.NaN, dataRoot: tmp }, seq(0.9, 0, 0))
+      assert.equal(ev.disorderMod, 0)
+      assert.equal(ev.disturbanceTriggered, true)
+      assert.ok(ev.disturbance && ev.disturbance.trim().length > 5)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

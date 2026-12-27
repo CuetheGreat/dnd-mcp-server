@@ -1,7 +1,10 @@
 import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
-import { recordSkillChallengeCheck, rollSkillChallenge, startExtendedSkillChallenge } from "./skillChallenge.js"
+import fs from "fs"
+import os from "os"
+import path from "path"
+import { normalizeSkillChallenge, recordSkillChallengeCheck, rollSkillChallenge, startExtendedSkillChallenge } from "./skillChallenge.js"
 
 describe("skillChallenge", () => {
   test("rollSkillChallenge filters by environment and scales DCs by party tier", () => {
@@ -63,5 +66,50 @@ describe("skillChallenge", () => {
     assert.match(unlisted.unlistedSkillWarning!, /outside the suggested skills/i)
     const listed = recordSkillChallengeCheck(unlisted.state, { character: "Milo", skill: "Survival", total: 15 })
     assert.equal(listed.unlistedSkillWarning, undefined)
+  })
+
+  test("validates local vignette specs strictly, rejects non-finite DCs, and sanitizes corrupt saved attempts", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-sc-val-"))
+    try {
+      fs.mkdirSync(path.join(tmp, "toolbox"), { recursive: true })
+      fs.writeFileSync(
+        path.join(tmp, "toolbox", "skill-challenges.json"),
+        JSON.stringify([
+          { title: "Bad Env", environment: "astral_invalid", situation: "x", checks: [{ skill: "Arcana", baseDc: 12 }], onSuccess: "ok", onFailure: "no" },
+          { title: "Bad Check", environment: "dungeon", situation: "x", checks: [{ skill: "Arcana", baseDc: "twelve" }], onSuccess: "ok", onFailure: "no" },
+          { title: "Good Vignette", environment: "dungeon", situation: "Collapsed arch", checks: [{ skill: "Athletics", baseDc: 12 }], onSuccess: "Clear", onFailure: "Stuck" },
+        ]),
+      )
+      const rolled = rollSkillChallenge({ environment: "dungeon", partyLevel: 5, dataRoot: tmp }, () => 0)
+      assert.equal(rolled.title, "Good Vignette")
+      assert.equal(rolled.checks[0].dc, 14)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+
+    assert.throws(() => startExtendedSkillChallenge({ name: "Test", stakes: "High", baseDc: Number.NaN }), /baseDc/)
+    const active = startExtendedSkillChallenge({ name: "Test", stakes: "High", baseDc: 13 })
+    assert.throws(() => recordSkillChallengeCheck(active, { character: "Kai", skill: "Athletics", total: 15, dc: Number.NaN }), /dc must be a finite number/)
+
+    const cleaned = normalizeSkillChallenge({
+      name: "  Escaping the Flood  ",
+      stakes: "Reach high ground",
+      baseDc: 14,
+      targetSuccesses: Number.POSITIVE_INFINITY,
+      maxFailures: 3,
+      successes: 1,
+      failures: 0,
+      allowedSkills: ["  Survival ", ""],
+      attempts: [
+        { character: "Kai", skill: "Survival", total: 16, dc: 14, success: true },
+        { character: undefined, skill: null } as never,
+      ],
+      status: "active",
+      startedAt: "",
+    })
+    assert.equal(cleaned?.targetSuccesses, 3)
+    assert.deepEqual(cleaned?.allowedSkills, ["Survival"])
+    assert.equal(cleaned?.attempts.length, 1)
+    assert.doesNotThrow(() => recordSkillChallengeCheck(cleaned!, { character: "Milo", skill: "Athletics", total: 15 }))
   })
 })

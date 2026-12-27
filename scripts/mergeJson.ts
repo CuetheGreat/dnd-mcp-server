@@ -53,11 +53,11 @@ export function mergeJson(base: Json, additions: Json, paired: Record<string, st
     for (const [key, value] of Object.entries(additions)) {
       if (followers.has(key)) continue // merged together with its leader below
       const at = path ? `${path}.${key}` : key
-      if (!(key in base)) {
+      if (paired[key]) {
+        mergePaired(merged, base, additions, key, paired[key], at, report)
+      } else if (!(key in base)) {
         merged[key] = value
         if (Array.isArray(value)) report[at] = { added: value.length, dropped: 0 }
-      } else if (paired[key]) {
-        mergePaired(merged, base, additions, key, paired[key], at, report)
       } else {
         merged[key] = mergeJson(base[key], value, paired, report, at)
       }
@@ -69,7 +69,7 @@ export function mergeJson(base: Json, additions: Json, paired: Record<string, st
 
 /** A leader array and its parallel follower: an added leader entry brings its follower entry with it. */
 function mergePaired(merged: { [key: string]: Json }, base: { [key: string]: Json }, additions: { [key: string]: Json }, leader: string, follower: string, at: string, report: MergeReport) {
-  const [baseLead, addLead, baseFollow, addFollow] = [base[leader], additions[leader], base[follower] ?? [], additions[follower] ?? []]
+  const [baseLead, addLead, baseFollow, addFollow] = [base[leader] ?? [], additions[leader], base[follower] ?? [], additions[follower] ?? []]
   if (![baseLead, addLead, baseFollow, addFollow].every(Array.isArray)) throw new Error(`--paired ${leader}:${follower}: both must be arrays.`)
   const [bl, al, bf, af] = [baseLead, addLead, baseFollow, addFollow] as Json[][]
   if (bl.length !== bf.length || al.length !== af.length) throw new Error(`--paired ${leader}:${follower}: the two arrays differ in length.`)
@@ -95,8 +95,10 @@ function main(argv: string[]) {
   const paired: Record<string, string> = {}
   let out: string | undefined
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--out") out = argv[++i]
-    else if (argv[i] === "--paired") {
+    if (argv[i] === "--out") {
+      out = argv[++i]
+      if (!out) throw new Error("--out needs a file path")
+    } else if (argv[i] === "--paired") {
       const [leader, follower] = (argv[++i] ?? "").split(":")
       if (!leader || !follower) throw new Error("--paired needs <leader>:<follower>, e.g. limits:limitGroups")
       paired[leader] = follower

@@ -247,7 +247,9 @@ export function rollGrowth(tier: number, domain: PowerDomain | undefined, streng
 
 /** Rolls one MacGuffin for a party of this level. */
 export function generateMcGuffin(partyLevel: number, options: McGuffinOptions = {}, rng: Rng = Math.random): McGuffin {
-  if (partyLevel < 1 || partyLevel > 20) throw new Error(`partyLevel must be between 1 and 20, got ${partyLevel}.`)
+  if (!Number.isFinite(partyLevel) || partyLevel < 1 || partyLevel > 20) {
+    throw new Error(`partyLevel must be between 1 and 20, got ${partyLevel}.`)
+  }
   const t = mcguffinTables()
   const tier = tierFor(partyLevel)
   const moods = options.tone ? new Set(t.moodsByTone[options.tone]) : undefined
@@ -423,7 +425,7 @@ export function mcguffinArc(m: McGuffin, questName: string): CampaignArc {
   const wakes = (verb: string, g: GrowthStage) => ` ${questName} ${verb}: ${g.gains} New curse: ${g.costs.name} (${g.costs.effect})`
   const stages = ["Word of it spreads: every seeker starts looking.", ...m.seekers.map(s => `${s.name} ${s.plural ? "move" : "moves"} ${SEEKER_MOVES[s.goal] ?? "to take it"}.`)]
   // The growth triggers are stage 3 and the last stage, so the escalation reply carries the change.
-  stages[2] += wakes("awakens", m.growth.awakened)
+  if (stages.length > 2) stages[2] += wakes("awakens", m.growth.awakened)
   stages[stages.length - 1] += wakes("is exalted", m.growth.exalted)
   return {
     quest: {
@@ -482,7 +484,8 @@ export function rollArcMcGuffin(
   const open = campaign.quests.find(q => q.kind === "mcguffin" && q.status === "active")
   if (open) return { chance, rolled: false, open: open.name, picks: [] }
   if (!(rng() < chance)) return { chance, rolled: false, picks: [] }
-  const rolled = generateMcGuffin(Math.min(20, Math.max(1, Math.round(partyLevel))), {
+  const safeLevel = Number.isFinite(partyLevel) ? Math.min(20, Math.max(1, Math.round(partyLevel))) : 1
+  const rolled = generateMcGuffin(safeLevel, {
     tone: campaign.tone, artifacts: homebrewArtifacts(), recent: options.recent, npcNames: campaign.npcs.map(n => n.name), lineTopics: campaign.linesAndVeils?.lineTopics,
   }, rng)
   const { mcguffin, quest } = addMcGuffinToCampaign(campaign, rolled, rng)

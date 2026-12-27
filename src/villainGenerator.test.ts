@@ -66,4 +66,28 @@ describe("villainGenerator", () => {
     assert.equal(res.deducedFromClues, false)
     assert.deepEqual(res.matchedClueKeywords, [])
   })
+
+  test("honors documented archetypeHint terms (necromancer, hag, dragon, warlord, fiend, aberration) and avoids Kestrel Kestrel or NaN levels", () => {
+    const cases: [string, RegExp][] = [
+      ["necromancer", /Necromancer/i],
+      ["hag", /Coven Hag/i],
+      ["dragon", /Wyrm/i],
+      ["warlord", /Warlord/i],
+      ["fiend", /Cult Prelate/i],
+      ["aberration", /Planar Manipulator/i],
+    ]
+    for (const [hint, pattern] of cases) {
+      const res = generateVillainAndLair({ partyLevel: 6, archetypeHint: hint }, () => 0.1)
+      assert.match(res.archetype, pattern, `expected hint "${hint}" to match ${pattern}`)
+      assert.equal(res.deducedFromClues, false, `hint-only "${hint}" should not claim deducedFromClues`)
+    }
+
+    // Never rolls "Kestrel Kestrel" and safely clamps NaN partyLevel
+    const kestrelIdx = 9 / 14 // Kestrel is at index 9 in FIRST_NAMES and index 4 in SURNAMES
+    const checked = generateVillainAndLair({ partyLevel: Number.NaN }, () => kestrelIdx)
+    assert.equal(checked.tier, 1)
+    assert.deepEqual(checked.arcPreview.quest.levelRange, [1, 5])
+    const [first, last] = checked.name.split(" ")
+    assert.notEqual(first.toLowerCase(), last.toLowerCase())
+  })
 })

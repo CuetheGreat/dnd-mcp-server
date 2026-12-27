@@ -8,7 +8,7 @@ import { Character } from "./character.js";
 import { setWeaponMasteries } from "./characterBuilder.js";
 import { save, slugify } from "./characterStore.js";
 import { Encounter, type Combatant } from "./encounter.js";
-import { attackOnTurn, endTurn, attacksPerAction, checkTurnCost, addDamageModifier, applyEncounterDamage, defenseAgainst, depositLoot, endEncounterRewards, isPartyDefeated, PARTY_DEFEATED_GUIDANCE, rollFightSpoils, partyCombatantFilter, assertNotInEncounter, awardEncounterXP, endEncounterLogText, markDefeatedNPCs, resolveCombatant, encounterAttack, weaponAttack, extrasFor, targetCreatureType, encounterSnapshotFile, loadEncounterSnapshot, saveEncounterSnapshot, withSavedEncounter, adjustHpInEncounter, lootCombatant, lootAllCombatants, applyDamage, healTarget, changeCondition, checkFightCombatants, endEncounterNotes, initiativeModifier, startEncounter, toggleConditionInEncounter } from "./encounterService.js";
+import { attackOnTurn, endTurn, attacksPerAction, checkTurnCost, addDamageModifier, applyEncounterDamage, assertMonsterNotInEncounter, castSpell, defenseAgainst, depositLoot, effectiveCombatantAC, endEncounterRewards, expireTemporaryEffects, isPartyDefeated, PARTY_DEFEATED_GUIDANCE, rollFightSpoils, partyCombatantFilter, assertNotInEncounter, awardEncounterXP, endEncounterLogText, markDefeatedNPCs, resolveCombatant, encounterAttack, weaponAttack, extrasFor, targetCreatureType, encounterSnapshotFile, loadEncounterSnapshot, saveEncounterSnapshot, withSavedEncounter, adjustHpInEncounter, lootCombatant, lootAllCombatants, applyDamage, healTarget, changeCondition, checkFightCombatants, endEncounterNotes, initiativeModifier, startEncounter, toggleConditionInEncounter } from "./encounterService.js";
 import { load } from "./characterStore.js";
 import { generateHoard, inventoryName } from "./loot.js";
 import os from "os";
@@ -1093,5 +1093,255 @@ describe("start_encounter fromCheck and end_encounter notes", () => {
     assert.equal(endEncounterNotes(campaign, { chaosDelta: 1 }).chaos, 9);
     campaign.setChaos(1);
     assert.equal(endEncounterNotes(campaign, { chaosDelta: -1 }).chaos, 1);
+  });
+});
+
+describe("Round 1 combat service bug-hunt regressions", () => {
+  test("ad-hoc/monster condition acBonus (Shield +5, Slowed -2) and combat effects (Dodging, Faerie Fire, Blur, Haste, Slowed) work mechanically", () => {
+    const hero = persisted("Eff Hero");
+    const enc = new Encounter([
+      combatant({ name: hero.name, isPersistedCharacter: true, ac: 14, hp: 30, maxHp: 30, initiative: 20, team: "party" }),
+      combatant({ name: "Goblin", monsterName: "Goblin", ac: 15, hp: 50, maxHp: 50, initiative: 10, team: "enemies" }),
+      combatant({ name: "Dragon", monsterName: "Adult Red Dragon", ac: 19, hp: 256, maxHp: 256, initiative: 5, team: "enemies" }),
+    ]);
+
+    changeCondition(enc, "Goblin", "Shield", { add: true });
+    assert.equal(effectiveCombatantAC(enc.combatantNamed("Goblin")), 20);
+    assert.equal(encounterAttack(enc, { attacker: hero.name, target: "Goblin", weapon: "Longsword" }).attack?.targetAC, 20);
+
+    changeCondition(enc, "Goblin", "Shield", { add: false });
+    changeCondition(enc, "Goblin", "Slow", { add: true }); // resolves spellName "Slow" -> "Slowed" (-2 AC, -2 DEX save)
+    assert.equal(effectiveCombatantAC(enc.combatantNamed("Goblin")), 13);
+    assert.equal(encounterAttack(enc, { attacker: hero.name, target: "Goblin", weapon: "Longsword" }).attack?.targetAC, 13);
+    const slowSave = encounterAttack(enc, { attacker: "Dragon", target: "Goblin", action: "Fire Breath" });
+    assert.equal(slowSave.save?.roll.modifier, 2 - 2); // Goblin Dex +2, Slowed -2
+
+    // Dodging grants attacker disadvantage and DEX save advantage
+    changeCondition(enc, "Goblin", "Slowed", { add: false });
+    changeCondition(enc, "Goblin", "Dodging", { add: true });
+    assert.equal(encounterAttack(enc, { attacker: hero.name, target: "Goblin", weapon: "Longsword" }).attack?.roll.mode, "disadvantage");
+    assert.equal(encounterAttack(enc, { attacker: "Dragon", target: "Goblin", action: "Fire Breath" }).save?.roll.mode, "advantage");
+
+    // Faerie Fire grants attacker advantage and cancels Invisible disadvantage
+    changeCondition(enc, "Goblin", "Dodging", { add: false });
+    changeCondition(enc, "Goblin", "Invisible", { add: true });
+    changeCondition(enc, "Goblin", "Faerie Fire", { add: true });
+    assert.equal(encounterAttack(enc, { attacker: hero.name, target: "Goblin", weapon: "Longsword" }).attack?.roll.mode, "advantage");
+  });
+
+  test("missed attacks never leak enemy immunity or conditional defenses, and Graze on a miss reports damage in playerLine", () => {
+    const fighter = new Character({
+      name: "MissCheck Fighter",
+      abilityScores: { str: 16, dex: 10, con: 14, int: 10, wis: 10, cha: 10 },
+      maxHP: 20,
+      ac: 16,
+      weaponMasteries: ["Greatsword"],
+    });
+    save(fighter);
+    createdNames.push(fighter.name);
+
+    const enc = new Encounter([
+      combatant({ name: fighter.name, isPersistedCharacter: true, ac: 16, hp: 20, maxHp: 20, initiative: 20, team: "party" }),
+      combatant({ name: "Spawn", monsterName: "Vampire Spawn", ac: 25, hp: 82, maxHp: 82, initiative: 10, team: "enemies" }),
+      combatant({ name: "Goblin", monsterName: "Goblin", ac: 25, hp: 10, maxHp: 10, initiative: 5, team: "enemies" }),
+    ]);
+
+    // Roll 1 (miss) with a non-Graze weapon against Vampire Spawn: must not leak conditional defense
+    mock.method(Math, "random", () => 0);
+    const missRes = encounterAttack(enc, { attacker: fighter.name, target: "Spawn", weapon: "Longsword" });
+    assert.equal(missRes.attack?.hit, false);
+    assert.equal(missRes.conditionalDefenses, undefined);
+    assert.equal(enc.combatantNamed("Spawn").intel?.observedImmunities, undefined);
+
+    // Roll 1 (miss) with mastered Greatsword (Graze): deals 3 damage on miss and reports it in playerLine & recentEvents
+    const grazeRes = encounterAttack(enc, { attacker: fighter.name, target: "Goblin", weapon: "Greatsword" });
+    assert.equal(grazeRes.attack?.hit, false);
+    assert.equal(grazeRes.damageTotal, 3);
+    assert.match(grazeRes.playerLine, /Graze: 3 slashing.*Goblin \(Wounded\)/);
+    assert.ok(enc.recentEvents?.some(e => e.summary.includes("grazed Goblin for 3")));
+  });
+
+  test("fuzzy-matched monster actions in attackOnTurn cannot bypass recharge, 1/day uses, or action cost, and Medusa Multiattack parses as 3", () => {
+    assert.equal(attacksPerAction(combatant({ name: "Medusa", monsterName: "Medusa" })), 3);
+
+    const enc = new Encounter([
+      combatant({ name: "Wyrm", monsterName: "Adult Red Dragon", initiative: 30, hp: 256, maxHp: 256 }),
+      combatant({ name: "Vrock", monsterName: "Vrock", initiative: 20, hp: 104, maxHp: 104 }),
+      combatant({ name: "Dummy", monsterName: "Giant Rat", initiative: 1, hp: 500, maxHp: 500 }),
+    ]);
+    // Typo "Fire Breth" fuzzy-matches Fire Breath -> MUST put Fire Breath on recharge & consume action!
+    attackOnTurn(enc, { attacker: "Wyrm", target: "Dummy", action: "Fire Breth" });
+    assert.deepEqual(enc.combatantNamed("Wyrm").recharging, ["Fire Breath"]);
+    assert.throws(() => attackOnTurn(enc, { attacker: "Wyrm", target: "Dummy", action: "Claw" }), /already used its action/);
+
+    endTurn(enc); // -> Vrock's turn
+    // Partial "Screech" fuzzy-matches Stunning Screech (1/day) -> MUST consume 1/day use!
+    attackOnTurn(enc, { attacker: "Vrock", target: "Dummy", action: "Screech" });
+    assert.deepEqual(enc.combatantNamed("Vrock").uses, { "Stunning Screech": 1 });
+    endTurn(enc); // -> Dummy
+    endTurn(enc); // -> Wyrm
+    endTurn(enc); // -> Vrock again
+    assert.throws(() => attackOnTurn(enc, { attacker: "Vrock", target: "Dummy", action: "Screech" }), /none left/);
+  });
+
+  test("castSpell handles setup buffs (Haste/Hex), save debuffs (Slow -> Slowed), concentration recast/incapacitation cascade, Shield 1-round expiry, and immune Magic Missile", () => {
+    const wiz = new Character({
+      name: "RuleAuditWiz",
+      characterClass: "Wizard",
+      level: 6,
+      abilityScores: { str: 8, dex: 14, con: 12, int: 18, wis: 10, cha: 10 },
+      maxHP: 30,
+      ac: 12,
+      spells: [
+        { name: "Haste", source: "class" },
+        { name: "Slow", source: "class" },
+        { name: "Shield", source: "class" },
+        { name: "Magic Missile", source: "class" },
+        { name: "Pass without Trace", source: "feat" },
+      ],
+    });
+    const ally1 = new Character({ name: "RuleAuditAlly1", characterClass: "Fighter", level: 3, abilityScores: { str: 16, dex: 12, con: 14, int: 10, wis: 10, cha: 10 }, maxHP: 28, ac: 16 });
+    const ally2 = new Character({ name: "RuleAuditAlly2", characterClass: "Rogue", level: 3, abilityScores: { str: 10, dex: 16, con: 12, int: 10, wis: 10, cha: 10 }, maxHP: 24, ac: 15 });
+    const forceBoss = new Character({
+      name: "RuleAuditForceBoss",
+      abilityScores: { str: 14, dex: 12, con: 14, int: 14, wis: 10, cha: 12 },
+      maxHP: 40,
+      ac: 15,
+      traits: [{ name: "Force Ward", resistances: ["force"] }],
+    });
+    save(wiz); save(ally1); save(ally2); save(forceBoss);
+    createdNames.push(wiz.name, ally1.name, ally2.name, forceBoss.name);
+
+    const enc = new Encounter([
+      combatant({ name: wiz.name, isPersistedCharacter: true, ac: 12, hp: 30, maxHp: 30, initiative: 25, team: "party" }),
+      combatant({ name: ally1.name, isPersistedCharacter: true, ac: 16, hp: 28, maxHp: 28, initiative: 20, team: "party" }),
+      combatant({ name: ally2.name, isPersistedCharacter: true, ac: 15, hp: 24, maxHp: 24, initiative: 15, team: "party" }),
+      combatant({ name: "Orc", monsterName: "Orc", ac: 13, hp: 30, maxHp: 30, initiative: 10, team: "enemies" }),
+      combatant({ name: forceBoss.name, isPersistedCharacter: true, ac: 15, hp: 40, maxHp: 40, initiative: 5, team: "enemies" }),
+    ]);
+
+    // 1. Haste applies +2 AC buff directly (no bogus ally DEX save!)
+    const haste1 = castSpell(enc, { caster: wiz.name, spell: "Haste", targets: [ally1.name] });
+    assert.match(haste1.line, /gains ▲ Haste \(\+2 AC\)/);
+    assert.equal(enc.combatantNamed(ally1.name).ac, 18);
+
+    // 2. Recasting SAME concentration spell (Haste on Ally 2) clears Ally 1's Haste!
+    castSpell(enc, { caster: wiz.name, spell: "Haste", targets: [ally2.name], dmOverride: "test recast" });
+    assert.equal(enc.combatantNamed(ally1.name).ac, 16, "recasting Haste must drop Haste on previous target");
+    assert.equal(enc.combatantNamed(ally2.name).ac, 17);
+
+    // 3. Incapacitating the concentrating caster via add_condition cascades & clears Haste from Ally 2!
+    changeCondition(enc, wiz.name, "Stunned", { add: true });
+    assert.equal(enc.combatantNamed(wiz.name).concentratingOn, undefined);
+    assert.equal(enc.combatantNamed(ally2.name).ac, 15, "Stunned caster losing concentration must clear Haste on ally");
+    changeCondition(enc, wiz.name, "Stunned", { add: false });
+
+    // 4. Slow failed save applies Slowed (-2 AC) with sourceCaster, and dropping Slow concentration clears Slowed!
+    mock.method(Math, "random", () => 0); // Orc fails WIS save
+    const slowRes = castSpell(enc, { caster: wiz.name, spell: "Slow", targets: ["Orc"], dmOverride: "test slow" });
+    assert.match(slowRes.line, /gains ▼ Slowed \(-2 AC\)/);
+    assert.equal(effectiveCombatantAC(enc.combatantNamed("Orc")), 11);
+    // Dropping concentration via Stunned clears Slowed from Orc
+    toggleConditionInEncounter(enc, wiz.name, "Paralyzed");
+    assert.equal(effectiveCombatantAC(enc.combatantNamed("Orc")), 13, "dropping Slow must remove Slowed from enemy");
+    toggleConditionInEncounter(enc, wiz.name, "Paralyzed");
+
+    // 5. Shield cast in combat sets roundsRemaining: 1 so it does not stay permanent
+    castSpell(enc, { caster: wiz.name, spell: "Shield", asReaction: true, dmOverride: "test shield" });
+    assert.equal(enc.combatantNamed(wiz.name).conditions?.find(c => c.name === "Shield")?.roundsRemaining, 1);
+
+    // 6. Auto-hit Magic Missile against force-resistant saved-sheet villain reports halved scaling and records resistance
+    const mm = castSpell(enc, { caster: wiz.name, spell: "Magic Missile", targets: [forceBoss.name], partyMembers: [wiz.name, ally1.name, ally2.name], dmOverride: "test mm" });
+    assert.match(mm.line, /halved/);
+    assert.match(mm.playerLine, /halved/);
+    assert.deepEqual(enc.combatantNamed(forceBoss.name).intel?.observedResistances, ["force"]);
+
+    // 7. 1-hour SRD concentration spell (Pass without Trace) survives end_encounter 10-minute expiry
+    const wLoaded = load(wiz.name);
+    wLoaded.concentration = "Pass without Trace";
+    save(wLoaded);
+    expireTemporaryEffects({ maxDurationMinutes: 10, endCombat: true, partyMembers: [wiz.name] });
+    assert.equal(load(wiz.name).concentration, "Pass without Trace");
+  });
+
+  test("healTarget masks enemy HP in playerLine, records heal/damage events, applyEncounterDamage rejects NaN, and assertMonsterNotInEncounter checks saved snapshots", () => {
+    const enc = new Encounter([
+      combatant({ name: "Hero", hp: 10, maxHp: 20, team: "party" }),
+      combatant({ name: "Goblin", monsterName: "Goblin", hp: 3, maxHp: 7, team: "enemies" }),
+    ]);
+    assert.throws(() => applyEncounterDamage(enc, "Goblin", -3), /negative/);
+    assert.throws(() => applyEncounterDamage(enc, "Goblin", Number.NaN), /negative/);
+
+    const healed = healTarget(enc, "Goblin", 2);
+    assert.equal(healed.line, "Goblin: 5/7 HP");
+    assert.doesNotMatch(healed.playerLine ?? "", /\/7/);
+    assert.match(healed.playerLine ?? "", /Goblin \(Wounded\)/);
+    assert.ok(enc.recentEvents?.some(e => e.kind === "heal" && e.actor === "Goblin"));
+
+    applyDamage(enc, "Goblin", 1);
+    assert.ok(enc.recentEvents?.some(e => e.kind === "damage" && e.actor === "Goblin"));
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-mon-guard-"));
+    fs.mkdirSync(path.join(root, "encounters"));
+    saveEncounterSnapshot(enc, path.join(root, "encounters", "other.json"));
+    assert.throws(() => assertMonsterNotInEncounter(null, "Goblin", root), /in the active encounter/);
+    assert.doesNotThrow(() => assertMonsterNotInEncounter(null, "Orc", root));
+  });
+
+  test("out-of-combat applyDamage gates damageCapPercent by partyMembers, masks villain playerLine, and cascades concentration cleanup with partyMembers", () => {
+    const hero = new Character({
+      name: "OocHero",
+      characterClass: "Cleric",
+      level: 3,
+      abilityScores: { str: 12, dex: 10, con: 10, int: 10, wis: 16, cha: 10 },
+      maxHP: 40,
+      ac: 16,
+      spells: [{ name: "Shield of Faith", source: "class" }],
+    });
+    const ally = new Character({
+      name: "OocAlly",
+      characterClass: "Fighter",
+      level: 3,
+      abilityScores: { str: 16, dex: 12, con: 14, int: 10, wis: 10, cha: 10 },
+      maxHP: 30,
+      ac: 16,
+    });
+    const villain = new Character({
+      name: "OocVillain",
+      characterClass: "Fighter",
+      level: 5,
+      abilityScores: { str: 16, dex: 12, con: 14, int: 10, wis: 10, cha: 10 },
+      maxHP: 40,
+      ac: 16,
+    });
+    save(hero);
+    save(ally);
+    save(villain);
+    createdNames.push(hero.name, ally.name, villain.name);
+    const partyMembers = [hero.name, ally.name];
+
+    // Out-of-combat damageCapPercent MUST apply to PCs on partyMembers, but NEVER to saved-sheet villains!
+    const vDmg = applyDamage(null, villain.name, 30, { damageCapPercent: 25, partyMembers });
+    assert.equal(load(villain.name).hp, 10, "villain must take full 30 damage without PC damage cap");
+    assert.equal(vDmg.data.damageCappedFrom, undefined);
+    assert.doesNotMatch(vDmg.playerLine ?? "", /\/40/);
+    assert.match(vDmg.playerLine ?? "", /OocVillain \(Critical\)/);
+
+    const vHeal = healTarget(null, villain.name, 5, { partyMembers });
+    assert.doesNotMatch(vHeal.playerLine ?? "", /\/40/);
+    assert.match(vHeal.playerLine ?? "", /OocVillain \(Bloodied\)/);
+
+    const hDmg = applyDamage(null, hero.name, 30, { damageCapPercent: 25, partyMembers });
+    assert.equal(load(hero.name).hp, 30, "PC on partyMembers must cap 30 dmg to 25% of 40 = 10");
+    assert.equal(hDmg.data.damageCappedFrom, 30);
+
+    // Out-of-combat concentration replacement clears prior ally's sustained buff when partyMembers is passed
+    castSpell(null, { caster: hero.name, spell: "Shield of Faith", targets: [ally.name], partyMembers });
+    assert.equal(load(ally.name).conditions.some(c => c.name === "Shield of Faith"), true);
+    castSpell(null, { caster: hero.name, spell: "Shield of Faith", targets: [hero.name], partyMembers });
+    assert.equal(load(ally.name).conditions.some(c => c.name === "Shield of Faith"), false);
+    assert.equal(load(hero.name).conditions.some(c => c.name === "Shield of Faith"), true);
+
+    assert.throws(() => checkFightCombatants({ monster: "Goblin", count: 0 }), /Invalid encounter_check group count/);
   });
 });

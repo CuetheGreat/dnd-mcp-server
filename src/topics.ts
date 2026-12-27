@@ -28,8 +28,9 @@ export function topicNamed(entry: string): string | undefined {
 
 /** Splits session-zero entries into known topic ids and free text. */
 export function splitTopics(entries: string[]): { topics: string[]; free: string[] } {
-  const ids = entries.map(topicNamed)
-  return { topics: [...new Set(ids.filter((id): id is string => !!id))], free: entries.filter((_, i) => !ids[i]) }
+  const cleaned = entries.map(e => e.trim()).filter(Boolean)
+  const ids = cleaned.map(topicNamed)
+  return { topics: [...new Set(ids.filter((id): id is string => !!id))], free: cleaned.filter((_, i) => !ids[i]) }
 }
 
 /** What the generators match on: the topic ids that are lines and veils. */

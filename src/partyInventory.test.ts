@@ -150,6 +150,21 @@ describe("party inventory comparison & suitability engine", () => {
     assert.ok(byItem.has("Cloak of Protection"))
     assert.ok(!byItem.has("Chain Mail"), "nobody is proficient in Heavy armor")
 
+    // Dead party members must never be recommended as targets for loot transfers
+    const deadFighter = new Character({
+      name: "FallenTank",
+      characterClass: "Fighter",
+      level: 1,
+      abilityScores: { str: 16, dex: 12, con: 14, int: 10, wis: 10, cha: 10 },
+      maxHP: 12,
+      hp: 0,
+      deathSaveFailures: 3,
+      ac: 11,
+      proficiencies: ["Armor Training: Light, Medium, and Heavy armor and Shields"],
+    })
+    const withDead = proposePartyLoadout([rogue, cleric, deadFighter])
+    assert.ok(!withDead.some(p => p.toCharacter === "FallenTank"), "never propose equipping gear onto a dead character")
+
     // Redundant/weaker unequipped weapons do NOT get falsely badged as bestFor when a hero has 0 weapons equipped
     const unequippedRogue = new Character({
       name: "FreshRogue",
@@ -295,8 +310,80 @@ describe("party inventory comparison & suitability engine", () => {
       assert.equal(saved.inventory[4].equipped, true)
       assert.equal(saved.inventory[6].equipped, true)
       assert.equal(saved.inventory[6].hand, "main")
+
+      // Equipping a Shield while wielding a 2H melee weapon (Greatsword) must evict the Greatsword!
+      const rShieldOver2h = equipPartyItem(fighter.name, "Shield", true, null, { itemIndex: 5 })
+      assert.deepEqual(rShieldOver2h.unequipped, ["Greatsword"])
+      saved = loadOrThrow(fighter.name)
+      assert.equal(saved.inventory[6].equipped, false)
+      assert.equal(saved.inventory[5].equipped, true)
+      assert.equal(saved.effectiveAC(), 18)
+
+      // Re-equip Greatsword, then equip an Off-Hand weapon -> must also evict the Greatsword!
+      equipPartyItem(fighter.name, "Greatsword", true, null, { itemIndex: 6, hand: "main" })
+      const rOffOver2h = equipPartyItem(fighter.name, "Dagger", true, null, { itemIndex: 2, hand: "off" })
+      assert.deepEqual(rOffOver2h.unequipped, ["Greatsword"])
+      saved = loadOrThrow(fighter.name)
+      assert.equal(saved.inventory[6].equipped, false)
+      assert.equal(saved.inventory[2].equipped, true)
+      assert.equal(saved.inventory[2].hand, "off")
     } finally {
       if (characterExists(fighter.name)) deleteCharacter(fighter.name)
+    }
+  })
+
+  test("weapon proficiency matches 'Simple and Martial weapons' (Fighter/Barbarian/Paladin/Ranger), Monk Light-only martial restriction, Archery bonus, and stack transfer", () => {
+    const fighter = new Character({
+      name: "ProfFighter",
+      characterClass: "Fighter",
+      level: 1,
+      abilityScores: { str: 16, dex: 14, con: 14, int: 10, wis: 10, cha: 10 },
+      maxHP: 12,
+      ac: 16,
+      proficiencies: ["Weapon Proficiencies: Simple and Martial weapons"],
+      traits: [{ name: "Archery", source: "class", attackBonus: 2, appliesTo: "ranged weapon" }],
+      inventory: [{ name: "Torch", equipped: false, quantity: 3 }],
+    })
+    const monk = new Character({
+      name: "ProfMonk",
+      characterClass: "Monk",
+      level: 1,
+      abilityScores: { str: 10, dex: 16, con: 14, int: 10, wis: 16, cha: 10 },
+      maxHP: 10,
+      ac: 16,
+      proficiencies: ["Weapon Proficiencies: Simple weapons and Martial weapons that have the Light property"],
+      inventory: [{ name: "Torch", equipped: false, quantity: 2 }],
+    })
+
+    // Fighter with "Simple and Martial weapons" MUST be proficient with Simple weapons (Dagger, Spear, Shortbow)
+    const daggerEval = evaluateItemForCharacter(fighter, { name: "Dagger", equipped: false })!
+    assert.equal(daggerEval.proficient, true)
+    assert.notEqual(daggerEval.verdict, "unusable")
+
+    // Archery (+2 ranged attack) reflected in Longbow attack bonus (+2 DEX +2 prof +2 Archery = +6)
+    const bowEval = evaluateItemForCharacter(fighter, { name: "Longbow", equipped: false })!
+    assert.equal(bowEval.proficient, true)
+    assert.equal(bowEval.deltas.find(d => d.label.startsWith("Attack"))?.after, "+6")
+
+    // Monk is proficient with Light martial weapons (Shortsword), NOT heavy/non-Light martial weapons (Greatsword, Longbow)
+    assert.equal(evaluateItemForCharacter(monk, { name: "Shortsword", equipped: false })?.proficient, true)
+    assert.equal(evaluateItemForCharacter(monk, { name: "Greatsword", equipped: false })?.proficient, false)
+    assert.equal(evaluateItemForCharacter(monk, { name: "Longbow", equipped: false })?.proficient, false)
+
+    // Transferring 1 Torch from a counted stack merges into recipient's Torch stack, and invalid quantity is rejected
+    saveCharacter(fighter)
+    saveCharacter(monk)
+    try {
+      transferPartyItem(fighter.name, monk.name, "Torch", { quantity: 1 })
+      assert.equal(loadOrThrow(fighter.name).inventory.find(i => i.name === "Torch")?.quantity, 2)
+      assert.equal(loadOrThrow(monk.name).inventory.filter(i => i.name === "Torch").length, 1)
+      assert.equal(loadOrThrow(monk.name).inventory.find(i => i.name === "Torch")?.quantity, 3)
+      assert.throws(() => transferPartyItem(fighter.name, monk.name, "Torch", { quantity: 0 }), /positive integer/)
+      assert.throws(() => transferPartyItem(fighter.name, monk.name, "Torch", { quantity: Number.NaN }), /positive integer/)
+    } finally {
+      for (const n of [fighter.name, monk.name]) {
+        if (characterExists(n)) deleteCharacter(n)
+      }
     }
   })
 })

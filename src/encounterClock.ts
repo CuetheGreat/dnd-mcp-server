@@ -72,6 +72,25 @@ export function newClock(tempo: Tempo = DEFAULT_TEMPO): EncounterClock {
 
 const strings = (xs: unknown, keep: number) => (Array.isArray(xs) ? xs.filter((x): x is string => typeof x === "string").slice(-keep) : [])
 
+function isValidForeshadowed(f: unknown): f is RolledEncounter {
+  if (!f || typeof f !== "object") return false
+  const r = f as Partial<RolledEncounter>
+  return (
+    typeof r.monster === "string" &&
+    r.monster.trim().length > 0 &&
+    typeof r.type === "string" &&
+    r.type.trim().length > 0 &&
+    typeof r.count === "number" &&
+    Number.isInteger(r.count) &&
+    r.count > 0 &&
+    r.count <= 100 &&
+    typeof r.totalMonsterXP === "number" &&
+    Number.isFinite(r.totalMonsterXP) &&
+    r.totalMonsterXP >= 0 &&
+    typeof r.difficulty === "string"
+  )
+}
+
 /** A saved clock made safe to use: unknown tempo -> default, counters whole and non-negative. */
 export function normalizeClock(raw: Partial<EncounterClock> | undefined): EncounterClock | undefined {
   if (!raw) return undefined
@@ -82,7 +101,7 @@ export function normalizeClock(raw: Partial<EncounterClock> | undefined): Encoun
     quietChecks: count(raw.quietChecks),
     lull: count(raw.lull),
     ...(raw.chainNext ? { chainNext: true } : {}),
-    ...(f && typeof f.monster === "string" && typeof f.count === "number" ? { foreshadowed: f } : {}),
+    ...(isValidForeshadowed(f) ? { foreshadowed: f } : {}),
     ...(typeof raw.lastFight?.monster === "string" && Number.isInteger(raw.lastFight.count) && raw.lastFight.count > 0
       ? { lastFight: { monster: raw.lastFight.monster, count: raw.lastFight.count } }
       : {}),
@@ -95,20 +114,25 @@ export function normalizeClock(raw: Partial<EncounterClock> | undefined): Encoun
 /** The chance, out of 20, that the next check is a fight (a pending chain is certain). */
 export function fightChance(clock: EncounterClock, pull = 0): number {
   if (clock.chainNext) return 20
-  if (clock.lull > 0) return 0
-  const preset = TEMPO_PRESETS[clock.tempo]
-  if (preset.droughtCap && clock.quietChecks + 1 >= preset.droughtCap) return 20
+  const safeLull = Number.isFinite(clock.lull) ? clock.lull : 0
+  if (safeLull > 0) return 0
+  const preset = TEMPO_PRESETS[clock.tempo] ?? TEMPO_PRESETS[DEFAULT_TEMPO]
+  const safeQuiet = Number.isFinite(clock.quietChecks) ? Math.max(0, clock.quietChecks) : 0
+  if (preset.droughtCap && safeQuiet + 1 >= preset.droughtCap) return 20
+  const safePull = Number.isFinite(pull) ? pull : 0
   // A pull (something the party carries draws trouble) adds to the chance, but never ends a lull.
-  return Math.min(20, preset.base + preset.step * clock.quietChecks + pull)
+  return Math.max(0, Math.min(20, preset.base + preset.step * safeQuiet + safePull))
 }
 
 /** A fight happened (rolled here or started by hand): reset the danger counter and start the lull. A pending chain survives. */
 export function afterFight(clock: EncounterClock, monsterType?: string): EncounterClock {
+  const preset = TEMPO_PRESETS[clock.tempo] ?? TEMPO_PRESETS[DEFAULT_TEMPO]
+  const recentTypes = Array.isArray(clock.recentTypes) ? clock.recentTypes : []
   return {
     ...clock,
     quietChecks: 0,
-    lull: TEMPO_PRESETS[clock.tempo].lull,
-    recentTypes: monsterType ? [...clock.recentTypes, monsterType].slice(-RECENT_TYPES) : clock.recentTypes,
+    lull: preset.lull,
+    recentTypes: monsterType ? [...recentTypes, monsterType].slice(-RECENT_TYPES) : recentTypes,
   }
 }
 
@@ -158,8 +182,8 @@ const villainOwned = () => {
 /** Lore rows a chance meeting may draw on: not the villains', not already in the campaign, no line topic, the tone's moods first, recent ones skipped while others are left. */
 function loreCandidates<T extends { name: string; mood?: string; topics?: string[] }>(rows: T[], options: LoreOptions, recent: string[] = []) {
   const owned = villainOwned()
-  const known = new Set(options.known ?? [])
-  const free = withinLimits(rows, options.limits).filter(r => !owned.has(r.name) && !known.has(r.name))
+  const known = new Set((options.known ?? []).map(n => n.trim().toLowerCase()))
+  const free = withinLimits(rows, options.limits).filter(r => !owned.has(r.name) && !known.has(r.name.trim().toLowerCase()))
   const fitting = byMood(free.map(r => ({ ...r, mood: r.mood ?? "" })), options.moods)
   const fresh = fitting.filter(r => !recent.includes(r.name))
   return fresh.length ? fresh : fitting
@@ -189,7 +213,8 @@ type EmptyCheckOutcome = "quiet" | "tracks" | "hazard" | "discovery" | "stranger
 const D8: EmptyCheckOutcome[] = ["quiet", "tracks", "hazard", "discovery", "stranger", "thread", "thread", "thread"]
 
 export function emptyCheckOutcome(d8: number): EmptyCheckOutcome {
-  return D8[d8 - 1]
+  const idx = Number.isFinite(d8) ? Math.max(0, Math.min(D8.length - 1, Math.floor(d8) - 1)) : 0
+  return D8[idx]
 }
 
 interface WanderingEncounter extends RolledEncounter {
@@ -253,12 +278,12 @@ export function checkForEncounter(
   rng: Rng = Math.random,
 ): EncounterCheck {
   clock = { ...clock, checks: (clock.checks ?? 0) + 1 }
-  const die = (sides: number) => Math.floor(rng() * sides) + 1
-  const preset = TEMPO_PRESETS[clock.tempo]
+  const die = (sides: number) => Math.max(1, Math.min(sides, Math.floor(rng() * sides) + 1))
+  const preset = TEMPO_PRESETS[clock.tempo] ?? TEMPO_PRESETS[DEFAULT_TEMPO]
   const { type, wanderers } = options
   const rollGroup = () => rollEncounter(partyLevels, { type, wanderers, weights: preset.weights, capDeadly: true, avoidTypes: clock.recentTypes }, rng)
   // Foreshadowed creatures come back only while they still fit: the same difficulty for today's party, and the place's type or wanderers.
-  const f = clock.foreshadowed
+  const f = isValidForeshadowed(clock.foreshadowed) ? clock.foreshadowed : undefined
   const fitsPlace = (g: RolledEncounter) =>
     type ? g.type.toLowerCase() === type.trim().toLowerCase() : !wanderers?.length || fitsWanderers({ name: g.monster, type: g.type }, wanderers)
   const foreshadowed =

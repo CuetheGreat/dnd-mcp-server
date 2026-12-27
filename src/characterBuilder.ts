@@ -275,14 +275,18 @@ function expandPairedStartingWeapon(name: string): InventoryItem[] | null {
  */
 function startingInventory(items: string[], armorName: string | undefined, shield: boolean): InventoryItem[] {
   const inventory: InventoryItem[] = []
+  let equippedArmor = false
+  let equippedShield = false
   for (const name of items) {
     const lower = name.toLowerCase()
-    if (armorName && lower === armorName.toLowerCase()) {
+    if (armorName && !equippedArmor && lower === armorName.toLowerCase()) {
       inventory.push({ name, equipped: true, slot: "armor" })
+      equippedArmor = true
       continue
     }
-    if (shield && lower === "shield") {
+    if (shield && !equippedShield && lower === "shield") {
       inventory.push({ name, equipped: true, slot: "shield" })
+      equippedShield = true
       continue
     }
     const expanded = expandPairedStartingWeapon(name)
@@ -292,8 +296,8 @@ function startingInventory(items: string[], armorName: string | undefined, shiel
     }
     inventory.push({ name, equipped: false })
   }
-  if (armorName && !inventory.some(i => i.slot === "armor")) inventory.push({ name: armorName, equipped: true, slot: "armor" })
-  if (shield && !inventory.some(i => i.slot === "shield")) inventory.push({ name: "Shield", equipped: true, slot: "shield" })
+  if (armorName && !equippedArmor) inventory.push({ name: armorName, equipped: true, slot: "armor" })
+  if (shield && !equippedShield) inventory.push({ name: "Shield", equipped: true, slot: "shield" })
   return inventory
 }
 
@@ -326,7 +330,9 @@ export function refreshArmorClass(character: Character, itemName?: string, baseA
  * since those feed armor and Unarmored Defense whatever the item is.
  */
 export function withArmorRefresh<T>(character: Character, itemName: string, change: () => T): T {
-  const baseArmor = () => character.inventory.find(i => i.name === itemName)?.baseArmor
+  const baseArmor = () =>
+    character.inventory.find(i => i.name === itemName && i.equipped)?.baseArmor ??
+    character.inventory.find(i => i.name === itemName)?.baseArmor
   const armorSig = () =>
     character.inventory
       .filter(i => i.equipped && (i.slot === "armor" || i.slot === "shield"))
@@ -443,7 +449,7 @@ function backgroundFixedSkills(background: Open5eBackground): string[] {
     return []
   }
   return benefit.desc
-    .split(/\s+and\s+/i)
+    .split(/\s+and\s+|,\s*/i)
     .map(s => s.trim())
     .filter(Boolean)
 }
@@ -554,7 +560,7 @@ export function rollBuildOptions(
 
   // 2024 Rogue: Expertise in two of its skills at level 1.
   const expertiseAt1 = classData.features.some(f => f.name === "Expertise" && f.gained_at.some(g => g.level === 1))
-  const expertise = expertiseAt1 ? pickDistinct([...skillProficiencies, ...fixed], 2, rng) : undefined
+  const expertise = expertiseAt1 ? pickDistinct([...new Set([...skillProficiencies, ...fixed])], 2, rng) : undefined
 
   return {
     name,
@@ -594,11 +600,11 @@ export function buildCharacterFromSRD(
   const hpTrait = findSpeciesHPTrait(speciesData.traits)
   const speciesHPBonus = hpTrait ? parseHPIncreaseTrait(hpTrait.desc).atCreation : 0
 
-  const classData = findClass2024(options.class) as Open5eClass
+  const classData = exactName(findClass2024(options.class) as Open5eClass, options.class, "Class")
   const hitDie = parseHitDieSize(classData.hit_dice)
   const backgroundFeat = resolveBackgroundFeat(background)
   // Tough (not in the SRD; a homebrew background can grant it): +2 HP per level, so +2 at level 1.
-  const maxHP = hitDie + abilityModifier(finalScores.con) + speciesHPBonus + (backgroundFeat === "Tough" ? 2 : 0)
+  const maxHP = Math.max(1, hitDie + abilityModifier(finalScores.con) + speciesHPBonus + (backgroundFeat === "Tough" ? 2 : 0))
   const savingThrowProficiencies = classData.saving_throws.map(s =>
     abilityKeyFromName(s.name),
   )
@@ -647,10 +653,13 @@ export function buildCharacterFromSRD(
     throw new Error(`Background "${background.name}" has no equipment benefit`)
   }
   // "Gaming Set (same as above)" in the gear is the tool chosen above.
-  const backgroundEquipment = resolveEquipmentChoice(
+  const rawBackgroundEquipment = resolveEquipmentChoice(
     options.backgroundEquipmentChoice,
     parseEquipmentChoice(backgroundEquipmentBenefit.desc),
-  ).replaceAll(`${toolKind} (same as above)`, backgroundTool ?? "")
+  )
+  const backgroundEquipment = toolKind
+    ? rawBackgroundEquipment.replaceAll(`${toolKind} (same as above)`, backgroundTool ?? "")
+    : rawBackgroundEquipment
 
   const seededResource = seedClassResource(classData.name, 1)
 
@@ -857,11 +866,12 @@ function validateFeatAbilityScoreIncrease(
  * increase itself is silently skipped (the feat's other benefits still apply), not that the feat
  * becomes unselectable.
  */
-function applyHalfFeatIncrease(
+/** Validates a half-feat's ability score choice without mutating the character; returns an applier closure. */
+function planHalfFeatIncrease(
   character: Character,
   featData: Open5eFeat,
   featAbilityChoice: Ability | undefined,
-): void {
+): () => void {
   const increase = parseFeatAbilityIncrease(featData.benefits)
   if (!increase) {
     if (featAbilityChoice) {
@@ -869,7 +879,7 @@ function applyHalfFeatIncrease(
         `"${featData.name}" has no built-in ability score increase -- featAbilityChoice doesn't apply`,
       )
     }
-    return
+    return () => {}
   }
 
   if (increase.requiresSavingThrowGap) {
@@ -891,14 +901,15 @@ function applyHalfFeatIncrease(
         `"${featAbilityChoice}" isn't eligible for "${featData.name}" -- choose one of: ${eligible.join(", ")} (abilities "${character.name}" already has saving throw proficiency in are excluded)`,
       )
     }
-    if (character.abilityScores[featAbilityChoice] < (increase.max ?? 20)) {
-      character.abilityScores[featAbilityChoice] += 1
+    return () => {
+      if (character.abilityScores[featAbilityChoice] < (increase.max ?? 20)) {
+        character.abilityScores[featAbilityChoice] += 1
+      }
+      character.savingThrowProficiencies = [
+        ...(character.savingThrowProficiencies ?? []),
+        featAbilityChoice,
+      ]
     }
-    character.savingThrowProficiencies = [
-      ...(character.savingThrowProficiencies ?? []),
-      featAbilityChoice,
-    ]
-    return
   }
 
   if (increase.abilities.length === 1) {
@@ -908,10 +919,11 @@ function applyHalfFeatIncrease(
         `"${featData.name}" only grants +1 to "${ability}" -- featAbilityChoice "${featAbilityChoice}" doesn't apply`,
       )
     }
-    if (character.abilityScores[ability] < (increase.max ?? 20)) {
-      character.abilityScores[ability] += 1
+    return () => {
+      if (character.abilityScores[ability] < (increase.max ?? 20)) {
+        character.abilityScores[ability] += 1
+      }
     }
-    return
   }
 
   if (!featAbilityChoice) {
@@ -924,8 +936,10 @@ function applyHalfFeatIncrease(
       `"${featAbilityChoice}" isn't one of "${featData.name}"'s eligible abilities: ${increase.abilities.join(", ")}`,
     )
   }
-  if (character.abilityScores[featAbilityChoice] < (increase.max ?? 20)) {
-    character.abilityScores[featAbilityChoice] += 1
+  return () => {
+    if (character.abilityScores[featAbilityChoice] < (increase.max ?? 20)) {
+      character.abilityScores[featAbilityChoice] += 1
+    }
   }
 }
 
@@ -961,8 +975,9 @@ export function resolveHitDieSize(character: Character, hitDieSize?: number): nu
  * `hitDieSize` is only needed as a fallback when the character has no `characterClass` set
  * (e.g. a freeform-created character); when it does, the hit die is resolved from SRD data
  * and any caller-supplied `hitDieSize` is ignored.
+ * Validates all subclass/feat/ability choices BEFORE mutating `character` so a rejected call
+ * leaves the character untouched.
  */
-// Mutates `character` before validating the subclass/feat/score options: a caller that catches a throw must discard the character, not save it.
 export function resolveLevelUp(
   character: Character,
   options: {
@@ -986,29 +1001,14 @@ export function resolveLevelUp(
   }
 
   const classData = findClass2024(character.characterClass) as Open5eClass
-  const summary = character.levelUp(hitDie, {
-    roll: options.roll,
-    maxHp: options.maxHp,
-  })
-  const conModBefore = character.abilityModifier("con")
-  const scoresBefore = character.effectiveAbilityScores()
-  /** Raises max HP (and current HP, unless downed) as part of this level's gain. */
-  const gainMaxHP = (amount: number) => {
-    if (amount <= 0) return
-    character.maxHP += amount
-    if (character.hp > 0) character.hp += amount
-    summary.hpGained += amount
+  const currentLevel = character.level ?? 1
+  if (currentLevel >= 20) {
+    throw new Error(`${character.name} is already at the level cap (20).`)
   }
-  // Tough: +2 HP at every level after the one it was taken at.
-  if (character.feats.includes("Tough") || character.backgroundFeat === "Tough") gainMaxHP(2)
+  const nextLevel = currentLevel + 1
 
-  if (character.race) {
-    const speciesData = knownSpecies(character.race)
-    const hpTrait = speciesData && findSpeciesHPTrait(speciesData.traits)
-    const perLevel = hpTrait ? parseHPIncreaseTrait(hpTrait.desc).perLevel : 0
-    gainMaxHP(perLevel)
-  }
-
+  // Validate subclass choice before mutating character
+  let resolvedSubclass: Open5eSubclass | undefined
   if (options.subclass) {
     const subclassData = exactName(findSubclass2024(options.subclass) as Open5eSubclass, options.subclass, "Subclass")
     if (subclassData.subclass_of.name !== character.characterClass) {
@@ -1017,46 +1017,93 @@ export function resolveLevelUp(
       )
     }
     const grantLevel = subclassGrantLevel(classData)
-    if (summary.newLevel < grantLevel) {
+    if (nextLevel < grantLevel) {
       throw new Error(
-        `"${character.characterClass}" grants its subclass at level ${grantLevel}, not ${summary.newLevel}`,
+        `"${character.characterClass}" grants its subclass at level ${grantLevel}, not ${nextLevel}`,
       )
     }
     // Past the grant level only a sheet with no subclass yet may take one (a character who never recorded theirs).
     if (character.subclass) {
       throw new Error(`"${character.name}" already has the subclass "${character.subclass}"`)
     }
-    character.subclass = subclassData.name
+    resolvedSubclass = subclassData
   }
 
+  // Validate feat & ability choices before mutating character
+  let resolvedFeatName: string | undefined
+  let applyFeatEffect: (() => void) | undefined
+  if (!options.featChoice && (options.abilityScoreIncrease || options.featAbilityChoice)) {
+    throw new Error(
+      `Pass featChoice alongside ${options.abilityScoreIncrease ? "abilityScoreIncrease" : "featAbilityChoice"} (e.g. featChoice: "Ability Score Improvement").`,
+    )
+  }
   if (options.featChoice) {
-    if (!featGrantedAtLevel(classData, summary.newLevel)) {
+    if (!featGrantedAtLevel(classData, nextLevel)) {
       throw new Error(
-        `"${character.characterClass}" doesn't grant a feat choice at level ${summary.newLevel}`,
+        `"${character.characterClass}" doesn't grant a feat choice at level ${nextLevel}`,
       )
     }
     const featData = exactName(findFeat2024(options.featChoice) as Open5eFeat, options.featChoice, "Feat")
-    const resolvedFeatName = featData.name
+    resolvedFeatName = featData.name
+    if (resolvedFeatName === "Tough" && (character.feats.includes("Tough") || character.backgroundFeat === "Tough")) {
+      throw new Error(`"${character.name}" already has the "Tough" feat (it cannot be taken more than once).`)
+    }
     if (resolvedFeatName === "Ability Score Improvement") {
       if (!options.abilityScoreIncrease) {
         throw new Error(
           `"Ability Score Improvement" requires an abilityScoreIncrease`,
         )
       }
+      if (options.featAbilityChoice) {
+        throw new Error(`featAbilityChoice doesn't apply to "Ability Score Improvement" -- use abilityScoreIncrease.`)
+      }
       validateFeatAbilityScoreIncrease(character, options.abilityScoreIncrease)
-      for (const [ability, amount] of Object.entries(options.abilityScoreIncrease) as [
-        Ability,
-        number,
-      ][]) {
-        character.abilityScores[ability] += amount
+      const inc = options.abilityScoreIncrease
+      applyFeatEffect = () => {
+        for (const [ability, amount] of Object.entries(inc) as [Ability, number][]) {
+          character.abilityScores[ability] += amount
+        }
       }
     } else if (options.abilityScoreIncrease) {
       throw new Error(
         `abilityScoreIncrease only applies to the "Ability Score Improvement" feat, not "${resolvedFeatName}"`,
       )
     } else {
-      applyHalfFeatIncrease(character, featData, options.featAbilityChoice)
+      applyFeatEffect = planHalfFeatIncrease(character, featData, options.featAbilityChoice)
     }
+  }
+
+  const conModBefore = character.abilityModifier("con")
+  const scoresBefore = character.effectiveAbilityScores()
+  const hadToughBefore = character.feats.includes("Tough") || character.backgroundFeat === "Tough"
+
+  const summary = character.levelUp(hitDie, {
+    roll: options.roll,
+    maxHp: options.maxHp,
+  })
+  /** Raises max HP (and current HP, unless downed) as part of this level's gain. */
+  const gainMaxHP = (amount: number) => {
+    if (amount <= 0) return
+    character.maxHP += amount
+    if (character.hp > 0) character.hp += amount
+    summary.hpGained += amount
+  }
+  // Tough: +2 HP at every level after the one it was taken at.
+  if (hadToughBefore) gainMaxHP(2)
+
+  if (character.race) {
+    const speciesData = knownSpecies(character.race)
+    const hpTrait = speciesData && findSpeciesHPTrait(speciesData.traits)
+    const perLevel = hpTrait ? parseHPIncreaseTrait(hpTrait.desc).perLevel : 0
+    gainMaxHP(perLevel)
+  }
+
+  if (resolvedSubclass) {
+    character.subclass = resolvedSubclass.name
+  }
+
+  if (resolvedFeatName) {
+    applyFeatEffect?.()
     character.addFeat(resolvedFeatName)
     if (resolvedFeatName === "Tough") gainMaxHP(2 * summary.newLevel)
     if (resolvedFeatName.toLowerCase() === "boon of fortitude") gainMaxHP(40)
@@ -1069,7 +1116,7 @@ export function resolveLevelUp(
     ...(character.subclass
       ? (findSubclass2024(character.subclass) as Open5eSubclass).features
           // A subclass taken late brings every feature up to this level, not only this level's.
-          .filter(f => f.gained_at.some(g => (options.subclass ? g.level <= summary.newLevel : g.level === summary.newLevel)))
+          .filter(f => f.gained_at.some(g => (resolvedSubclass ? g.level <= summary.newLevel : g.level === summary.newLevel)))
           .map(f => f.name)
       : []),
   ]
@@ -1108,7 +1155,7 @@ export interface FeatLevelChoice {
 export function levelUpTo(
   character: Character,
   targetLevel: number,
-  choices: { subclass?: string; feats?: FeatLevelChoice[] } = {},
+  choices: { subclass?: string; feats?: FeatLevelChoice[]; maxHp?: boolean } = {},
 ): LevelUpResult[] {
   if (!character.characterClass) throw new Error(`"${character.name}" has no class to level in.`)
   if (!Number.isInteger(targetLevel) || targetLevel < 1 || targetLevel > 20) throw new Error(`level must be a whole number from 1 to 20, got ${targetLevel}.`)
@@ -1135,7 +1182,14 @@ export function levelUpTo(
   const results: LevelUpResult[] = []
   for (let level = from; level <= targetLevel; level++) {
     const { level: _level, ...feat } = feats.find(f => f.level === level) ?? { level }
-    results.push(resolveLevelUp(character, { roll: false, ...(level === grant ? { subclass: choices.subclass } : {}), ...feat }))
+    results.push(
+      resolveLevelUp(character, {
+        roll: false,
+        ...(choices.maxHp ? { maxHp: true } : {}),
+        ...(level === grant ? { subclass: choices.subclass } : {}),
+        ...feat,
+      }),
+    )
   }
   return results
 }
@@ -1153,6 +1207,9 @@ export function rollLevelUps(
   options: { maxHp?: boolean } = {},
 ): LevelUpResult[] {
   if (!character.characterClass) throw new Error(`"${character.name}" has no class to level in.`)
+  if (!Number.isInteger(targetLevel) || targetLevel < 1 || targetLevel > 20) {
+    throw new Error(`targetLevel must be a whole number from 1 to 20, got ${targetLevel}.`)
+  }
   const classData = findClass2024(character.characterClass) as Open5eClass
   const primaries = (coreTraitsTable(classData)["Primary Ability"] ?? "")
     .split(/\s+(?:or|and)\s+|,\s*/i).filter(Boolean).map(abilityKeyFromName)

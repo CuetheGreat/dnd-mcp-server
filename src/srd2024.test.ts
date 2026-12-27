@@ -36,7 +36,7 @@ import {
 } from "./srd2024.js";
 import { parseNotation } from "./dice.js";
 import { readHomebrew, srdFileFor } from "./srd.js";
-import { itemMechanics, itemMechanicsSchema, mergeMechanics, wornArmor } from "./srd2024.js";
+import { ammunitionFor, itemMechanics, itemMechanicsSchema, mergeMechanics, wornArmor } from "./srd2024.js";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -687,5 +687,16 @@ describe("itemMechanics", () => {
       const parsed = itemMechanicsSchema.safeParse(mechanics);
       assert.ok(parsed.success, `${name}: ${parsed.success ? "" : parsed.error.message}`);
     }
+  });
+
+  test("ammunitionFor works on 2024 magic ranged weapons and tableMechanics returns detached copies", () => {
+    assert.equal(ammunitionFor("Longbow (+1)"), "Arrows (20)");
+    const m1 = itemMechanics("Cloak of Protection")!;
+    m1.acBonus = 99;
+    assert.equal(itemMechanics("Cloak of Protection")?.acBonus, 1);
+    const l1 = listMagicItems2024();
+    const first = l1[0].name;
+    l1[0].name = "Mutated";
+    assert.equal(listMagicItems2024()[0].name, first);
   });
 });

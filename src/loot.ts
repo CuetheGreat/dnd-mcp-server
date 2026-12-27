@@ -92,22 +92,36 @@ export interface UseProfile {
   armor: ArmorKind[]
 }
 
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
 /**
- * Reads "Weapon Proficiencies: Simple weapons" / "Armor Training: Medium armor and Shields"-style lines.
+ * Reads "Weapon Proficiencies: Simple weapons" / "Armor Training: Medium armor and Shields"-style lines
+ * as well as plain proficiency strings ("Light armor", "Shields", "Simple weapons", "Longsword").
  * shortcut: "Martial weapons that have the Light property"-style limits count as all martial; fine for a weight, not for a gate.
  */
 export function useProfile(character: Pick<Character, "characterClass" | "proficiencies">): UseProfile {
   const weapons = new Set<string>()
   const armor = new Set<ArmorKind>()
   const weaponNames = listWeapons2024().map(n => n.toLowerCase())
+  const hasWord = (text: string, word: string) => new RegExp(`(?<![a-z])${escapeRegExp(word)}(?:e?s)?(?![a-z])`).test(text)
   for (const line of character.proficiencies ?? []) {
-    const [label, rest = ""] = line.toLowerCase().split(/:(.*)/)
-    if (label.includes("weapon")) {
-      if (rest.includes("simple")) weapons.add("simple")
-      if (rest.includes("martial")) weapons.add("martial")
-      for (const name of weaponNames) if (rest.includes(name)) weapons.add(name)
-    } else if (label.includes("armor")) {
-      for (const kind of ["light", "medium", "heavy", "shield"] as const) if (rest.includes(kind)) armor.add(kind)
+    const lower = line.toLowerCase()
+    const colon = lower.indexOf(":")
+    const label = colon >= 0 ? lower.slice(0, colon) : lower
+    const rest = colon >= 0 ? lower.slice(colon + 1) : lower
+    const isArmorLine = label.includes("armor") || (colon < 0 && hasWord(lower, "shield"))
+    const isWeaponLine = label.includes("weapon") || (colon < 0 && !isArmorLine)
+    if (isWeaponLine) {
+      if (hasWord(rest, "simple")) weapons.add("simple")
+      if (hasWord(rest, "martial")) weapons.add("martial")
+      for (const name of weaponNames) if (hasWord(rest, name)) weapons.add(name)
+    }
+    if (isArmorLine) {
+      for (const kind of ["light", "medium", "heavy", "shield"] as const) {
+        if (hasWord(rest, kind)) {
+          armor.add(kind)
+        }
+      }
     }
   }
   return { characterClass: (character.characterClass ?? "").toLowerCase(), weapons: [...weapons], armor: [...armor] }
@@ -155,7 +169,7 @@ export function generateMagicItemLoot(
   rng: Rng = Math.random,
   party: Character[] = [],
 ): LootItem & { rarity: Rarity } {
-  if (partyLevel < 1 || partyLevel > 20) {
+  if (!Number.isFinite(partyLevel) || partyLevel < 1 || partyLevel > 20) {
     throw new Error(`partyLevel must be between 1 and 20, got ${partyLevel}.`)
   }
   const { weights } = lootTables().rarityWeightsByTier.find(t => partyLevel <= t.maxLevel)!
@@ -187,12 +201,13 @@ type EquipmentCategory = { category?: { name: string }; equipment_category?: { n
 /** Rolls a uniformly-random piece of mundane equipment, from either ruleset's cached equipment, rerolling mounts and vehicles. */
 export function generateEquipmentLoot(
   ruleset: MagicItemRuleset = "2024",
+  rng: Rng = Math.random,
 ): { name: string; ruleset: MagicItemRuleset } {
   const pool = ruleset === "2024" ? listEquipment2024() : listEquipment()
   const find = ruleset === "2024" ? findEquipment2024 : findEquipment
   const excluded = new Set(lootTables().equipmentExcludedCategories)
   for (let tries = 0; tries < 100; tries++) {
-    const { name } = uniformPick(pool)
+    const { name } = uniformPick(pool, rng)
     const entry = find(name) as EquipmentCategory
     // 2024 SRD entries carry `category`; 2014 and homebrew carry `equipment_category`.
     if (!excluded.has(entry.category?.name ?? entry.equipment_category?.name ?? "")) return { name, ruleset }
@@ -231,7 +246,9 @@ function gearNamed(actionName: string, gear: Map<string, string>): string | unde
 
 /** Coins by challenge rating, from lootTables().creatureCoins. */
 function coinsForCR(cr: number): number {
-  const row = lootTables().creatureCoins.filter(r => r.minCR <= cr).at(-1)!
+  const safeCr = Number.isFinite(cr) ? Math.max(0, cr) : 0
+  const rows = lootTables().creatureCoins
+  const row = rows.filter(r => r.minCR <= safeCr).at(-1) ?? rows[0]
   return rollNotation(row.dice).total * row.multiplier
 }
 
@@ -245,7 +262,9 @@ export function lootCreature(raw: unknown, recentTrinkets: string[] = []): Creat
   const monster = raw as RawLootMonster
   const weaponsAndArmor = new Map([...listWeapons2024(), ...listArmorNames2024()].map(n => [n.toLowerCase(), n]))
   const gear = new Set<string>()
-  for (const ac of monster.armor_class) for (const armor of ac.armor ?? []) gear.add(armor.name)
+  if (Array.isArray(monster.armor_class)) {
+    for (const ac of monster.armor_class) for (const armor of ac?.armor ?? []) gear.add(armor.name)
+  }
   for (const action of monster.actions ?? []) {
     const name = gearNamed(action.name, weaponsAndArmor)
     if (!name) continue
@@ -254,10 +273,10 @@ export function lootCreature(raw: unknown, recentTrinkets: string[] = []): Creat
     if (ammo) gear.add(ammo)
   }
   const items: CreatureLoot["items"] = [...gear].map(name => ({ name, ruleset: "2024" as const }))
-  const carriesCoins = COIN_CARRIERS.has(monster.type) || gear.size > 0
+  const type = (monster.type ?? "").toLowerCase()
+  const carriesCoins = COIN_CARRIERS.has(type) || gear.size > 0
   if (!carriesCoins) {
     // Coin carriers always roll some coins, so only these bodies can come back empty.
-    const type = monster.type.toLowerCase()
     const { trinketChance, trinkets } = lootTables()
     if (type !== "beast" && !type.startsWith("swarm") && Math.random() < trinketChance) {
       // Trinkets picked lately in any campaign are skipped while others are left.
@@ -266,7 +285,7 @@ export function lootCreature(raw: unknown, recentTrinkets: string[] = []): Creat
     }
     return { creature: monster.name, items, gp: 0 }
   }
-  const cr = monster.challenge_rating
+  const cr = Number.isFinite(monster.challenge_rating) ? Math.max(0, monster.challenge_rating) : 0
   if (Math.random() < Math.min(0.5, 0.05 + 0.03 * cr)) {
     const item = generateMagicItemLoot(Math.min(20, Math.max(1, Math.ceil(cr))), "2024")
     items.push(item)
@@ -309,12 +328,12 @@ export function generateHoard(
   { size, ruleset = "2024", party = [], recent = [] }: { size?: HoardSize; ruleset?: MagicItemRuleset; party?: Character[]; /** Valuable descriptions picked lately in any campaign. */ recent?: string[] } = {},
   rng: Rng = Math.random,
 ): Hoard {
-  if (partyLevel < 1 || partyLevel > 20) throw new Error(`partyLevel must be between 1 and 20, got ${partyLevel}.`)
+  if (!Number.isFinite(partyLevel) || partyLevel < 1 || partyLevel > 20) throw new Error(`partyLevel must be between 1 and 20, got ${partyLevel}.`)
   const table = lootTables().hoard
   const chosen = size ?? weightedPick([...HOARD_SIZES], s => table.sizeWeights[s], rng)
   const tier = table.tiers.find(t => partyLevel <= t.maxLevel)!
   const count = (notation: string) => Math.max(0, rollNotation(notation, rng).total)
-  const gp = rollNotation(tier.coins[chosen].dice, rng).total * tier.coins[chosen].multiplier
+  const gp = Math.round(rollNotation(tier.coins[chosen].dice, rng).total * tier.coins[chosen].multiplier * 100) / 100
   const used = new Set<string>()
   const valuables = Array.from({ length: count(table.valuableCount[chosen]) }, () => {
     const value = uniformPick(tier.valuableValues, rng)

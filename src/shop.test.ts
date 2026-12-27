@@ -21,6 +21,13 @@ test("buyItem charges the listed price, adds the item and saves", () => {
   assert.ok(saved.inventory.some(i => i.name === "Longsword"))
   assert.throws(() => buyItem("Buyer", "Greta", "Longsword"), /can't afford/)
   assert.throws(() => buyItem("Buyer", "Greta", "Shield"), /doesn't sell/)
+
+  // Case- and whitespace-insensitive NPC and item matching
+  saved.addGold(25)
+  save(saved)
+  const ci = buyItem("Buyer", " greta ", " longsword ")
+  assert.equal(ci.itemName, "Longsword")
+  assert.equal(ci.goldRemaining, 10)
 })
 
 test("sellItem removes the item, pays its sale price and saves", () => {
@@ -28,6 +35,8 @@ test("sellItem removes the item, pays its sale price and saves", () => {
   c.addItem({ name: "Longsword" })
   save(c)
   assert.throws(() => sellItem("Seller", "Longsword", 8), /at most 7.5/)
+  assert.throws(() => sellItem("Seller", "Longsword", -5), /non-negative finite/)
+  assert.throws(() => sellItem("Seller", "Longsword", Number.NaN), /non-negative finite/)
   assert.equal(sellItem("Seller", "Longsword").price, 7.5)
   const saved = loadOrThrow("Seller")
   assert.equal(saved.gold, 7.5)

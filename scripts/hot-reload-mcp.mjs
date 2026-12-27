@@ -33,19 +33,23 @@ const RETIRE_TIMEOUT_MS = 5000
 
 const log = msg => process.stderr.write(`[dnd-mcp-hot-reload] ${msg}\n`)
 
-/** Walks dist/ and builds a fast fingerprint of all .js files (null while dist/index.js is missing). */
+/** Walks dist/ and builds a fast fingerprint of all .js files (null while dist/index.js is missing or changing mid-walk). */
 function distFingerprint() {
   if (!fs.existsSync(distEntry)) return null
   const parts = []
+  let aborted = false
   const walk = dir => {
+    if (aborted) return
     let entries
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true })
     } catch {
+      aborted = true
       return
     }
     entries.sort((a, b) => a.name.localeCompare(b.name))
     for (const ent of entries) {
+      if (aborted) return
       const full = path.join(dir, ent.name)
       if (ent.isDirectory()) {
         walk(full)
@@ -54,13 +58,14 @@ function distFingerprint() {
           const st = fs.statSync(full)
           parts.push(`${path.relative(distDir, full)}:${Math.trunc(st.mtimeMs)}:${st.size}`)
         } catch {
+          aborted = true
           return
         }
       }
     }
   }
   walk(distDir)
-  return parts.length > 0 ? parts.join("|") : null
+  return !aborted && parts.length > 0 ? parts.join("|") : null
 }
 
 function writeHost(line) {
@@ -76,11 +81,16 @@ function spawnTargetChild() {
     stdio: ["pipe", "pipe", "pipe"],
   })
   child.stderr.on("data", chunk => process.stderr.write(chunk))
+  child.stdin.on("error", err => {
+    if (!shuttingDown) log(`child stdin error (pid=${child.pid}): ${err.code || err.message}`)
+  })
   return { child, mode: useDist ? "dist" : "tsx" }
 }
 
 let activeChild = null
+let standbyChild = null
 let activeFingerprint = distFingerprint()
+let failedFingerprint = null
 let cachedInitParams = null
 let cachedInitializedNotif = null
 let hostInitialized = false
@@ -190,11 +200,14 @@ function hotReload(newFingerprint, force = false) {
   const seq = ++reloadSeq
   const internalInitId = `__hot_reload_init_${seq}`
   const { child: nextChild, mode } = spawnTargetChild()
+  standbyChild = nextChild
 
   // If the host hasn't even initialized yet, just attach directly
   if (!hostInitialized || !cachedInitParams) {
     const prev = activeChild
+    standbyChild = null
     activeFingerprint = newFingerprint
+    failedFingerprint = null
     attachActiveChild(nextChild, mode)
     retireChild(prev)
     reloading = false
@@ -208,8 +221,10 @@ function hotReload(newFingerprint, force = false) {
   const fail = reason => {
     if (settled) return
     settled = true
+    if (standbyChild === nextChild) standbyChild = null
     rl.close()
     reloading = false
+    if (newFingerprint) failedFingerprint = newFingerprint
     log(`hot-reload #${seq} aborted (${reason}); keeping previous server alive`)
     try { nextChild.kill() } catch {}
   }
@@ -243,7 +258,9 @@ function hotReload(newFingerprint, force = false) {
 
           // Hand over the same readline stream directly to the active handler
           const prev = activeChild
+          if (standbyChild === nextChild) standbyChild = null
           activeFingerprint = newFingerprint
+          failedFingerprint = null
           activeChild = nextChild
           inFlightByChild.set(nextChild, new Set())
 
@@ -326,12 +343,19 @@ hostRl.on("line", line => {
   }
 })
 
-hostRl.on("close", () => {
+function shutdownAndExit() {
+  if (shuttingDown) return
   shuttingDown = true
   clearInterval(pollTimer)
-  retireChild(activeChild)
+  for (const child of [standbyChild, activeChild]) {
+    if (!child || child.killed || child.exitCode !== null) continue
+    try { child.stdin.end() } catch {}
+    try { child.kill() } catch {}
+  }
   process.exit(0)
-})
+}
+
+hostRl.on("close", shutdownAndExit)
 
 // Lock-free dist/ build watcher with stabilization debounce
 let pendingFp = null
@@ -340,7 +364,7 @@ let pendingSince = 0
 const pollTimer = setInterval(() => {
   if (shuttingDown || reloading) return
   const fp = distFingerprint()
-  if (!fp || fp === activeFingerprint) {
+  if (!fp || fp === activeFingerprint || (fp === failedFingerprint && activeChild !== null)) {
     pendingFp = null
     pendingSince = 0
     return
@@ -360,10 +384,5 @@ const pollTimer = setInterval(() => {
 pollTimer.unref()
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
-  process.on(sig, () => {
-    shuttingDown = true
-    clearInterval(pollTimer)
-    retireChild(activeChild)
-    process.exit(0)
-  })
+  process.on(sig, shutdownAndExit)
 }

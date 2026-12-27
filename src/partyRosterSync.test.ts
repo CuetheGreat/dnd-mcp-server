@@ -91,6 +91,24 @@ describe("start_encounter's includeParty expansion", () => {
     assert.equal(expanded.find(c => c.name === "Beau")!.team, "party");
   });
 
+  test("defaults auto-added party members to team 'party' when no PC is listed explicitly but teams are in use", () => {
+    makePersistedCharacter("Yasha");
+    makePersistedCharacter("Beau");
+    const campaign = makeCampaign(["Yasha", "Beau"]);
+
+    const expanded = expandCombatantsWithParty(
+      [
+        { name: "Goblin", modifier: 2, xp: 50, team: "enemies" },
+        { name: "Hireling", modifier: 1, xp: 0, team: "party" },
+      ],
+      true,
+      campaign,
+    );
+
+    assert.equal(expanded.find(c => c.name === "Yasha")!.team, "party");
+    assert.equal(expanded.find(c => c.name === "Beau")!.team, "party");
+  });
+
   test("does not duplicate a party member already listed explicitly", () => {
     makePersistedCharacter("Yasha");
     const campaign = makeCampaign(["Yasha"]);
@@ -424,5 +442,27 @@ describe("party rests and worldClock auto-advance", () => {
     save(withSurge);
     assert.deepEqual(clearPartyHealingSurges(campaign), ["RestedSolo"]);
     assert.equal(loadOrThrow("RestedSolo").getResource(HEALING_SURGE_RESOURCE), undefined);
+  });
+
+  test("partyShortRest skips dead members, resolvePartyCharacters skips unsluggable names, and sustained buffs stay cleared across rest saves", () => {
+    const caster = makePersistedCharacter("RestCaster", { concentration: "Shield of Faith" });
+    const ally = makePersistedCharacter("RestAlly");
+    ally.addCondition("Shield of Faith", { acBonus: 2, sourceCaster: "RestCaster" });
+    save(ally);
+    const dead = makePersistedCharacter("RestDead", { hp: 0, deathSaveFailures: 3 });
+    dead.addResource("Second Wind", 1, "shortRest");
+    dead.useResource("Second Wind");
+    save(dead);
+
+    const camp = makeCampaign(["RestCaster", "RestAlly", "RestDead", "???"]);
+    const res = partyShortRest(camp);
+    assert.deepEqual(res.rested.map(r => r.name), ["RestCaster", "RestAlly"]);
+    assert.ok(res.skipped.includes("RestDead (dead)"));
+    assert.ok(res.skipped.includes("???"));
+    // Dead character's resources were NOT refilled
+    assert.equal(loadOrThrow("RestDead").getResource("Second Wind")?.current, 0);
+    // Shield of Faith on RestAlly (saved AFTER RestCaster in the loop) must remain cleared on disk!
+    assert.equal(loadOrThrow("RestAlly").hasCondition("Shield of Faith"), false);
+    assert.equal(loadOrThrow(caster.name).concentration, undefined);
   });
 });

@@ -258,3 +258,37 @@ describe("monsterStatBlock versatile weapons", () => {
     assert.deepEqual(longsword?.damage, ["1d8+4 slashing", "3d8 poison"]);
   });
 });
+
+describe("pricing & currency validation", () => {
+  test("salePrice rejects negative and non-finite requested prices; validateShopStock rejects Infinity; equipmentCostInGold accepts uppercase units", () => {
+    assert.throws(() => salePrice("Longsword", -5), /non-negative finite/);
+    assert.throws(() => salePrice("Longsword", Number.NaN), /non-negative finite/);
+    assert.throws(() => salePrice("Not A Real Thing", -1), /non-negative finite/);
+    assert.throws(() => salePrice("Not A Real Thing", Number.NaN), /non-negative finite/);
+    assert.throws(() => validateShopStock([{ itemName: "Odd Trinket", price: Infinity }]), /above 0/);
+    assert.equal(equipmentCostInGold({ cost: { quantity: 10, unit: "GP" } }), 10);
+    assert.throws(() => equipmentCostInGold({ cost: { quantity: -1, unit: "gp" } }), /non-negative/);
+  });
+
+  test("readHomebrew ignores .json-named subdirectories without error and list helpers return detached copies", async () => {
+    const fs = await import("fs");
+    const path = await import("path");
+    const { homebrewDir, readHomebrew } = await import("./srd.js");
+    const dir = path.join(homebrewDir, "monsters", "not-a-file.json");
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      assert.doesNotThrow(() => readHomebrew("monsters"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const items1 = listMagicItems();
+    const origName = items1[0].name;
+    items1[0].name = "Mutated";
+    assert.equal(listMagicItems()[0].name, origName);
+
+    const eq1 = listEquipment();
+    const origEq = eq1[0].name;
+    eq1[0].name = "Mutated";
+    assert.equal(listEquipment()[0].name, origEq);
+  });
+});

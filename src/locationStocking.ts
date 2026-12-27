@@ -9,7 +9,7 @@
  * Pure module: no MCP or transport imports.
  */
 
-import { rollDie, uniformPick, type Rng } from "./dice.js"
+import { pickDistinct, rollDie, uniformPick, type Rng } from "./dice.js"
 import { getToolboxList } from "./toolboxStore.js"
 
 export const STOCK_CONTEXTS = [
@@ -42,6 +42,7 @@ export type PartyTier = 1 | 2 | 3 | 4
 
 /** Standard D&D 5e tier of play (1-4 -> 1, 5-10 -> 2, 11-16 -> 3, 17-20 -> 4). */
 export function partyTierForLevel(level: number): PartyTier {
+  if (!Number.isFinite(level)) return 1
   const lv = Math.max(1, Math.min(20, Math.round(level)))
   if (lv <= 4) return 1
   if (lv <= 10) return 2
@@ -61,16 +62,17 @@ export function resolveTierFormulas(text: string, tier: PartyTier): string {
       /\bDC\s*(\d+)\s+(Strength|Dexterity|Constitution|Intelligence|Wisdom|Charisma)\s*\+\s*tier\b/gi,
       (_, base, ability) => `DC ${Number(base) + tier} ${ability}`,
     )
-    .replace(/\(\s*tier\s*[x×]\s*(\d+)\s*\)\s*d(\d+)\b/gi, (_, mult, sides) => `${tier * Number(mult)}d${sides}`)
-    .replace(/\(\s*tier\s*[x×]\s*d(\d+)\s*\)/gi, (_, sides) => `${tier}d${sides}`)
+    .replace(/\(\s*tier\s*[x×*]\s*(\d+)\s*\)\s*d(\d+)\b/gi, (_, mult, sides) => `${tier * Number(mult)}d${sides}`)
+    .replace(/\(\s*tier\s*[x×*]\s*d(\d+)\s*\)/gi, (_, sides) => `${tier}d${sides}`)
     .replace(/\(\s*tier\s*\)\s*d(\d+)\b/gi, (_, sides) => `${tier}d${sides}`)
     .replace(/\b(\d+)d(\d+)(\s+[a-z]+\s+damage|\s+damage)?\s+per\s+tier\b/gi, (_, count, sides, mid) => `${Number(count) * tier}d${sides}${mid ?? ""}`)
-    .replace(/\b(\d+)d(\d+)\s*[x×]\s*tier\b/gi, (_, count, sides) => `${Number(count) * tier}d${sides}`)
-    .replace(/\(\s*tier\s*[x×]\s*(\d+)\s*\)/gi, (_, mult) => String(tier * Number(mult)))
-    .replace(/\btier\s*[x×]\s*(\d+)\b/gi, (_, mult) => String(tier * Number(mult)))
-    .replace(/\b(\d+)\s*(gp|sp|cp|pp)\s*[x×]\s*tier\b/gi, (_, amt, unit) => `${Number(amt) * tier} ${unit}`)
-    .replace(/\b(\d+)\s*[x×]\s*tier\b/gi, (_, amt) => String(Number(amt) * tier))
-    .replace(/\(tier\)\s*(hd|hit\s+dice|rounds?|minutes?|hours?|days?|gp|sp)\b/gi, (_, unit) => `${tier} ${unit}`)
+    .replace(/\b(\d+)d(\d+)\s*[x×*]\s*tier\b/gi, (_, count, sides) => `${Number(count) * tier}d${sides}`)
+    .replace(/\(\s*tier\s*[x×*]\s*(\d+)\s*\)/gi, (_, mult) => String(tier * Number(mult)))
+    .replace(/\btier\s*[x×*]\s*(\d+)\b/gi, (_, mult) => String(tier * Number(mult)))
+    .replace(/\b(\d+)\s*(gp|sp|cp|pp)\s*(?:[x×*]\s*tier|per\s+tier)\b/gi, (_, amt, unit) => `${Number(amt) * tier} ${unit}`)
+    .replace(/([+-])(\d+)\s+per\s+tier\b/gi, (_, sign, amt) => `${sign}${Number(amt) * tier}`)
+    .replace(/\b(\d+)\s*[x×*]\s*tier\b/gi, (_, amt) => String(Number(amt) * tier))
+    .replace(/\(tier\)\s*(hd|hit\s+dice|rounds?|minutes?|hours?|days?|gp|sp|cp|pp|ft|feet)\b/gi, (_, unit) => `${tier} ${unit}`)
     .replace(/\bper\s+tier\b/gi, `(tier ${tier})`)
 }
 
@@ -392,7 +394,7 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
       exits: rollDie(3, rng),
     }
   } else if (isWild) {
-    const biome = input.terrain ?? "forest"
+    const biome: WildernessBiome = input.terrain && input.terrain in BIOME_LANDMARKS ? input.terrain : "forest"
     architecture = {
       description: `${biome[0].toUpperCase()}${biome.slice(1)} feature: ${uniformPick(BIOME_LANDMARKS[biome], rng)}`,
       ...(notableFeature ? { notableFeature } : {}),
@@ -437,7 +439,7 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
         status: "npc_present",
         note: "A non-hostile stranger, prisoner, scout, or rival explorer occupies this spot (call roll_npc).",
       }
-    } else if (dInhab >= 4) {
+    } else if (dInhab >= (isSpecial ? 3 : 4)) {
       inhabitants = {
         status: "signs_only",
         note: "Unoccupied right now, but fresh tracks, voices, or disturbed gear prove others pass through.",
@@ -488,20 +490,19 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
     treasure = {
       status: "hoard_hook",
       suggestedHoardSize: hoardSize,
-      ...(wantDressing ? { itemDressing: [uniformPick(dressingPool, rng)] } : {}),
+      ...(wantDressing ? { itemDressing: [resolveTierDc(uniformPick(dressingPool, rng))] } : {}),
       note: `${hasHostiles ? "Guarded" : "Hidden or sealed"} treasure cache (call generate_hoard size: "${hoardSize}" if recovered).`,
     }
   } else if (dTreas >= 8) {
     treasure = {
       status: "minor_cache",
       suggestedHoardSize: "pocket",
-      ...(wantDressing ? { itemDressing: [uniformPick(dressingPool, rng)] } : {}),
+      ...(wantDressing ? { itemDressing: [resolveTierDc(uniformPick(dressingPool, rng))] } : {}),
       note: 'Small coin pouch, supply cache, or single curio (call generate_loot or generate_hoard size: "pocket" if searched).',
     }
   } else if (wantDressing && dTreas >= 4) {
     const count = dTreas >= 6 ? 2 : 1
-    const picked: string[] = []
-    for (let i = 0; i < count; i++) picked.push(uniformPick(dressingPool, rng))
+    const picked = pickDistinct(dressingPool, count, rng).map(resolveTierDc)
     treasure = {
       status: "dressing_only",
       itemDressing: picked,

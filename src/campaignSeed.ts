@@ -101,14 +101,16 @@ export function randomCampaignSeed(recent: string[] = []): SeedPreview {
  * Seeds in `recent` (offered or started lately, in any campaign) are left out while enough others remain.
  */
 export function randomCampaignSeeds(count: number, rng: Rng = Math.random, recent: string[] = []): SeedPreview[] {
+  if (!Number.isFinite(count) || count <= 0) return []
+  const want = Math.floor(count)
   const all = readSeeds()
   const fresh = all.filter(s => !recent.includes(s.id))
-  const pool = fresh.length >= count ? fresh : all
+  const pool = fresh.length >= want ? fresh : all
   for (let i = pool.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1))
     ;[pool[i], pool[j]] = [pool[j], pool[i]]
   }
-  return pool.slice(0, count).map(preview)
+  return pool.slice(0, want).map(preview)
 }
 
 /** Seeds offered or started, for recentPicks.ts to remember, by their real id (start_campaign's seedId is as typed). */
@@ -182,7 +184,8 @@ export function rollCampaignSeed(
   recent: RecentPicks = {},
   limits?: TopicLimits,
 ): { options: Omit<CampaignOptions, "name">; bbeg: string; complications: SeedComplication[]; picks: Pick[] } {
-  const named = bbegOverride && bbegOverride.trim().toLowerCase() !== "random" ? findBBEG(bbegOverride).name : undefined
+  const trimmedOverride = bbegOverride?.trim()
+  const named = trimmedOverride && trimmedOverride.toLowerCase() !== "random" ? findBBEG(trimmedOverride).name : undefined
   const bbeg = named ?? rollBBEGForSeed(id, rng, recent.villains)
   const seed = findSeed(id)
   const complications = rollComplications(seed.tone, rng, recent.complications, limits)

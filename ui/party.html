@@ -466,9 +466,9 @@
     font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
     border: 1px solid var(--border); white-space: nowrap; line-height: 1.35;
   }
-  .gear-pill.up { background: rgba(36, 134, 82, 0.16); color: #54c989; border-color: rgba(84, 201, 137, 0.45); }
+  .gear-pill.up { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success); border-color: color-mix(in srgb, var(--success) 48%, transparent); }
   .gear-pill.best { background: color-mix(in srgb, var(--primary) 18%, transparent); color: var(--primary); border-color: color-mix(in srgb, var(--primary) 55%, transparent); }
-  .gear-pill.warn { background: rgba(196, 69, 69, 0.14); color: #e57a7a; border-color: rgba(229, 122, 122, 0.45); }
+  .gear-pill.warn { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 48%, transparent); }
   .gear-pill.eq { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); border-color: var(--border); }
 
   .compare-bench {
@@ -493,17 +493,17 @@
     font-family: var(--font-mono); font-size: 10.5px; padding: 2px 7px; border-radius: 5px;
     border: 1px solid var(--border); background: var(--background);
   }
-  .delta-pill.up { border-color: rgba(84, 201, 137, 0.5); color: #54c989; background: rgba(36, 134, 82, 0.14); }
-  .delta-pill.down { border-color: rgba(229, 122, 122, 0.5); color: #e57a7a; background: rgba(196, 69, 69, 0.14); }
-  .delta-pill.warn { border-color: rgba(224, 168, 59, 0.55); color: #e6b85c; background: rgba(224, 168, 59, 0.14); }
-  .warn-line { font-size: 11px; color: #e5a95c; line-height: 1.4; }
+  .delta-pill.up { border-color: color-mix(in srgb, var(--success) 52%, transparent); color: var(--success); background: color-mix(in srgb, var(--success) 14%, transparent); }
+  .delta-pill.down { border-color: color-mix(in srgb, var(--danger) 52%, transparent); color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+  .delta-pill.warn { border-color: color-mix(in srgb, var(--warn) 55%, transparent); color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+  .warn-line { font-size: 11px; color: var(--warn); line-height: 1.4; }
   .combat-note {
     font-size: 11px; padding: 6px 9px; border-radius: 7px;
-    border: 1px solid rgba(224, 168, 59, 0.5); background: rgba(224, 168, 59, 0.12); color: #e8be6b;
+    border: 1px solid color-mix(in srgb, var(--warn) 52%, transparent); background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn);
   }
   .toast-banner {
     padding: 8px 12px; border-radius: 8px; font-size: 12px;
-    border: 1px solid rgba(84, 201, 137, 0.5); background: rgba(36, 134, 82, 0.14); color: #67d498;
+    border: 1px solid color-mix(in srgb, var(--success) 52%, transparent); background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   .compare-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-top: 4px; border-top: 1px solid var(--card-border); }
@@ -679,8 +679,10 @@
   const pending = new Map()
   let payload = null
   let lastHash = null
+  let lastCampaignName = null
   let lastError = null
   let inFlight = false
+  let queuedForceRefresh = false
   let autoSync = true
   let pollTimer = null
   let selectedCharName = null
@@ -907,7 +909,9 @@
   function esc(s) {
     return String(s ?? "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]))
   }
+  const safeImageUri = uri => (typeof uri === "string" && /^data:image\/(?:jpeg|jpg|png|webp);base64,/i.test(uri) ? esc(uri) : "")
   const fmtMod = n => (n >= 0 ? `+${n}` : `${n}`)
+  const fmtGold = n => String(Math.round((Number(n) || 0) * 100) / 100)
   const pad2 = n => String(n).padStart(2, "0")
 
   function classTheme(className) {
@@ -985,7 +989,7 @@
     try {
       const res = await callTool("ui_get_character_portrait", { characterName: charName, variant })
       const text = res.content && res.content[res.content.length - 1] && res.content[res.content.length - 1].text
-      if (!res.isError && text) {
+      if (!res.isError && text && campaignName === lastCampaignName) {
         portraitCache.set(key, JSON.parse(text))
         render()
       }
@@ -1011,7 +1015,7 @@
         relativePath,
       })
       const text = res.content && res.content[res.content.length - 1] && res.content[res.content.length - 1].text
-      if (!res.isError && text) {
+      if (!res.isError && text && campaignName === lastCampaignName) {
         portraitThumbCache.set(key, JSON.parse(text))
         if (lightboxState && lightboxState.charName === charName) render()
       }
@@ -1039,7 +1043,7 @@
       const text = res.content && res.content[res.content.length - 1] && res.content[res.content.length - 1].text
       if (res.isError) throw new Error(text || "Failed to list portraits")
       const data = JSON.parse(text)
-      if (!lightboxState || lightboxState.charName !== charName) return
+      if (!lightboxState || lightboxState.charName !== charName || campName !== lastCampaignName) return
       portraitGallery = data
       portraitGalleryLoading = false
       render()
@@ -1047,11 +1051,12 @@
       const items = data.items || []
       const BATCH = 3
       for (let i = 0; i < items.length; i += BATCH) {
-        if (!lightboxState || lightboxState.charName !== charName) break
+        if (!lightboxState || lightboxState.charName !== charName || campName !== lastCampaignName) break
         const slice = items.slice(i, i + BATCH)
         await Promise.all(slice.map(it => ensurePortraitThumb(campName, charName, it.relativePath)))
       }
     } catch (err) {
+      if (campName !== lastCampaignName) return
       portraitGalleryError = err && err.message ? err.message : String(err)
       portraitGalleryLoading = false
       render()
@@ -1080,7 +1085,9 @@
 
   function compressImageFileToDataUri(file) {
     return new Promise((resolve, reject) => {
-      if (!file || !/^image\/(jpeg|jpg|png|webp)$/i.test(file.type)) {
+      const validMime = file && /^image\/(jpeg|jpg|png|webp)$/i.test(file.type || "")
+      const validExt = file && /\.(?:jpe?g|png|webp)$/i.test(file.name || "")
+      if (!file || (!validMime && !validExt)) {
         reject(new Error("Please choose a JPG, PNG, or WebP image."))
         return
       }
@@ -1180,16 +1187,36 @@
   }
 
   async function refresh(force = false) {
-    if (inFlight) return
+    if (inFlight) {
+      if (force) queuedForceRefresh = true
+      return
+    }
     inFlight = true
     try {
       const args = !force && lastHash ? { sinceHash: lastHash } : {}
       const res = await callTool("ui_get_party_sheet", args)
       const text = res.content && res.content[res.content.length - 1] && res.content[res.content.length - 1].text
-      if (res.isError) throw new Error(text || "Failed to load party sheet")
+      if (res.isError || !text) throw new Error(text || "Failed to load party sheet")
       const data = JSON.parse(text)
       lastError = null
       if (data.unchanged) return
+      const campName = data.campaign ? data.campaign.name : null
+      if (campName !== lastCampaignName) {
+        lastCampaignName = campName
+        selectedCharName = null
+        highlightedItemId = null
+        compareTargetChar = null
+        armoryOwnerFilter = "all"
+        lightboxState = null
+        portraitGallery = null
+        portraitGalleryChar = null
+        portraitGalleryError = null
+        optimizeModalOpen = false
+        optimizeSyncedKey = ""
+        actionToast = null
+        portraitCache.clear()
+        portraitThumbCache.clear()
+      }
       lastHash = data.hash
       payload = data
       justSynced = true
@@ -1205,6 +1232,10 @@
       render()
     } finally {
       inFlight = false
+      if (queuedForceRefresh) {
+        queuedForceRefresh = false
+        refresh(true)
+      }
     }
   }
 
@@ -1414,7 +1445,7 @@
         <div class="compare-head">
           <div>
             <div class="eyebrow">${cmp ? "Side-by-Side Gear Comparison" : "Item Details &amp; Transfer"}</div>
-            <div class="font-dnd" style="font-size:15px;font-weight:700;">${esc(armItem.spec.name)}${qtyCount > 1 ? ` ×${qtyCount}` : ""} <span style="font-family:var(--font-sans);font-size:11px;font-weight:500;color:var(--muted-foreground);">· Held by ${esc(armItem.owner)}</span></div>
+            <div class="font-dnd" style="font-size:15px;font-weight:700;">${esc(armItem.spec.name)}${qtyCount > 1 ? ` ×${qtyCount}` : ""} <span style="font-family:var(--font-body);font-size:11px;font-weight:500;color:var(--muted-foreground);">· Held by ${esc(armItem.owner)}</span></div>
           </div>
           <button type="button" class="btn-ctrl" data-clear-highlight="1">✕ Close</button>
         </div>
@@ -1505,7 +1536,7 @@
               </button>
             ` : armItem.spec.slot ? `
               <button type="button" class="btn-ctrl accent" ${actionBusy ? "disabled" : ""}
-                data-act-transfer-from="${esc(armItem.owner)}" data-act-transfer-to="${esc(targetName)}" data-act-item="${esc(armItem.item.name)}" data-act-transfer-equip="1"${armItem.spec.weaponKind === "ranged" ? ` data-act-hand="ranged"` : ""} data-act-index="${armItem.itemIndex}">
+                data-act-transfer-from="${esc(armItem.owner)}" data-act-transfer-to="${esc(targetName)}" data-act-item="${esc(armItem.item.name)}" data-act-transfer-equip="1"${armItem.spec.weaponKind === "ranged" ? ` data-act-hand="ranged"` : armItem.spec.weaponKind === "melee-2h" ? ` data-act-hand="main"` : ""} data-act-index="${armItem.itemIndex}">
                 Give &amp; Equip on ${esc(targetName)}
               </button>
             ` : ""}
@@ -1569,7 +1600,7 @@
             <h3 class="font-dnd sec-title">Party Pack &amp; Gear Compare</h3>
           </div>
           <div class="armory-bar-group">
-            <span class="font-dnd" style="font-size:15px;font-weight:700;color:var(--primary);">${totalGold} GP Total</span>
+            <span class="font-dnd" style="font-size:15px;font-weight:700;color:var(--primary);">${esc(fmtGold(totalGold))} GP Total</span>
             <button type="button" class="btn-ctrl ${proposalCount > 0 ? "accent" : ""}" data-open-optimize="1" ${proposalCount === 0 ? "disabled" : ""}>
               ✦ Optimize Gear${proposalCount > 0 ? ` (${proposalCount})` : ""}
             </button>
@@ -1695,7 +1726,7 @@
           const role = s.isPlayerCharacter ? "PC" : "Companion"
           return `
             <button type="button" class="party-btn ${active ? "is-active" : ""}" data-select-char="${esc(s.name)}">
-              ${pData ? `<img src="${pData.dataUri}" alt="" aria-hidden="true" class="party-btn-bg" />` : ""}
+              ${pData && safeImageUri(pData.dataUri) ? `<img src="${safeImageUri(pData.dataUri)}" alt="" aria-hidden="true" class="party-btn-bg" />` : ""}
               <div class="party-btn-scrim"></div>
               <div class="party-btn-body">
                 <div class="party-btn-title">
@@ -1992,8 +2023,8 @@
               title="Click to inspect or switch portrait"
             >
               <div class="portrait-img-clip">
-                ${upperData
-                  ? `<img src="${upperData.dataUri}" alt="${esc(s.name)} portrait" />`
+                ${upperData && safeImageUri(upperData.dataUri)
+                  ? `<img src="${safeImageUri(upperData.dataUri)}" alt="${esc(s.name)} portrait" />`
                   : `<span class="font-dnd portrait-monogram">${esc(initials || "?")}</span>`}
                 <span class="portrait-switch-hint">Switch</span>
                 ${m.portrait && m.portrait.activeVersion ? `<span class="portrait-ver-badge font-mono">v${m.portrait.activeVersion}</span>` : ""}
@@ -2015,10 +2046,10 @@
                   ${m.readyToLevel ? `<span class="badge pill good">▲ Ready to Level</span>` : ""}
                   ${(s.concentration || s.concentratingOn) ? `<span class="badge pill has-tip" ${regTip({ title: `Concentrating: ${s.concentration || s.concentratingOn}`, subtitle: "Active Concentration", body: "Taking damage forces a CON saving throw (DC 10 or half damage taken)." })}>◎ ${esc(s.concentration || s.concentratingOn)}</span>` : ""}
                   ${(s.conditions || []).map(c => {
-                    const isBuff = c.kind === "buff" || /^invisible$/i.test(c.name)
+                    const isBuff = c.kind === "buff" || /^(invisible|bless|shield of faith|mage armor|haste|guidance|dodging|rage|heroism|sanctuary|barkskin|aid|bardic inspiration|blur|mirror image|protection from evil and good|warding bond|spirit guardians|shield)$/i.test(c.name)
                     const label = `${isBuff ? "▲" : "▼"} ${c.name}${c.level ? ` ${c.level}` : ""}${c.roundsRemaining ? ` (${c.roundsRemaining}r)` : ""}`
                     const style = isBuff
-                      ? "background:color-mix(in srgb,var(--good) 18%,transparent);border-color:color-mix(in srgb,var(--good) 55%,transparent);color:var(--good);"
+                      ? "background:color-mix(in srgb,var(--success) 18%,transparent);border-color:color-mix(in srgb,var(--success) 55%,transparent);color:var(--success);"
                       : "background:color-mix(in srgb,var(--danger) 18%,transparent);border-color:color-mix(in srgb,var(--danger) 55%,transparent);color:var(--danger);"
                     const cTip = regTip({
                       title: c.name,
@@ -2033,7 +2064,7 @@
               <div class="purse-xp font-mono">
                 <div class="dnd-inset purse-box">
                   <span style="color:var(--muted-foreground);">PURSE </span>
-                  <strong style="color:var(--primary);">${s.gold ?? 0} GP</strong>
+                  <strong style="color:var(--primary);">${esc(fmtGold(s.gold ?? 0))} GP</strong>
                 </div>
                 <div class="dnd-inset purse-box has-tip" ${xpTip}>
                   <span style="color:var(--muted-foreground);">XP </span>
@@ -2113,8 +2144,8 @@
               title="Click to inspect or switch full-body portrait"
               ${fullData ? "" : `style="aspect-ratio:9/16;display:flex;align-items:center;justify-content:center;"`}
             >
-              ${fullData ? `
-                <img src="${fullData.dataUri}" alt="${esc(s.name)} full-body equipment portrait" />
+              ${fullData && safeImageUri(fullData.dataUri) ? `
+                <img src="${safeImageUri(fullData.dataUri)}" alt="${esc(s.name)} full-body equipment portrait" />
               ` : `
                 <span class="font-dnd" style="color:var(--muted-foreground);font-size:13px;padding:16px;text-align:center;">
                   ${m.portrait && m.portrait.hasFullbody ? "Loading full-body portrait…" : "Click to assign or upload full-body portrait"}
@@ -2144,7 +2175,7 @@
             <div class="eyebrow">Carried Goods · Click to Compare, Equip &amp; Transfer</div>
             <h3 class="font-dnd sec-title">Pack &amp; Coinage</h3>
           </div>
-          <span class="font-dnd" style="font-size:16px;font-weight:700;color:var(--primary);">${s.gold ?? 0} GP</span>
+          <span class="font-dnd" style="font-size:16px;font-weight:700;color:var(--primary);">${esc(fmtGold(s.gold ?? 0))} GP</span>
         </div>
         ${(() => {
           const armory = armoryData()
@@ -2292,8 +2323,8 @@
           </div>
 
           <div class="portrait-stage">
-            ${previewData
-              ? `<img src="${previewData.dataUri}" alt="${esc(charName)} ${esc(variant)} portrait" />`
+            ${previewData && safeImageUri(previewData.dataUri)
+              ? `<img src="${safeImageUri(previewData.dataUri)}" alt="${esc(charName)} ${esc(variant)} portrait" />`
               : `<div class="portrait-stage-empty">No ${variant === "fullbody" ? "full-body" : "upper"} portrait assigned yet.<br/>Choose an image below or upload one from your computer.</div>`}
           </div>
 
@@ -2344,8 +2375,8 @@
                   >
                     <div class="portrait-thumb-media ${it.variantHint === "fullbody" ? "is-full" : ""}">
                       ${pillHtml}
-                      ${thumb
-                        ? `<img src="${thumb.dataUri}" alt="${esc(it.label)}" />`
+                      ${thumb && safeImageUri(thumb.dataUri)
+                        ? `<img src="${safeImageUri(thumb.dataUri)}" alt="${esc(it.label)}" />`
                         : `<span class="portrait-thumb-loading">Loading…</span>`}
                     </div>
                     <div class="portrait-thumb-meta">
@@ -2520,10 +2551,20 @@
     }
 
     if (target.closest("[data-apply-optimize]")) {
-      const proposals = armoryData().proposals || []
+      const armory = armoryData()
+      const proposals = armory.proposals || []
+      const itemIndexById = new Map((armory.items || []).map(it => [it.id, it.itemIndex]))
       const actions = proposals
         .filter(p => optimizeSelectedIds.has(p.id))
-        .map(p => ({ fromCharacter: p.fromCharacter, toCharacter: p.toCharacter, itemName: p.itemName }))
+        .map(p => {
+          const itemIndex = itemIndexById.get(p.itemId)
+          return {
+            fromCharacter: p.fromCharacter,
+            toCharacter: p.toCharacter,
+            itemName: p.itemName,
+            ...(typeof itemIndex === "number" ? { itemIndex } : {}),
+          }
+        })
       if (actions.length) runInventoryAction("ui_apply_loadout", { actions })
       return
     }

@@ -310,4 +310,16 @@ test("companionBootstrapPacket includes subjective persona.journal, blocks playe
     persona: { voice: "Heroic" },
   })
   assert.throws(() => companionBootstrapPacket(pc), /Never dispatch the player's character/)
+
+  // Snapshot includes spells, weaponMasteries, expertise, and active concentration so companions know their own kit
+  c.addSpell({ name: "Bless", source: "class" })
+  c.weaponMasteries = ["Longsword"]
+  c.proficiencies = ["Perception"]
+  c.expertise = ["Perception"]
+  c.concentration = "Bless"
+  const kitBoot = companionBootstrapPacket(c)
+  assert.deepEqual(kitBoot.character.spells, [{ name: "Bless", source: "class" }])
+  assert.deepEqual(kitBoot.character.weaponMasteries, ["Longsword"])
+  assert.deepEqual(kitBoot.character.expertise, ["Perception"])
+  assert.equal(kitBoot.character.concentration, "Bless")
 })

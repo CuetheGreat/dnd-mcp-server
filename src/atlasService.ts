@@ -137,7 +137,7 @@ function resolveSafeInside(rootDir: string, relativePath: string): string | null
   const resolvedRoot = path.resolve(rootDir)
   const target = path.resolve(resolvedRoot, relativePath)
   const rel = path.relative(resolvedRoot, target)
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null
   return target
 }
 
@@ -154,8 +154,9 @@ export function listAvailableMapImages(campaignName: string): string[] {
   if (!fs.existsSync(dir)) return []
   try {
     return fs
-      .readdirSync(dir)
-      .filter(f => IMAGE_EXTS.has(path.extname(f).toLowerCase()))
+      .readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && IMAGE_EXTS.has(path.extname(entry.name).toLowerCase()))
+      .map(entry => entry.name)
       .sort()
   } catch {
     return []
@@ -166,8 +167,13 @@ function resolveMapImageFile(campaignName: string, backgroundImage: string | und
   if (!backgroundImage) return null
   const dir = mapsDirForCampaign(campaignName)
   const candidate = resolveSafeInside(dir, backgroundImage)
-  if (!candidate || !fs.existsSync(candidate)) return null
+  if (!candidate) return null
   if (!IMAGE_EXTS.has(path.extname(candidate).toLowerCase())) return null
+  try {
+    if (!fs.statSync(candidate).isFile()) return null
+  } catch {
+    return null
+  }
   return candidate
 }
 
@@ -223,7 +229,17 @@ export function computeAtlasHash(requestedMapId?: string): string {
     return h.digest("hex").slice(0, 16)
   }
 
-  const campaignFile = path.join(dataDir, "campaigns", `${slugifyCampaign(activeName)}.json`)
+  let campSlug: string | null = null
+  try {
+    campSlug = slugifyCampaign(activeName)
+  } catch {
+    campSlug = null
+  }
+  if (!campSlug) {
+    h.update("|invalid:").update(activeName)
+    return h.digest("hex").slice(0, 16)
+  }
+  const campaignFile = path.join(dataDir, "campaigns", `${campSlug}.json`)
   h.update("|camp:").update(activeName).update(":").update(statToken(campaignFile))
 
   const mapsDir = mapsDirForCampaign(activeName)
@@ -251,7 +267,7 @@ function buildMapView(campaign: Campaign, map: ExplorationMap): AtlasMapView {
       .filter(n => isNpcAtLocation(n.lastSeen, candidateNames))
       .map(n => ({
         name: n.nameKnown === false ? (n.alias?.trim() || "Unnamed stranger") : n.name,
-        disposition: n.disposition,
+        disposition: /\(\s*hidden\s*\)/i.test(n.disposition) ? "unknown" : n.disposition,
       }))
     const rawChildMap = p.childMapId ? atlas.maps.find(m => m.id === p.childMapId) : undefined
     const visibleChildMap = rawChildMap && isMapVisibleToPlayer(rawChildMap, atlas) ? rawChildMap : undefined
@@ -264,7 +280,7 @@ function buildMapView(campaign: Campaign, map: ExplorationMap): AtlasMapView {
       ...(linkedLoc?.settlement
         ? {
             settlement: {
-              size: linkedLoc.settlement.size.replace("_", " "),
+              size: linkedLoc.settlement.size.replace(/_/g, " "),
               population: linkedLoc.settlement.population,
               lawStrictness: linkedLoc.settlement.lawStrictness,
               districts: linkedLoc.settlement.districts.map(d => d.name),
@@ -393,7 +409,7 @@ export function buildAtlasPayload(options: { sinceHash?: string; mapId?: string;
   let partyLocation: AtlasPayload["partyLocation"] = null
   if (atlas.partyLocation) {
     const pm = atlas.maps.find(m => m.id === atlas.partyLocation!.mapId)
-    const pp = pm?.pins.find(p => p.id === atlas.partyLocation!.pinId)
+    const pp = pm?.pins.find(p => p.id === atlas.partyLocation!.pinId && p.status !== "hidden")
     if (pm && pp) {
       partyLocation = { mapId: pm.id, mapName: pm.name, pinId: pp.id, pinName: pp.name }
     }
@@ -417,6 +433,9 @@ export function loadMapBackgroundImage(mapId?: string): MapImageResult {
   const campaign = loadCampaign()
   if (!campaign.atlas) throw new Error("No exploration maps exist in this campaign.")
   const map = findMap(campaign.atlas, mapId)
+  if (!isMapVisibleToPlayer(map, campaign.atlas)) {
+    throw new Error(`Map "${map.name}" has not been revealed yet.`)
+  }
   const imgPath = resolveMapImageFile(campaign.name, map.backgroundImage)
   if (!imgPath) {
     throw new Error(`No custom map image found for "${map.name}" (expected under campaigns/${toKebabSlug(campaign.name)}/maps/).`)
@@ -499,6 +518,7 @@ export function travelPartyTo(campaign: Campaign, input: TravelToInput): TravelT
   const travelLabel = travelMinutes > 0 ? formatTravelHours(travelHours) : "instant"
 
   let clockResult: AdvanceWorldClockResult | undefined
+  let weatherUpdatedClockView: WorldClockView | undefined
   if (campaign.worldClock && travelMinutes > 0) {
     clockResult = campaign.advanceWorldClock({
       minutes: travelMinutes,
@@ -506,6 +526,7 @@ export function travelPartyTo(campaign: Campaign, input: TravelToInput): TravelT
     })
   } else if (campaign.worldClock && input.weather !== undefined) {
     campaign.setWorldClock({ weather: input.weather })
+    weatherUpdatedClockView = worldClockView(campaign.worldClock)
   }
 
   const recommendedEncounterChecks = travelHours >= 1 ? Math.max(1, Math.round(travelHours / 4)) : 0
@@ -546,7 +567,9 @@ export function travelPartyTo(campaign: Campaign, input: TravelToInput): TravelT
           ...(clockResult.seasonChanged ? { seasonChanged: clockResult.seasonChanged } : {}),
           ...(clockResult.yearChanged ? { yearChanged: clockResult.yearChanged } : {}),
         }
-      : {}),
+      : weatherUpdatedClockView
+        ? { time: weatherUpdatedClockView }
+        : {}),
     ...(logged ? { logged } : {}),
   }
 }

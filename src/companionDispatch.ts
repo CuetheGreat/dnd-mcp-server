@@ -91,7 +91,12 @@ function snapshot(character: Character) {
     traits: character.traits, feats: character.feats, race: character.race,
     characterClass: character.characterClass, subclass: character.subclass,
     speed: character.effectiveSpeed(), proficiencyBonus: character.proficiencyBonus,
-    proficiencies: character.proficiencies, savingThrowProficiencies: character.savingThrowProficiencies,
+    proficiencies: character.proficiencies,
+    ...(character.expertise?.length ? { expertise: character.expertise } : {}),
+    savingThrowProficiencies: character.savingThrowProficiencies,
+    spells: character.spells,
+    weaponMasteries: character.weaponMasteries,
+    ...(character.concentration ? { concentration: character.concentration } : {}),
     tempHP: character.tempHP, hasInspiration: character.hasInspiration,
   })
 }
@@ -198,7 +203,7 @@ export class CompanionDispatchSession {
 
   fail(requestId: string, reason: string) {
     this.take(requestId)
-    return this.unavailable(reason)
+    return this.unavailable(reason.trim() || "Dispatch failed")
   }
 
   private unavailable(reason: string) {

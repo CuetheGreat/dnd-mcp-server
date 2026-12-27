@@ -27,7 +27,7 @@ const ARCHETYPES: VillainArchetype[] = [
   {
     archetype: "Necromancer or Death-Sworn Sovereign",
     creatureTypes: ["Undead", "Humanoid (Wizard/Cleric)"],
-    keywords: ["crypt", "bone", "grave", "corpse", "undead", "blood", "curse", "bell", "ash", "ghost", "skull"],
+    keywords: ["crypt", "bone", "grave", "corpse", "undead", "blood", "curse", "bell", "ash", "ghost", "skull", "necromancer", "lich", "vampire", "wight", "wraith"],
     lairs: [
       { label: "Sunken Catacomb & Ossuary Vault", theme: "crypt" },
       { label: "Ruined Abbey Reliquary", theme: "crypt" },
@@ -37,7 +37,7 @@ const ARCHETYPES: VillainArchetype[] = [
   {
     archetype: "Coven Hag or Blight-Weaving Fey",
     creatureTypes: ["Fey", "Monstrosity"],
-    keywords: ["fen", "swamp", "bog", "mire", "herb", "root", "spore", "fey", "mist", "bargain", "child", "well"],
+    keywords: ["fen", "swamp", "bog", "mire", "herb", "root", "spore", "fey", "mist", "bargain", "child", "well", "hag", "coven", "blight", "witch"],
     lairs: [
       { label: "Half-Submerged Hollow & Cypress Sanctum", theme: "forest" },
       { label: "Fungal Root-Cavern beneath a Sinkhole", theme: "cavern" },
@@ -47,7 +47,7 @@ const ARCHETYPES: VillainArchetype[] = [
   {
     archetype: "Syndicate Mastermind or Corrupt Magistrate",
     creatureTypes: ["Humanoid (Rogue/Noble)", "Shapechanger"],
-    keywords: ["coin", "tax", "ledger", "guild", "barge", "smuggler", "dock", "bribe", "seal", "guard", "signet", "murder"],
+    keywords: ["coin", "tax", "ledger", "guild", "barge", "smuggler", "dock", "bribe", "seal", "guard", "signet", "murder", "syndicate", "magistrate", "mastermind", "assassin", "thief", "crime"],
     lairs: [
       { label: "Fortified Cellar Warehouse & Smuggler Lock", theme: "stone" },
       { label: "Gated Estate & Private Counting-Vault", theme: "stone" },
@@ -57,7 +57,7 @@ const ARCHETYPES: VillainArchetype[] = [
   {
     archetype: "Fanatical Cult Prelate or Fiend-Bound Warlock",
     creatureTypes: ["Fiend", "Humanoid (Warlock/Cultist)"],
-    keywords: ["cult", "ritual", "altar", "rune", "infernal", "fire", "sulfur", "pact", "sacrifice", "idol", "portal"],
+    keywords: ["cult", "cultist", "ritual", "altar", "rune", "infernal", "fire", "sulfur", "pact", "sacrifice", "idol", "portal", "fiend", "warlock", "demon", "devil", "prelate"],
     lairs: [
       { label: "Hidden Subterranean Shrine beneath a Ruin", theme: "crypt" },
       { label: "Volcanic or Steam-Vented Ritual Cavern", theme: "cavern" },
@@ -67,7 +67,7 @@ const ARCHETYPES: VillainArchetype[] = [
   {
     archetype: "Warlord or Mercenary Tyrant",
     creatureTypes: ["Humanoid (Fighter/Warlord)", "Giant"],
-    keywords: ["army", "raid", "fort", "banner", "weapon", "iron", "caravan", "deserter", "toll", "horse", "siege"],
+    keywords: ["army", "raid", "fort", "banner", "weapon", "iron", "caravan", "deserter", "toll", "horse", "siege", "warlord", "mercenary", "tyrant", "bandit", "giant"],
     lairs: [
       { label: "Reclaimed Hilltop Watchtower & Palisade", theme: "stone" },
       { label: "Ravine Redoubt Blocking the Mountain Pass", theme: "forest" },
@@ -77,7 +77,7 @@ const ARCHETYPES: VillainArchetype[] = [
   {
     archetype: "Planar Manipulator or Aberrant Seer",
     creatureTypes: ["Aberration", "Construct"],
-    keywords: ["dream", "whisper", "eye", "portal", "mirror", "astral", "crystal", "star", "mind", "clockwork", "tower"],
+    keywords: ["dream", "whisper", "eye", "portal", "mirror", "astral", "crystal", "star", "mind", "clockwork", "tower", "planar", "aberration", "aberrant", "construct", "seer"],
     lairs: [
       { label: "Crystalline Resonance Cavern", theme: "cavern" },
       { label: "Warped Observatory Spire", theme: "stone" },
@@ -87,7 +87,7 @@ const ARCHETYPES: VillainArchetype[] = [
   {
     archetype: "Wyrm, Brood-Tyrant, or Apex Beast",
     creatureTypes: ["Dragon", "Monstrosity"],
-    keywords: ["claw", "hoard", "scale", "wing", "roar", "cattle", "burn", "crater", "cliff", "egg", "lair"],
+    keywords: ["claw", "hoard", "scale", "wing", "roar", "cattle", "burn", "crater", "cliff", "egg", "lair", "dragon", "wyrm", "beast", "monstrosity"],
     lairs: [
       { label: "High Gorge Aerie & Hoard Cavern", theme: "cavern" },
       { label: "Drowned Caldera & Ruined Fortress", theme: "cavern" },
@@ -205,23 +205,46 @@ export interface GeneratedVillain {
 
 /** Generates a complete emergent Villain/BBEG and Lair, optionally deduced from gathered campaign clues. */
 export function generateVillainAndLair(input: GenerateVillainInput = {}, rng: Rng = Math.random): GeneratedVillain {
-  const tier = partyTierForLevel(input.partyLevel ?? 1)
-  const clueCorpus = [...(input.clues ?? []), ...(input.archetypeHint ? [input.archetypeHint] : [])]
-    .join(" ")
-    .toLowerCase()
+  const rawLevel = input.partyLevel !== undefined && Number.isFinite(input.partyLevel) ? input.partyLevel : 1
+  const tier = partyTierForLevel(rawLevel)
+  const clueText = (input.clues ?? []).join(" ").toLowerCase()
+  const hintText = (input.archetypeHint ?? "").toLowerCase()
+  const combinedCorpus = `${clueText} ${hintText}`.trim()
+
+  const matchKeywords = (arch: VillainArchetype, text: string) =>
+    text.trim()
+      ? arch.keywords.filter(kw => new RegExp(`\\b${kw}(?:s|es)?\\b`, "i").test(text))
+      : []
 
   let chosen: VillainArchetype | undefined
   let matchedClueKeywords: string[] = []
 
-  if (clueCorpus.trim()) {
+  const pickBestArchetype = (text: string): { arch: VillainArchetype; hits: string[] } | undefined => {
+    if (!text.trim()) return undefined
     let bestScore = 0
+    let tied: { arch: VillainArchetype; hits: string[] }[] = []
     for (const arch of ARCHETYPES) {
-      const hits = arch.keywords.filter(kw => new RegExp(`\\b${kw}(?:s|es)?\\b`, "i").test(clueCorpus))
+      const hits = matchKeywords(arch, text)
       if (hits.length > bestScore) {
         bestScore = hits.length
-        chosen = arch
-        matchedClueKeywords = hits
+        tied = [{ arch, hits }]
+      } else if (hits.length > 0 && hits.length === bestScore) {
+        tied.push({ arch, hits })
       }
+    }
+    return tied.length ? uniformPick(tied, rng) : undefined
+  }
+
+  // Prefer explicit archetypeHint when provided and recognized; otherwise score combined clue + hint corpus.
+  const hintMatch = pickBestArchetype(hintText)
+  if (hintMatch) {
+    chosen = hintMatch.arch
+    matchedClueKeywords = matchKeywords(chosen, clueText)
+  } else {
+    const clueMatch = pickBestArchetype(combinedCorpus)
+    if (clueMatch) {
+      chosen = clueMatch.arch
+      matchedClueKeywords = matchKeywords(chosen, clueText)
     }
   }
 
@@ -229,11 +252,13 @@ export function generateVillainAndLair(input: GenerateVillainInput = {}, rng: Rn
   if (!chosen) chosen = uniformPick(ARCHETYPES, rng)
 
   const takenWords = new Set((input.takenNames ?? []).flatMap(n => n.toLowerCase().split(/\s+/)).filter(Boolean))
-  const freshPart = (pool: string[]) => {
-    const left = pool.filter(w => !takenWords.has(w.toLowerCase()))
-    return uniformPick(left.length ? left : pool, rng)
+  const freshPart = (pool: string[], exclude?: string) => {
+    const left = pool.filter(w => !takenWords.has(w.toLowerCase()) && (!exclude || w.toLowerCase() !== exclude.toLowerCase()))
+    const fallback = exclude ? pool.filter(w => w.toLowerCase() !== exclude.toLowerCase()) : pool
+    return uniformPick(left.length ? left : fallback.length ? fallback : pool, rng)
   }
-  const name = input.name?.trim() || `${freshPart(FIRST_NAMES)} ${freshPart(SURNAMES)}`
+  const firstName = freshPart(FIRST_NAMES)
+  const name = input.name?.trim() || `${firstName} ${freshPart(SURNAMES, firstName)}`
   const motivation = uniformPick(MOTIVATIONS, rng)
   const disposition = uniformPick(DISPOSITIONS, rng)
   const methods = uniformPick(METHODS, rng)
@@ -259,7 +284,7 @@ export function generateVillainAndLair(input: GenerateVillainInput = {}, rng: Rn
   while (existingQuests.has(questName.toLowerCase())) {
     questName = `${baseQuestName} (${suffix++})`
   }
-  const lv = Math.max(1, Math.min(20, Math.round(input.partyLevel ?? 1)))
+  const lv = Math.max(1, Math.min(20, Math.round(rawLevel)))
   const arcPreview: CampaignArc = {
     npcs: [
       {

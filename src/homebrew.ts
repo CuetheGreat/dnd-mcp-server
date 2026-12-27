@@ -352,6 +352,7 @@ const REFINE: Partial<Record<HomebrewKind, (entry: Record<string, unknown>, ctx:
     })
   },
   weapon: (w, ctx) => {
+    rejectKeys(w, ctx, ["armor_class", "base_armor"], "kind: armor")
     if (w.base_weapon === undefined) return
     if (w.damage) ctx.addIssue({ code: "custom", path: ["base_weapon"], message: "give damage or base_weapon, not both" })
     try {
@@ -436,6 +437,32 @@ const REFINE: Partial<Record<HomebrewKind, (entry: Record<string, unknown>, ctx:
         ctx.addIssue({ code: "custom", path: ["damage_roll"], message: `invalid damage dice notation "${dmgRoll}"` })
       }
     }
+    const saveAb = typeof e.saving_throw_ability === "string" ? e.saving_throw_ability.trim() : ""
+    if (saveAb && !/^(str|dex|con|int|wis|cha)$/i.test(saveAb)) {
+      try {
+        abilityKeyFromName(saveAb)
+      } catch {
+        ctx.addIssue({
+          code: "custom",
+          path: ["saving_throw_ability"],
+          message: `"${saveAb}" is not a valid ability name (use e.g. "dexterity" or "dex")`,
+        })
+      }
+    }
+    const castingOptions = (e.casting_options as Array<{ type: string; damage_roll: string | null }> | undefined) ?? []
+    castingOptions.forEach((opt, i) => {
+      const optRoll = typeof opt.damage_roll === "string" ? opt.damage_roll.trim() : ""
+      if (!optRoll) return
+      try {
+        parseDamageNotation(optRoll)
+      } catch {
+        ctx.addIssue({
+          code: "custom",
+          path: ["casting_options", i, "damage_roll"],
+          message: `invalid damage dice notation "${optRoll}"`,
+        })
+      }
+    })
     const classes = listClasses2024().map(c => c.toLowerCase())
     const listed = (e.classes as Array<{ name: string }> | undefined) ?? []
     listed.forEach((c, i) => {

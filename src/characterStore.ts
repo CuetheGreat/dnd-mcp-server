@@ -30,7 +30,13 @@ export function load(name: string): Character {
 }
 
 export function exists(name: string): boolean {
-  const filePath = path.join(charactersDir, `${slugify(name)}.json`)
+  let slug: string
+  try {
+    slug = slugify(name)
+  } catch {
+    return false
+  }
+  const filePath = path.join(charactersDir, `${slug}.json`)
   return fs.existsSync(filePath)
 }
 

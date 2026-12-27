@@ -22,26 +22,43 @@ type HomebrewEntry = { name: string; homebrew?: boolean; equipment_category?: { 
 
 function readDynamicDir<T = HomebrewEntry>(baseDir: string, category: string, label: string): T[] {
   const dir = path.join(baseDir, category)
-  if (!fs.existsSync(dir)) return []
+  const dirPrefix = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`
+  if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+    for (const key of homebrewFiles.keys()) {
+      if (key.startsWith(dirPrefix)) homebrewFiles.delete(key)
+    }
+    return []
+  }
   const items: T[] = []
+  const present = new Set<string>()
   for (const file of fs.readdirSync(dir).filter(f => f.endsWith(".json"))) {
     const full = path.join(dir, file)
     const stat = fs.statSync(full, { throwIfNoEntry: false })
-    if (!stat) continue // another session removed it after the listing
+    if (!stat || !stat.isFile()) continue // another session removed it or it's a .json-named directory
+    present.add(full)
     let cached = homebrewFiles.get(full)
-    // Saves rename a new file into place (a new inode), so any change, from any session, misses the cache.
-    if (!cached || cached.ino !== stat.ino || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+    // Saves rename a new file into place (a new inode/ctime/mtime), so any change, from any session, misses the cache.
+    if (
+      !cached ||
+      cached.ino !== stat.ino ||
+      cached.mtimeMs !== stat.mtimeMs ||
+      cached.ctimeMs !== stat.ctimeMs ||
+      cached.size !== stat.size
+    ) {
       try {
-        cached = { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, entry: readNamedJson(full) }
+        cached = { ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, entry: readNamedJson(full) }
       } catch (err) {
         // One hand-edited or sync-damaged file must not break every lookup and list in the category.
-        cached = { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size }
+        cached = { ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size }
         console.error(`Skipping ${label} file: ${err instanceof Error ? err.message : String(err)}`)
       }
       homebrewFiles.set(full, cached)
     }
     // A copy, so a caller changing what it got can't change the cache.
     if (cached.entry) items.push(structuredClone(cached.entry) as T)
+  }
+  for (const key of homebrewFiles.keys()) {
+    if (key.startsWith(dirPrefix) && !present.has(key)) homebrewFiles.delete(key)
   }
   return items
 }
@@ -57,7 +74,7 @@ export function readOverrides<T = HomebrewEntry>(category: string): T[] {
 }
 
 /** Parsed homebrew files by path: item lookups read a whole folder (hundreds of files) each time, so only changed files are parsed again. */
-const homebrewFiles = new Map<string, { ino: number; mtimeMs: number; size: number; entry?: unknown }>()
+const homebrewFiles = new Map<string, { ino: number; mtimeMs: number; ctimeMs: number; size: number; entry?: unknown }>()
 
 /** Carries the homebrew mark through a list helper's projection, so srd_list shows which entries are homebrew. */
 export const homebrewMark = (entry: { homebrew?: boolean }) => (entry.homebrew ? { homebrew: true as const } : {})
@@ -83,6 +100,7 @@ const nameIndex = new Map<string, Map<string, string>>()
 /** The SRD file in `categoryDir` whose file name or entry name slugs to `name`, if any. Shared with homebrew.ts's SRD-name check. */
 export function srdFileFor(categoryDir: string, name: string): string | undefined {
   const slug = srdSlugify(name)
+  if (!slug) return undefined
   const direct = path.join(categoryDir, `${slug}.json`)
   if (fs.existsSync(direct)) return direct
   if (!fs.existsSync(categoryDir)) return undefined
@@ -111,6 +129,7 @@ export function findResourceIn(
   homebrew?: { category: string; keep?: (entry: HomebrewEntry) => boolean },
 ): unknown {
   const slug = srdSlugify(name)
+  if (!slug) throw new Error(`${notFoundLabel} "${name}" not found`)
   const filePath = srdFileFor(path.join(dir, category), name)
   if (filePath) {
     return readJson(filePath)
@@ -211,7 +230,11 @@ export function equipmentCostInGold(equipment: unknown): number {
   if (!cost) {
     throw new Error("Equipment entry has no cost field")
   }
-  const centicopperPerUnit = CP_PER_UNIT[cost.unit]
+  if (!Number.isFinite(cost.quantity) || cost.quantity < 0) {
+    throw new Error(`Equipment cost quantity must be a non-negative finite number, got ${cost.quantity}`)
+  }
+  const unit = typeof cost.unit === "string" ? cost.unit.trim().toLowerCase() : ""
+  const centicopperPerUnit = CP_PER_UNIT[unit]
   if (centicopperPerUnit === undefined) {
     throw new Error(`Unrecognized currency unit "${cost.unit}"`)
   }
@@ -301,6 +324,9 @@ export const UNPRICED_SALE_LIMIT_GP = 500
  * with no known value it's required and capped.
  */
 export function salePrice(itemName: string, requested?: number): number {
+  if (requested !== undefined && (!Number.isFinite(requested) || requested < 0)) {
+    throw new Error(`Sale price for "${itemName}" must be a non-negative finite number, got ${requested}.`)
+  }
   const value = itemValueInGold(itemName)
   if (value === undefined) {
     if (requested === undefined) throw new Error(`No catalog price for "${itemName}" -- pass "price" (at most ${UNPRICED_SALE_LIMIT_GP} gp).`)
@@ -320,7 +346,7 @@ export const MAX_COMBATANT_XP = 155_000
 /** Vendor prices: never free, and from the item's sale price (so nothing sells back for more) to triple the catalog value. */
 export function validateShopStock(stock: Array<{ itemName: string; price: number }>): void {
   for (const { itemName, price } of stock) {
-    if (!(price > 0)) throw new Error(`"${itemName}" needs a price above 0 gp, got ${price}.`)
+    if (!Number.isFinite(price) || !(price > 0)) throw new Error(`"${itemName}" needs a price above 0 gp, got ${price}.`)
     const value = itemValueInGold(itemName)
     if (value === undefined) continue
     const floor = salePrice(itemName)
@@ -347,7 +373,7 @@ let srdMagicItems: { name: string; rarity: string }[] | undefined
 export function listMagicItems(): { name: string; rarity: string; homebrew?: true }[] {
   // The SRD files never change at runtime, so they're read once; homebrew is re-read (readHomebrew caches by file).
   srdMagicItems ??= nameAndRarity(readCategory<RarityEntry>(srdDir, "magic-items"))
-  return [...srdMagicItems, ...nameAndRarity(readHomebrew<RarityEntry>("magic-items"))].sort(byName)
+  return [...srdMagicItems.map(i => ({ ...i })), ...nameAndRarity(readHomebrew<RarityEntry>("magic-items"))].sort(byName)
 }
 
 /** 237 entries -- same cached-SRD + live-homebrew approach as listMagicItems, for loot.ts and settlements.ts. */
@@ -355,7 +381,7 @@ let srdEquipment: { name: string }[] | undefined
 export function listEquipment(): { name: string; homebrew?: true }[] {
   srdEquipment ??= readCategory<{ name: string }>(srdDir, "equipment").map(d => ({ name: d.name }))
   return [
-    ...srdEquipment,
+    ...srdEquipment.map(i => ({ ...i })),
     ...readHomebrew<{ name: string; homebrew?: boolean }>("equipment").map(d => ({ name: d.name, ...homebrewMark(d) })),
   ].sort(byName)
 }
@@ -481,10 +507,10 @@ export function monsterStatBlock(raw: unknown): MonsterStatBlock {
   return {
     name: m.name,
     type: `${m.size} ${m.type}, ${m.alignment}`,
-    ac: m.armor_class[0]?.value ?? 10,
+    ac: m.armor_class?.[0]?.value ?? 10,
     hp: m.hit_points,
     hitDice: m.hit_dice,
-    speed: Object.entries(m.speed).map(([mode, value]) => `${mode} ${value}`).join(", "),
+    speed: Object.entries(m.speed ?? {}).map(([mode, value]) => `${mode} ${value}`).join(", "),
     abilities: { str: m.strength, dex: m.dexterity, con: m.constitution, int: m.intelligence, wis: m.wisdom, cha: m.charisma },
     saves: Object.fromEntries(
       (m.proficiencies ?? [])
@@ -493,12 +519,12 @@ export function monsterStatBlock(raw: unknown): MonsterStatBlock {
     ),
     cr: m.challenge_rating,
     xp: m.xp,
-    vulnerabilities: m.damage_vulnerabilities,
-    resistances: m.damage_resistances,
-    immunities: m.damage_immunities,
-    conditionImmunities: m.condition_immunities.map(c => c.name),
-    senses: Object.entries(m.senses).map(([sense, value]) => `${sense.replace(/_/g, " ")} ${value}`).join(", "),
-    languages: m.languages,
+    vulnerabilities: m.damage_vulnerabilities ?? [],
+    resistances: m.damage_resistances ?? [],
+    immunities: m.damage_immunities ?? [],
+    conditionImmunities: (m.condition_immunities ?? []).map(c => c.name),
+    senses: Object.entries(m.senses ?? {}).map(([sense, value]) => `${sense.replace(/_/g, " ")} ${value}`).join(", "),
+    languages: m.languages ?? "",
     actions: (m.actions ?? []).map(a => ({
       name: a.name,
       desc: a.desc,

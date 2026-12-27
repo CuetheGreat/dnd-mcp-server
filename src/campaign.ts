@@ -263,7 +263,20 @@ export class Campaign {
     this.name = options.name
     this.currentSummary = options.currentSummary ?? ""
     // Saves from before Quest.kind: a progress track is a MacGuffin's, a named villain drives a villain's quest.
-    this.quests = (options.quests ?? []).map(q => (q.kind || !(q.progress || q.villain) ? q : { ...q, kind: q.progress ? "mcguffin" : "villain" }))
+    this.quests = (options.quests ?? []).map(q => {
+      let next = q.kind || !(q.progress || q.villain) ? q : { ...q, kind: q.progress ? ("mcguffin" as const) : ("villain" as const) }
+      if (next.escalationStage !== undefined) {
+        const count = next.escalationStages?.length ?? 0
+        if (count === 0 || !Number.isFinite(next.escalationStage)) {
+          const { escalationStage: _drop, ...rest } = next
+          next = rest
+        } else {
+          const clamped = Math.min(count, Math.max(1, Math.round(next.escalationStage)))
+          if (clamped !== next.escalationStage) next = { ...next, escalationStage: clamped }
+        }
+      }
+      return next
+    })
     this.npcs = options.npcs ?? []
     this.locations = (options.locations ?? []).map(l => {
       const settlement = normalizeSettlementProfile(l.settlement)
@@ -276,11 +289,11 @@ export class Campaign {
     this.log = options.log ?? []
     this.partyMembers = options.partyMembers ?? []
     this.stakes = options.stakes
-    this.linesAndVeils = options.linesAndVeils
+    this.linesAndVeils = normalizeLinesAndVeils(options.linesAndVeils)
     this.lastSessionRecap = options.lastSessionRecap
     this.secrets = options.secrets ?? []
     // Clamp rather than throw, so a hand-edited save still loads.
-    this.chaos = options.chaos === undefined ? undefined : Math.min(9, Math.max(1, Math.round(options.chaos)))
+    this.chaos = typeof options.chaos === "number" && Number.isFinite(options.chaos) ? Math.min(9, Math.max(1, Math.round(options.chaos))) : undefined
     this.encounterClock = normalizeClock(options.encounterClock)
     this.tone = options.tone ?? toneFromPremise(this.log)
     if (options.wanderers !== undefined) this.wanderers = wandererList(options.wanderers)
@@ -306,6 +319,12 @@ export class Campaign {
   upsertFaction(name: string, options: { delta?: number; renown?: number; notes?: string } = {}): FactionStanding {
     const clean = name.trim()
     if (!clean) throw new Error("Faction name can't be empty.")
+    if (options.renown !== undefined && !Number.isFinite(options.renown)) {
+      throw new Error(`Faction renown must be a finite number, got ${options.renown}.`)
+    }
+    if (options.delta !== undefined && !Number.isFinite(options.delta)) {
+      throw new Error(`Faction renown delta must be a finite number, got ${options.delta}.`)
+    }
     const idx = indexNamed(this.factions, clean)
     const existing = idx >= 0 ? this.factions[idx] : undefined
     const nextRenown =
@@ -331,10 +350,18 @@ export class Campaign {
   awardClue(text: string, quest?: string, points = 1): DiscoveredClue {
     const clean = text.trim()
     if (!clean) throw new Error("Clue text can't be empty.")
+    if (!Number.isFinite(points) || points < 0) {
+      throw new Error(`Clue points must be a non-negative finite number, got ${points}.`)
+    }
     const delta = Math.max(0, Math.round(points))
     this.cluePoints += delta
+    let maxNum = this.discoveredClues.length
+    for (const c of this.discoveredClues) {
+      const m = /^clue_(\d+)$/.exec(c.id)
+      if (m) maxNum = Math.max(maxNum, Number(m[1]))
+    }
     const clue: DiscoveredClue = {
-      id: `clue_${this.discoveredClues.length + 1}`,
+      id: `clue_${maxNum + 1}`,
       text: clean,
       ...(quest?.trim() ? { quest: quest.trim() } : {}),
       addedAt: new Date().toISOString(),
@@ -345,6 +372,9 @@ export class Campaign {
 
   /** Spends Clue Points (throws if insufficient). */
   spendCluePoints(cost: number): number {
+    if (!Number.isFinite(cost) || cost < 1) {
+      throw new Error(`Clue point cost must be a finite number >= 1, got ${cost}.`)
+    }
     const spend = Math.max(1, Math.round(cost))
     if (this.cluePoints < spend) {
       throw new Error(`Not enough Clue Points: need ${spend}, have ${this.cluePoints}.`)
@@ -362,7 +392,8 @@ export class Campaign {
   /** Spends one charge (removing when 0) or removes a tracked Boon/Bane by id or name. */
   clearOrSpendEffect(idOrName: string, spendCharge = false): { removed: boolean; effect: CampaignEffect } {
     const key = idOrName.trim().toLowerCase()
-    const idx = this.activeEffects.findIndex(e => e.id.toLowerCase() === key || e.name.toLowerCase() === key)
+    let idx = this.activeEffects.findIndex(e => e.id.toLowerCase() === key)
+    if (idx === -1) idx = this.activeEffects.findIndex(e => e.name.toLowerCase() === key)
     if (idx === -1) {
       throw new Error(`Active Boon/Bane "${idOrName}" not found.`)
     }
@@ -392,7 +423,7 @@ export class Campaign {
 
   /** Updates opt-in solo / small-party house rules (omitted keys keep their value; pass all false/0 to clear). */
   setSoloRules(updates: SoloRules): void {
-    const merged: SoloRules = { ...(this.soloRules ?? {}), ...updates }
+    const merged: SoloRules = { ...(this.soloRules ?? {}), ...definedOnly(updates) }
     this.soloRules = normalizeSoloRules(merged)
   }
 
@@ -426,9 +457,10 @@ export class Campaign {
 
   /** Adds a new threat mid-campaign; an NPC or location already in the record is kept as it is. */
   addArc(arc: CampaignArc): void {
-    for (const npc of arc.npcs) if (!this.npcs.some(n => n.name === npc.name)) this.npcs.push(npc)
-    for (const location of arc.locations) if (!this.locations.some(l => l.name === location.name)) this.locations.push(location)
+    // Add the quest first so a duplicate quest name throws before mutating NPCs, locations, or secrets.
     this.addQuest(arc.quest)
+    for (const npc of arc.npcs) if (indexNamed(this.npcs, npc.name) === -1) this.npcs.push(npc)
+    for (const location of arc.locations) if (indexNamed(this.locations, location.name) === -1) this.locations.push(location)
     for (const text of arc.secrets) this.addSecret(text)
   }
 
@@ -511,7 +543,9 @@ export class Campaign {
   }
 
   addSecret(text: string): Secret {
-    const secret = { text, revealed: false }
+    const clean = text.trim()
+    if (!clean) throw new Error("Secret text can't be empty.")
+    const secret = { text: clean, revealed: false }
     this.secrets.push(secret)
     return secret
   }
@@ -519,9 +553,13 @@ export class Campaign {
   /** Marks the unrevealed secret best matching `text` as revealed. */
   revealSecret(text: string): Secret {
     const hidden = this.secrets.filter(s => !s.revealed)
+    const trimmed = text.trim()
+    if (!trimmed) {
+      throw new Error(`No unrevealed secret matches "${text}". Unrevealed: ${hidden.map(s => `"${s.text}"`).join(", ") || "none"}.`)
+    }
     const exact = hidden.find(s => s.text === text)
     // fuzzyMatch would pick the shortest of several containing secrets; a reveal has no undo, so ask instead.
-    const containing = hidden.filter(s => s.text.toLowerCase().includes(text.trim().toLowerCase()))
+    const containing = hidden.filter(s => s.text.toLowerCase().includes(trimmed.toLowerCase()))
     if (!exact && containing.length > 1) {
       throw new Error(`"${text}" matches ${containing.length} unrevealed secrets: ${containing.map(s => `"${s.text}"`).join(", ")}. Give more of the text.`)
     }
@@ -586,7 +624,12 @@ export class Campaign {
     }
     if (merged.escalationStage !== undefined) {
       const stageCount = merged.escalationStages?.length ?? 0
-      if (stageCount === 0 || merged.escalationStage < 1 || merged.escalationStage > stageCount) {
+      if (
+        stageCount === 0 ||
+        !Number.isInteger(merged.escalationStage) ||
+        merged.escalationStage < 1 ||
+        merged.escalationStage > stageCount
+      ) {
         throw new Error(
           `escalationStage ${merged.escalationStage} is out of range for "${name}"'s ${stageCount} escalation stages.`,
         )
@@ -657,7 +700,13 @@ export class Campaign {
     }
     const defined = Object.fromEntries(
       Object.entries(updates).filter(([, value]) => value !== undefined),
-    )
+    ) as Partial<Omit<Location, "name">>
+    if (defined.wanderers !== undefined) defined.wanderers = wandererList(defined.wanderers)
+    if (defined.settlement !== undefined) {
+      const normSettlement = normalizeSettlementProfile(defined.settlement)
+      if (normSettlement) defined.settlement = normSettlement
+      else delete defined.settlement
+    }
     Object.assign(location, defined)
     return location
   }
@@ -670,6 +719,7 @@ export class Campaign {
     name: string,
     fields: { status?: Quest["status"]; notes?: string; escalationStages?: string[]; escalationStage?: number; milestone?: boolean },
   ): { created: boolean; quest: Quest } {
+    if (!name.trim()) throw new Error("Quest name can't be empty.")
     const { milestone, escalationStages, ...updates } = fields
     const existing = this.quests[indexNamed(this.quests, name)]
     if (existing) {
@@ -699,6 +749,7 @@ export class Campaign {
 
   /** upsert_npc: updates the NPC named `name` (defined fields only), or creates it when absent, which needs description and disposition. */
   upsertNPC(name: string, fields: Partial<Omit<NPC, "name">>): { created: boolean; npc: NPC } {
+    if (!name.trim()) throw new Error("NPC name can't be empty.")
     const existing = this.npcs[indexNamed(this.npcs, name)]
     if (existing) return { created: false, npc: this.updateNPC(existing.name, fields) }
     if (fields.description === undefined || fields.disposition === undefined) {
@@ -711,10 +762,18 @@ export class Campaign {
 
   /** upsert_location: updates the location named `name` (defined fields only), or creates it when absent, which needs a description. */
   upsertLocation(name: string, fields: Partial<Omit<Location, "name">>): { created: boolean; location: Location } {
+    if (!name.trim()) throw new Error("Location name can't be empty.")
     const existing = this.locations[indexNamed(this.locations, name)]
     if (existing) return { created: false, location: this.updateLocation(existing.name, fields) }
     if (fields.description === undefined) throw missing("Location", name, this.locations.map(l => l.name), "a description")
-    const location = { name, ...definedOnly(fields) } as Location
+    const defined = definedOnly(fields)
+    if (defined.wanderers !== undefined) defined.wanderers = wandererList(defined.wanderers)
+    if (defined.settlement !== undefined) {
+      const normSettlement = normalizeSettlementProfile(defined.settlement)
+      if (normSettlement) defined.settlement = normSettlement
+      else delete defined.settlement
+    }
+    const location = { name, ...defined } as Location
     this.addLocation(location)
     return { created: true, location }
   }
@@ -735,6 +794,9 @@ export class Campaign {
   trimLog(keepLastN: number): { removed: number; remaining: number } {
     if (keepLastN < 0) {
       throw new Error(`keepLastN can't be negative, got ${keepLastN}.`)
+    }
+    if (!Number.isInteger(keepLastN)) {
+      throw new Error(`keepLastN must be a whole number, got ${keepLastN}.`)
     }
     const removed = Math.max(0, this.log.length - keepLastN)
     // slice(-0) is slice(0) (the whole array) in JS, not [] -- keepLastN: 0 needs its own case.
@@ -826,6 +888,21 @@ export const DEFAULT_MCGUFFIN_CHANCE = 0.5
 /** Prefix of party.ts's awardXP log entries, counted by close_session. */
 export const XP_AWARD_PREFIX = "XP award ("
 
+/** Cleans a saved LinesAndVeils object so hand-edited/partial saves never miss lines/veils arrays. */
+function normalizeLinesAndVeils(raw: LinesAndVeils | undefined): LinesAndVeils | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const strArr = (xs: unknown): string[] =>
+    Array.isArray(xs) ? xs.filter((x): x is string => typeof x === "string") : []
+  const lineTopics = strArr(raw.lineTopics)
+  const veilTopics = strArr(raw.veilTopics)
+  return {
+    lines: strArr(raw.lines),
+    veils: strArr(raw.veils),
+    ...(lineTopics.length ? { lineTopics } : {}),
+    ...(veilTopics.length ? { veilTopics } : {}),
+  }
+}
+
 /** Cleans optional SoloRules, returning undefined when every house rule is off. */
 function normalizeSoloRules(raw: SoloRules | undefined): SoloRules | undefined {
   if (!raw || typeof raw !== "object") return undefined
@@ -849,7 +926,7 @@ function mergeNotesMap(existing: Record<string, string> | undefined, updates: Re
   const result: Record<string, string> = existing ? { ...existing } : {}
   for (const [rawKey, rawVal] of Object.entries(updates)) {
     const key = rawKey.trim()
-    if (!key) continue
+    if (!key || typeof rawVal !== "string") continue
     const matchKey = Object.keys(result).find(k => k.toLowerCase() === key.toLowerCase())
     const val = rawVal.trim()
     if (!val) {
@@ -1016,7 +1093,10 @@ export function campaignBrief<R>(campaign: Campaign, partyRoster: R[], recentLog
     unrevealedSecrets: campaign.secrets.filter(s => !s.revealed).map(s => s.text.replace(/ Clues: .*$/s, "")),
     partyRoster,
     // Rulings are an audit trail, not story: keep them out of the session brief.
-    recentLog: campaign.log.filter(e => !e.text.startsWith(RULING_PREFIX)).slice(-recentLogCount),
+    recentLog: (() => {
+      const count = Number.isFinite(recentLogCount) ? Math.max(0, Math.round(recentLogCount)) : 5
+      return count === 0 ? [] : campaign.log.filter(e => !e.text.startsWith(RULING_PREFIX)).slice(-count)
+    })(),
     logTotalCount: campaign.log.length,
   }
 }

@@ -245,7 +245,20 @@ export function tokenInAoe(
   aoe: AoeTemplate,
   gridScale = 5,
 ): boolean {
-  if (!(gridScale > 0) || !(aoe.sizeFt > 0)) return false
+  if (
+    !Number.isFinite(gridScale) ||
+    !(gridScale > 0) ||
+    !Number.isFinite(aoe.sizeFt) ||
+    !(aoe.sizeFt > 0) ||
+    !Number.isFinite(aoe.x) ||
+    !Number.isFinite(aoe.y) ||
+    !Number.isFinite(aoe.angleDeg)
+  ) {
+    return false
+  }
+  if (aoe.shape === "line" && aoe.widthFt !== undefined && (!Number.isFinite(aoe.widthFt) || !(aoe.widthFt > 0))) {
+    return false
+  }
   const size = normalizeTokenSize(sizeCategory)
   const center = tokenCenter(pos, size)
   const half = tokenFootprintCells(size) / 2
@@ -389,8 +402,8 @@ export function computeVisibleCells(
         originCells.add(key)
       }
     }
-    const radius = Math.max(1, origin.radiusCells)
-    const maxDist = radius + 0.5
+    const radius = Number.isFinite(origin.radiusCells) ? Math.max(1, origin.radiusCells) : 6
+    const maxDist = radius + span / 2
     const from: Point = { x: origin.position.x + span / 2, y: origin.position.y + span / 2 }
     const minX = Math.max(0, Math.floor(from.x - maxDist))
     const maxX = Math.min(w - 1, Math.ceil(from.x + maxDist))
@@ -402,11 +415,23 @@ export function computeVisibleCells(
         const to: Point = { x: tx + 0.5, y: ty + 0.5 }
         if (Math.hypot(to.x - from.x, to.y - from.y) > maxDist) continue
         const ray = rayGridCells(from, to)
+        let prev: GridPosition | undefined
         for (const step of ray) {
           if (step.x < 0 || step.x >= w || step.y < 0 || step.y >= h) break
+          // Seal diagonal wall pinches: if a diagonal step crosses between two touching walls, do not leak past them.
+          if (prev && step.x !== prev.x && step.y !== prev.y) {
+            const c1Blocked = blocked[prev.y * w + step.x] === 1
+            const c2Blocked = blocked[step.y * w + prev.x] === 1
+            if (c1Blocked && c2Blocked) {
+              visible.add(`${step.x},${prev.y}`)
+              visible.add(`${prev.x},${step.y}`)
+              break
+            }
+          }
           const key = `${step.x},${step.y}`
           visible.add(key)
           if (!originCells.has(key) && blocked[step.y * w + step.x] === 1) break
+          prev = step
         }
       }
     }
@@ -433,6 +458,9 @@ export function occupiedCells(pos: GridPosition, sizeCategory?: string): GridPos
  * Samples at 0.1-cell steps so thin corner crossings and wall cells are never skipped.
  */
 export function rayGridCells(from: Point, to: Point): GridPosition[] {
+  if (!Number.isFinite(from.x) || !Number.isFinite(from.y) || !Number.isFinite(to.x) || !Number.isFinite(to.y)) {
+    return []
+  }
   const dx = to.x - from.x
   const dy = to.y - from.y
   const dist = Math.hypot(dx, dy)
@@ -471,6 +499,21 @@ export interface GridSurface {
   cells: readonly number[]
 }
 
+function cellSolidBlocker(
+  grid: GridSurface,
+  objects: readonly MapObject[],
+  x: number,
+  y: number,
+  excluded: ReadonlySet<string>,
+): string | undefined {
+  if (excluded.has(`${x},${y}`)) return undefined
+  if (y < 0 || y >= grid.h || x < 0 || x >= grid.w) return "map boundary"
+  const blocker = objectsAtCell(objects, x, y).find(o => o.kind === "wall" || o.kind === "door")
+  if (blocker) return blocker.label || blocker.kind
+  if ((grid.cells[y * grid.w + x] ?? 0) === 0) return "wall"
+  return undefined
+}
+
 function evaluateSingleRay(
   grid: GridSurface,
   objects: readonly MapObject[],
@@ -485,8 +528,17 @@ function evaluateSingleRay(
   let obstacleHits = 0
   let creatureHit: string | undefined
   const reasons = new Set<string>()
+  let prev: GridPosition | undefined
 
   for (const c of cells) {
+    if (prev && c.x !== prev.x && c.y !== prev.y) {
+      const b1 = cellSolidBlocker(grid, objects, c.x, prev.y, excluded)
+      const b2 = cellSolidBlocker(grid, objects, prev.x, c.y, excluded)
+      if (b1 && b2) {
+        return { blocked: true, cover: "total", reasons: [b1] }
+      }
+    }
+    prev = c
     const key = `${c.x},${c.y}`
     if (excluded.has(key)) continue
     if (c.y < 0 || c.y >= height || c.x < 0 || c.x >= width) {
@@ -567,27 +619,35 @@ export function lineOfSightAndCover(
   const centerResult = evaluateSingleRay(grid, objects, from, to, excluded, interveningCells)
   if (!centerResult.blocked) return centerResult
 
-  // 5e DMG corner-peeking: if center ray hits a wall corner, check inset corners of the origin square
-  if (!options.fromPos) return centerResult
-  const span = tokenOccupiedSpan(normalizeTokenSize(options.fromSize))
+  // 5e DMG corner-peeking: if center ray hits a wall corner, check inset corners of the origin
+  // square against the target center (and target corners for multi-cell / partially exposed targets).
   const inset = 0.12
-  const corners: Point[] = [
-    { x: options.fromPos.x + inset, y: options.fromPos.y + inset },
-    { x: options.fromPos.x + span - inset, y: options.fromPos.y + inset },
-    { x: options.fromPos.x + inset, y: options.fromPos.y + span - inset },
-    { x: options.fromPos.x + span - inset, y: options.fromPos.y + span - inset },
-  ]
+  const insetCorners = (pos: GridPosition, size?: string): Point[] => {
+    const sp = tokenOccupiedSpan(normalizeTokenSize(size))
+    return [
+      { x: pos.x + inset, y: pos.y + inset },
+      { x: pos.x + sp - inset, y: pos.y + inset },
+      { x: pos.x + inset, y: pos.y + sp - inset },
+      { x: pos.x + sp - inset, y: pos.y + sp - inset },
+    ]
+  }
+  const fromPoints: Point[] = options.fromPos ? insetCorners(options.fromPos, options.fromSize) : [from]
+  const toPoints: Point[] = options.toPos ? [to, ...insetCorners(options.toPos, options.toSize)] : [to]
+  if (!options.fromPos && !options.toPos) return centerResult
+
   let best: LosCoverResult = centerResult
-  for (const corner of corners) {
-    const res = evaluateSingleRay(grid, objects, corner, to, excluded, interveningCells)
-    if (!res.blocked) {
-      // Peeking around a wall corner grants the target at least Half Cover
-      const upgraded: LosCoverResult =
-        COVER_RANK[res.cover] < COVER_RANK.half
-          ? { blocked: false, cover: "half", reasons: [...new Set([...res.reasons, "wall corner"])] }
-          : res
-      if (best.blocked || COVER_RANK[upgraded.cover] < COVER_RANK[best.cover]) {
-        best = upgraded
+  for (const originPt of fromPoints) {
+    for (const targetPt of toPoints) {
+      const res = evaluateSingleRay(grid, objects, originPt, targetPt, excluded, interveningCells)
+      if (!res.blocked) {
+        // Peeking around a wall corner grants the target at least Half Cover
+        const upgraded: LosCoverResult =
+          COVER_RANK[res.cover] < COVER_RANK.half
+            ? { blocked: false, cover: "half", reasons: [...new Set([...res.reasons, "wall corner"])] }
+            : res
+        if (best.blocked || COVER_RANK[upgraded.cover] < COVER_RANK[best.cover]) {
+          best = upgraded
+        }
       }
     }
   }
@@ -596,7 +656,7 @@ export function lineOfSightAndCover(
 
 /**
  * Computes movement cost in feet from `from` to `to`, adding +1 cell (2x cost) for every
- * entered cell overlapping a `difficult_terrain` or `water` map object (5e Difficult Terrain rule).
+ * step where the mover's footprint enters a `difficult_terrain` or `water` map object (5e Difficult Terrain rule).
  */
 export function pathMovementCostFt(
   objects: readonly MapObject[],
@@ -604,9 +664,13 @@ export function pathMovementCostFt(
   to: GridPosition,
   gridScale = 5,
   rule: DistanceRule = "5e",
+  sizeCategory?: string,
 ): { baseFt: number; effectiveFt: number; difficultCells: number } {
+  if (!Number.isFinite(from.x) || !Number.isFinite(from.y) || !Number.isFinite(to.x) || !Number.isFinite(to.y)) {
+    return { baseFt: 0, effectiveFt: 0, difficultCells: 0 }
+  }
   const baseFt = moveDistanceFeet(from, to, gridScale, rule)
-  if (baseFt === 0) return { baseFt: 0, effectiveFt: 0, difficultCells: 0 }
+  if (!Number.isFinite(baseFt) || baseFt === 0) return { baseFt: 0, effectiveFt: 0, difficultCells: 0 }
   const difficultObjs = objects.filter(o => o.kind === "difficult_terrain" || o.kind === "water")
   if (difficultObjs.length === 0) return { baseFt, effectiveFt: baseFt, difficultCells: 0 }
 
@@ -617,7 +681,8 @@ export function pathMovementCostFt(
   for (let s = 0; s < maxSteps; s++) {
     cx += Math.sign(to.x - cx)
     cy += Math.sign(to.y - cy)
-    if (objectsAtCell(difficultObjs, cx, cy).length > 0) difficultCells++
+    const footprint = occupiedCells({ x: cx, y: cy }, sizeCategory)
+    if (footprint.some(cell => objectsAtCell(difficultObjs, cell.x, cell.y).length > 0)) difficultCells++
   }
   const effectiveFt = Math.round((baseFt + difficultCells * gridScale) * 10) / 10
   return { baseFt, effectiveFt, difficultCells }
@@ -626,8 +691,8 @@ export function pathMovementCostFt(
 const INCAPACITATING_CONDITIONS = new Set(["incapacitated", "paralyzed", "stunned", "unconscious", "petrified"])
 
 /**
- * Returns names of living, non-incapacitated hostile combatants with an available Reaction
- * whose 5 ft melee reach `mover` started inside and exited (5e Opportunity Attack trigger).
+ * Returns names of living, seeing, non-incapacitated hostile combatants with an available Reaction
+ * whose melee reach `mover` started inside and exited (5e Opportunity Attack trigger).
  */
 export function opportunityAttackThreats<
   T extends {
@@ -637,7 +702,7 @@ export function opportunityAttackThreats<
     isDead?: boolean
     position?: GridPosition
     sizeCategory?: string
-    conditions?: readonly { name: string }[]
+    conditions?: readonly { name: string; level?: number }[]
     turnState?: { reactionUsed?: boolean }
   },
 >(
@@ -646,23 +711,37 @@ export function opportunityAttackThreats<
   afterPos: GridPosition,
   combatants: readonly T[],
   gridScale = 5,
+  options?: { reachByName?: ReadonlyMap<string, number>; isHostile?: (mover: T, other: T) => boolean },
 ): string[] {
-  if (!mover.team) return []
-  const moverConds = (mover.conditions ?? []).map(c => c.name.toLowerCase())
-  if (moverConds.some(c => c === "disengage" || c === "disengaging")) return []
+  const isDead = (c: T): boolean =>
+    Boolean(c.isDead) ||
+    (c.conditions?.some(cond => cond.name.trim().toLowerCase() === "exhaustion" && (cond.level ?? 0) >= 6) ?? false)
+  const moverTeam = mover.team?.trim().toLowerCase()
+  if ((!moverTeam && !options?.isHostile) || isDead(mover) || mover.hp <= 0) return []
+  const moverConds = (mover.conditions ?? []).map(c => c.name.trim().toLowerCase())
+  // 5e: Disengage avoids OAs; Invisible movers cannot be seen, so enemies cannot take OAs against them.
+  if (moverConds.some(c => c === "disengage" || c === "disengaging" || c === "invisible")) return []
 
   const threats: string[] = []
   for (const other of combatants) {
     if (other.name === mover.name || !other.position) continue
-    if (!other.team || other.team === mover.team) continue
-    if (other.isDead || other.hp <= 0) continue
+    const hostile = options?.isHostile
+      ? options.isHostile(mover, other)
+      : (() => {
+          const otherTeam = other.team?.trim().toLowerCase()
+          return Boolean(moverTeam && otherTeam && otherTeam !== moverTeam)
+        })()
+    if (!hostile) continue
+    if (isDead(other) || other.hp <= 0) continue
     if (other.turnState?.reactionUsed) continue
-    const otherConds = (other.conditions ?? []).map(c => c.name.toLowerCase())
-    if (otherConds.some(c => INCAPACITATING_CONDITIONS.has(c))) continue
+    const otherConds = (other.conditions ?? []).map(c => c.name.trim().toLowerCase())
+    // 5e: incapacitated, Blinded (cannot see target), or Slowed (cannot take reactions) creatures cannot make OAs.
+    if (otherConds.some(c => INCAPACITATING_CONDITIONS.has(c) || c === "blinded" || c === "slowed")) continue
 
+    const reachFt = options?.reachByName?.get(other.name) ?? 5
     const beforeDist = tokenDistanceFeet(beforePos, mover.sizeCategory, other.position, other.sizeCategory, gridScale)
     const afterDist = tokenDistanceFeet(afterPos, mover.sizeCategory, other.position, other.sizeCategory, gridScale)
-    if (beforeDist <= 5 && afterDist > 5) {
+    if (beforeDist <= reachFt && afterDist > reachFt) {
       threats.push(other.name)
     }
   }

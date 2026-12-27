@@ -33,8 +33,10 @@ describe("NPCs", () => {
     assert.equal(npc.name, "Mira Ashworth");
   });
 
-  test("findNPC throws for an unknown name", () => {
+  test("findNPC throws for an unknown or blank name", () => {
     assert.throws(() => findNPC("Nobody"), /not found/);
+    assert.throws(() => findNPC(""), /not found/);
+    assert.throws(() => findNPC("   "), /not found/);
   });
 });
 

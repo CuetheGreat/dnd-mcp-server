@@ -31,7 +31,7 @@ const RECENT_EVENT_WINDOW = 20
 const RECENT_PENALTY = 0.6
 
 export interface OracleCandidates {
-  npcs: { name: string; disposition: string; motive?: string }[]
+  npcs: { name: string; disposition: string; motive?: string; nameKnown?: false; alias?: string }[]
   /** held: the quest already moved this session (threats.ts's session cap), so the oracle only foreshadows it. */
   quests: { name: string; nextStage?: string; held?: true }[]
   secrets: string[]
@@ -45,7 +45,14 @@ export interface OracleCandidates {
 export function oracleCandidates(campaign: Campaign): OracleCandidates {
   const limits = campaignConstraints(campaign)
   return {
-    npcs: campaign.npcs.filter(n => !isDefeatedNPC(n)).map(n => ({ name: n.name, disposition: n.disposition, ...(n.motive ? { motive: n.motive } : {}) })),
+    npcs: campaign.npcs
+      .filter(n => !isDefeatedNPC(n))
+      .map(n => ({
+        name: n.name,
+        disposition: n.disposition,
+        ...(n.motive ? { motive: n.motive } : {}),
+        ...(n.nameKnown === false ? { nameKnown: false as const, ...(n.alias?.trim() ? { alias: n.alias.trim() } : {}) } : {}),
+      })),
     quests: campaign.quests
       .filter(q => q.status === "active")
       .map(q => {
@@ -63,7 +70,7 @@ export function oracleCandidates(campaign: Campaign): OracleCandidates {
 export type OracleFocus = "npc_acts" | "quest_moves" | "secret_foreshadowed" | "location_shifts" | "pc_fortune" | "current_context"
 
 export type OracleReferent =
-  | { kind: "npc"; name: string; disposition: string; motive?: string }
+  | { kind: "npc"; name: string; disposition: string; motive?: string; nameKnown?: false; alias?: string }
   | { kind: "quest"; name: string; nextStage?: string; held?: true }
   | { kind: "secret"; text: string }
   | { kind: "location"; name: string }
@@ -100,15 +107,19 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
 /** True if a recent oracle event names this key as a whole word/phrase ("Al" doesn't match "Alley"). */
 function recentlyPicked(key: string, recentEvents: string[]): boolean {
-  const pattern = new RegExp(`(^|\\W)${escapeRegExp(key)}(\\W|$)`, "i")
+  const clean = key.trim()
+  if (!clean) return false
+  const pattern = new RegExp(`(^|\\W)${escapeRegExp(clean)}(\\W|$)`, "i")
   return recentEvents.some(t => pattern.test(t))
 }
 
 /** Lasting importance raises an entity's weight (Mythic lists a key element up to 3 times); a recent oracle pick lowers it. */
 function referentWeight(r: OracleReferent, recentEvents: string[]): number {
   const important = (r.kind === "npc" && r.motive) || (r.kind === "quest" && r.nextStage) || r.kind === "secret"
-  // Secrets never reach the log (see askOracle), so only named referents can be recent.
-  const recent = r.kind !== "secret" && recentlyPicked(r.name, recentEvents)
+  // Secrets never reach the log (see askOracle), so only named/aliased referents can be recent.
+  const recent =
+    r.kind !== "secret" &&
+    (recentlyPicked(r.name, recentEvents) || (r.kind === "npc" && r.alias ? recentlyPicked(r.alias, recentEvents) : false))
   return (important ? 2 : 1) * (recent ? RECENT_PENALTY : 1)
 }
 
@@ -116,7 +127,7 @@ function guidanceFor(focus: OracleFocus, r?: OracleReferent): string {
   const spark = "read the spark as direction, not a literal object"
   switch (r?.kind) {
     case "npc": return `Show ${r.name} acting on their own agenda${r.motive ? ` (${r.motive})` : ""} right now; ${spark}.`
-    case "quest": if (r.held) return `Show a sign that "${r.name}" is gathering (next: ${r.nextStage}): don't move it on.`
+    case "quest": if (r.held) return `Show a sign that "${r.name}" is gathering${r.nextStage ? ` (next: ${r.nextStage})` : ""}: don't move it on.`
       return `Move "${r.name}" forward or toward its next threat${r.nextStage ? ` (${r.nextStage})` : ""} -- a suggestion: don't close it or advance its stage unless play earns it.`
     case "secret": return `Hint at this secret through a clue, rumor or detail; do not reveal it.`
     case "location": return `Something changes at ${r.name}; ${spark}.`
@@ -214,7 +225,8 @@ export function askOracle(
   const { likelihood: baseLikelihood, rolled } = resolveOracleOdds(odds, rng)
   const shiftSteps = options?.skillMargin !== undefined ? skillMarginToShift(options.skillMargin) : 0
   const likelihood = shiftSteps !== 0 ? shiftOracleLikelihood(baseLikelihood, shiftSteps) : baseLikelihood
-  const result: OracleAnswerResult = { ...oracleResult(Math.floor(rng() * 100) + 1, likelihood, chaos), likelihoodRolled: rolled }
+  const safeChaos = Number.isFinite(chaos) ? Math.min(9, Math.max(1, Math.round(chaos))) : 5
+  const result: OracleAnswerResult = { ...oracleResult(Math.floor(rng() * 100) + 1, likelihood, safeChaos), likelihoodRolled: rolled }
   if (shiftSteps !== 0 && options?.skillMargin !== undefined && likelihood !== baseLikelihood) {
     result.skillShift = { margin: options.skillMargin, from: baseLikelihood, to: likelihood, steps: shiftSteps }
   }
@@ -226,8 +238,13 @@ export function askOracle(
   if (result.eventTriggered) {
     const event = rollOracleEvent(candidates, rng)
     result.randomEvent = event
-    // A secret's text stays out of the log, where a recap could leak it.
-    const who = event.referent && event.referent.kind !== "secret" ? `${event.referent.name} ` : ""
+    // Secrets and unintroduced NPC proper names stay out of the log, where a recap could leak them.
+    const who =
+      !event.referent || event.referent.kind === "secret"
+        ? ""
+        : event.referent.kind === "npc" && event.referent.nameKnown === false
+          ? (event.referent.alias ? `${event.referent.alias} ` : "")
+          : `${event.referent.name} `
     result.logLine = `${ORACLE_EVENT_PREFIX} ${who}(${event.focus}) | ${event.spark.verb} / ${event.spark.noun}`
   }
   if ((result.price || result.randomEvent) && candidates?.constraints) result.constraints = candidates.constraints

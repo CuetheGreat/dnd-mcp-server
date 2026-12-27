@@ -127,4 +127,186 @@ describe("server smoke", () => {
     assert.ok(fs.existsSync(path.join(dataDir, "characters", "mira.json")))
     assert.ok(fs.readdirSync(path.join(dataDir, "campaigns")).length === 1)
   })
+
+  test("tool schemas avoid Gemini-incompatible constructs across all tools", async () => {
+    const { tools } = await client.listTools()
+    const violations: string[] = []
+    const walk = (toolName: string, node: unknown, p: string) => {
+      if (!node || typeof node !== "object") return
+      const obj = node as Record<string, unknown>
+      for (const key of ["$ref", "anyOf", "oneOf", "const", "exclusiveMinimum"]) {
+        if (key in obj) violations.push(`${toolName} ${p} has "${key}"`)
+      }
+      if (Array.isArray(obj.enum) && obj.enum.some(v => typeof v !== "string")) {
+        violations.push(`${toolName} ${p} has non-string enum`)
+      }
+      if (obj.properties && typeof obj.properties === "object") {
+        for (const [k, v] of Object.entries(obj.properties as Record<string, unknown>)) walk(toolName, v, `${p}.${k}`)
+      }
+      if (obj.items) walk(toolName, obj.items, `${p}[]`)
+    }
+    for (const t of tools) walk(t.name, t.inputSchema, "$")
+    assert.deepEqual(violations, [])
+  })
+
+  test("handler guards: enemy heal scrubbing, resource query validation, atlas removeOnly, and saving throw skill isolation", async () => {
+    await call("start_campaign", { name: "Guard Test Campaign" })
+    await call("create_character", {
+      name: "Guard Hero",
+      abilityScores: { str: 10, dex: 14, con: 12, int: 10, wis: 10, cha: 10 },
+      maxHP: 20,
+      ac: 14,
+      isPlayerCharacter: true,
+    })
+    await call("party_member", { name: "Guard Hero" })
+
+    // Enemy heal in encounter masks exact HP on the player summary line while preserving dmLine in JSON
+    await call("start_encounter", {
+      combatants: [
+        { name: "Guard Hero", team: "party" },
+        { name: "Goblin Scout", monster: "Goblin", team: "enemies" },
+        { name: "Hireling", hp: 12, maxHp: 12, ac: 13, team: "party" },
+      ],
+    })
+    await call("apply_damage", { name: "Goblin Scout", amount: 5 })
+    const healText = await call("heal", { name: "Goblin Scout", amount: 2 })
+    const [healPlayerLine, healJsonStr] = healText.split("\n")
+    assert.doesNotMatch(healPlayerLine, /\d+\/\d+\s*HP/)
+    assert.match(healPlayerLine, /Goblin Scout regains vitality/)
+    assert.match(JSON.parse(healJsonStr).dmLine, /Goblin Scout: \d+\/\d+ HP/)
+    // encounter_tactics treats ad-hoc team:"party" allies as party (rejected) and enemies as valid
+    const badTactics = await client.callTool({ name: "encounter_tactics", arguments: { combatantName: "Hireling" } })
+    assert.ok(badTactics.isError)
+    assert.match(await call("encounter_tactics", { combatantName: "Goblin Scout" }), /\[DM Tactics\] Goblin Scout/)
+    // ui_get_battle_map returns unchanged on same fight, and fresh payload on a new fight at same version
+    const map1 = JSON.parse(await call("ui_get_battle_map", {}))
+    assert.equal(JSON.parse(await call("ui_get_battle_map", { sinceVersion: map1.version })).unchanged, true)
+    // character_attack with dmOverride does not log a ruling if validation fails
+    const logBefore = JSON.parse(await call("get_campaign", { detail: "full", fullLog: true })).log.length
+    const badAtk = await client.callTool({
+      name: "character_attack",
+      arguments: { name: "Guard Hero", targetAC: 15, dmOverride: "legendary action" },
+    })
+    assert.ok(badAtk.isError)
+    const logAfter = JSON.parse(await call("get_campaign", { detail: "full", fullLog: true })).log.length
+    assert.equal(logAfter, logBefore)
+    await call("discard_encounter")
+    await call("start_encounter", { combatants: [{ name: "Bandit Scout", monster: "Bandit", team: "enemies" }], includeParty: true })
+    const map2 = JSON.parse(await call("ui_get_battle_map", { sinceVersion: map1.version }))
+    assert.notEqual(map2.unchanged, true)
+    assert.ok(map2.encounter.combatants.some((c: { name: string }) => c.name === "Bandit Scout"))
+    await call("discard_encounter")
+
+    // Resource queryInt rejects malformed numbers instead of returning NaN
+    await assert.rejects(() => client.readResource({ uri: "dnd://srd/2014/monster?limit=abc" }), /non-negative integer/)
+    await assert.rejects(() => client.readResource({ uri: "dnd://campaign/current/log/10abc" }), /non-negative integer/)
+
+    // Atlas upsert_map_pin remove: true rejects stray update fields
+    await call("upsert_map", { name: "Test Region" })
+    await call("upsert_map_pin", { name: "Start", x: 10, y: 10 })
+    const badRemove = await client.callTool({ name: "upsert_map_pin", arguments: { name: "Start", remove: true, x: 50 } })
+    assert.ok(badRemove.isError)
+
+    // set_time accepts month as string number ("11") and travel_to rollWeather uses arrival season
+    await call("set_time", { year: 1492, month: "11", day: 30, hour: 20 })
+    await call("upsert_map_pin", { name: "Winter Pass", x: 60, y: 60 })
+    await call("upsert_map_route", { from: "Start", to: "Winter Pass", travelHours: 48 })
+    await call("upsert_map_pin", { name: "Start", setPartyHere: true })
+    const travelText = await call("travel_to", { destination: "Winter Pass", rollWeather: true })
+    const travelJson = JSON.parse(travelText.slice(travelText.indexOf("\n") + 1))
+    assert.equal(travelJson.time.season, "Winter")
+    assert.equal(travelJson.weatherRoll.season, "Winter")
+
+    // character_add_temp_hp enforces XOR on expiresIn
+    const badTemp = await client.callTool({
+      name: "character_add_temp_hp",
+      arguments: { name: "Guard Hero", amount: 5, expiresIn: { rounds: 2, rest: "shortRest" } },
+    })
+    assert.ok(badTemp.isError)
+    await call("character_add_temp_hp", { name: "Guard Hero", amount: 5, expiresIn: { rounds: 2 } })
+
+    // dnd://character/{name} strips private companion journal & bonds while get_character keeps them
+    await call("character_set_persona", {
+      name: "Guard Hero",
+      voice: "measured",
+      journal: "Private journal thought",
+      bonds: [{ target: "Mira", stance: "wary", note: "wary trust" }],
+    })
+    const dmChar = JSON.parse(await call("get_character", { name: "Guard Hero" }))
+    assert.equal(dmChar.persona.journal, "Private journal thought")
+    assert.deepEqual(dmChar.persona.bonds, { Mira: { stance: "wary", note: "wary trust" } })
+    const resChar = JSON.parse(((await client.readResource({ uri: "dnd://character/Guard%20Hero" })).contents[0] as { text: string }).text)
+    assert.equal(resChar.persona.voice, "measured")
+    assert.equal("journal" in resChar.persona, false)
+    assert.equal("bonds" in resChar.persona, false)
+
+    // character_spend_hit_dice rejects non-5e hitDieSize; set_campaign rejects damageCapPercent 1..9
+    const badDie = await client.callTool({ name: "character_spend_hit_dice", arguments: { name: "Guard Hero", count: 1, hitDieSize: 7 } })
+    assert.ok(badDie.isError)
+    const badCap = await client.callTool({ name: "set_campaign", arguments: { soloRules: { damageCapPercent: 5 } } })
+    assert.ok(badCap.isError)
+    await call("set_campaign", { soloRules: { damageCapPercent: 50 } })
+
+    // ui_toggle_condition, ui_adjust_hp, and fogged ui_generate_map/ui_aoe mask enemy secrets & honor damageCapPercent
+    await call("start_encounter", {
+      combatants: [{ name: "Goblin Spy", monster: "Goblin", team: "enemies" }],
+      includeParty: true,
+    })
+    const condText = await call("ui_toggle_condition", { name: "Goblin Spy", condition: "Prone" })
+    const condJson = JSON.parse(condText.slice(condText.indexOf("\n") + 1))
+    assert.equal("hp" in condJson, false)
+    assert.equal("ac" in condJson, false)
+    assert.equal("monsterName" in condJson, false)
+    assert.equal(typeof condJson.woundState, "string")
+
+    const adjEnemyText = await call("ui_adjust_hp", { name: "Goblin Spy", delta: -2 })
+    const [adjEnemyLine, adjEnemyJsonStr] = adjEnemyText.split("\n")
+    assert.doesNotMatch(adjEnemyLine, /\d+\/\d+/)
+    const adjEnemyJson = JSON.parse(adjEnemyJsonStr)
+    assert.equal("hp" in adjEnemyJson, false)
+    assert.equal("maxHp" in adjEnemyJson, false)
+    const badEnemyAdj = await client.callTool({ name: "ui_adjust_hp", arguments: { name: "Goblin Spy", delta: -999 } })
+    assert.ok(badEnemyAdj.isError)
+    const badEnemyAdjText = (badEnemyAdj.content as Array<{ text?: string }>)[0]?.text ?? ""
+    assert.doesNotMatch(badEnemyAdjText, /at most \d+/)
+
+    // Party member damage via ui_adjust_hp honors soloRules.damageCapPercent (50% of 20 maxHP = 10 max damage; 5 tempHP absorbs 5 -> 15 HP)
+    const adjPartyText = await call("ui_adjust_hp", { name: "Guard Hero", delta: -20 })
+    const adjPartyJson = JSON.parse(adjPartyText.slice(adjPartyText.indexOf("\n") + 1))
+    assert.equal(adjPartyJson.hp, 15)
+
+    // Fogged ui_generate_map, ui_aoe, and enemy ui_move_token do not leak raw enemy stats/speed/placements/affected lists
+    const genMapText = await call("ui_generate_map", { kind: "dungeon", size: "small", fogEnabled: true })
+    const genMapJson = JSON.parse(genMapText.slice(genMapText.indexOf("\n") + 1))
+    assert.equal(genMapJson.fogEnabled, true)
+    assert.equal("placed" in genMapJson, false)
+    // Drag enemy token far across the map: masks combatant stats, speed/remainingSpeedFt, speed-limit warning, and fogged distancesFt
+    await call("ui_move_token", { name: "Goblin Spy", x: 1, y: 1 })
+    const moveEnemyText = await call("ui_move_token", { name: "Goblin Spy", x: 15, y: 12 })
+    const [moveEnemyLine, moveEnemyJsonStr] = moveEnemyText.split("\n")
+    assert.doesNotMatch(moveEnemyLine, /exceeded speed/i)
+    const moveEnemyJson = JSON.parse(moveEnemyJsonStr)
+    assert.equal("hp" in moveEnemyJson.combatant, false)
+    assert.equal("maxHp" in moveEnemyJson.combatant, false)
+    assert.equal("ac" in moveEnemyJson.combatant, false)
+    assert.equal("xp" in moveEnemyJson.combatant, false)
+    assert.equal("monsterName" in moveEnemyJson.combatant, false)
+    assert.equal("intel" in moveEnemyJson.combatant, false)
+    assert.equal("speed" in moveEnemyJson, false)
+    assert.equal("remainingSpeedFt" in moveEnemyJson, false)
+    assert.equal("distancesFt" in moveEnemyJson, false)
+    assert.ok(!(moveEnemyJson.warnings ?? []).some((w: string) => /exceeded speed/i.test(w)))
+    // After revealing exactSpeed via Study, ui_move_token may report speed (still masking HP/AC/monsterName/intel)
+    await call("encounter_reveal_intel", { name: "Goblin Spy", exactSpeed: true })
+    const moveStudiedText = await call("ui_move_token", { name: "Goblin Spy", x: 2, y: 2 })
+    const moveStudiedJson = JSON.parse(moveStudiedText.slice(moveStudiedText.indexOf("\n") + 1))
+    assert.equal(typeof moveStudiedJson.speed, "number")
+    assert.equal("hp" in moveStudiedJson.combatant, false)
+    assert.equal("ac" in moveStudiedJson.combatant, false)
+
+    const aoeText = await call("ui_aoe", { shape: "circle", x: 5, y: 5, sizeFt: 100, label: "Pulse" })
+    const aoeJson = JSON.parse(aoeText.slice(aoeText.indexOf("\n") + 1))
+    assert.equal("affected" in aoeJson, false)
+    await call("discard_encounter")
+  })
 })

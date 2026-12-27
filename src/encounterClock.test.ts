@@ -186,4 +186,24 @@ describe("lore entries in chance meetings", () => {
     const recent = { loreNpcs: all.filter(n => n !== keep) };
     for (const c of checks(5, 200, { recent }).filter(c => c.loreNpc)) assert.equal(c.loreNpc!.name, keep);
   });
+
+  test("normalizeClock strips malformed foreshadowed entries, fightChance/emptyCheckOutcome guard invalid inputs, and known lore matching is case-insensitive", () => {
+    const bad = normalizeClock({
+      tempo: "steady",
+      foreshadowed: { monster: "Goblin", count: 0 } as never,
+    });
+    assert.equal(bad?.foreshadowed, undefined);
+    // Direct un-normalized bad foreshadowed does not crash checkForEncounter
+    assert.doesNotThrow(() => checkForEncounter({ ...clock(), foreshadowed: { monster: "Goblin", count: 0 } as never }, party, {}, () => 0));
+    assert.equal(fightChance(clock(), -99), 0);
+    assert.equal(fightChance(clock(), Number.NaN), 2);
+    assert.equal(emptyCheckOutcome(99), "thread");
+    assert.equal(emptyCheckOutcome(0), "quiet");
+
+    // Case-insensitive known check prevents re-introducing Mira Ashworth when campaign stores "mira ashworth"
+    const results = checks(5, 300, { known: ["mira ashworth"] });
+    for (const c of results.filter(x => x.loreNpc)) {
+      assert.notEqual(c.loreNpc!.name.toLowerCase(), "mira ashworth");
+    }
+  });
 });

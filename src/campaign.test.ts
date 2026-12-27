@@ -670,4 +670,61 @@ describe("worldClock and setting", () => {
     roundTripped.setSetting("");
     assert.equal(roundTripped.setting, undefined);
   });
+
+  test("soloRules preserves untouched rules on explicit undefined, addArc is atomic on duplicate quest, and guards NaN/edge inputs", () => {
+    const c = new Campaign({ name: "Guards Test" });
+    c.setSoloRules({ maxHpPerLevel: true, healingSurges: true, damageCapPercent: 50 });
+    c.setSoloRules({ maxHpPerLevel: true, healingSurges: undefined, damageCapPercent: undefined });
+    assert.deepEqual(c.soloRules, { maxHpPerLevel: true, healingSurges: true, damageCapPercent: 50 });
+
+    c.addQuest({ name: "Existing Arc", status: "active", notes: "n", escalationStages: ["a", "b"], escalationStage: 1 });
+    assert.throws(
+      () =>
+        c.addArc({
+          npcs: [{ name: "Should Not Leak", description: "d", disposition: "hostile" }],
+          locations: [{ name: "Leaked Lair", description: "d" }],
+          quest: { name: "Existing Arc", status: "active", notes: "dup" },
+          secrets: ["Leaked secret"],
+        }),
+      /already exists/,
+    );
+    assert.equal(c.npcs.length, 0);
+    assert.equal(c.locations.length, 0);
+    assert.equal(c.secrets.length, 0);
+
+    assert.throws(() => c.updateQuest("Existing Arc", { escalationStage: Number.NaN }), /out of range/);
+    assert.throws(() => c.updateQuest("Existing Arc", { escalationStage: 1.5 }), /out of range/);
+    assert.throws(() => c.trimLog(1.5), /whole number/);
+    assert.throws(() => c.trimLog(Number.NaN), /whole number/);
+    assert.throws(() => c.upsertFaction("Guild", { delta: Number.NaN }), /finite number/);
+    assert.throws(() => c.awardClue("Clue", undefined, Number.NaN), /non-negative finite number/);
+    assert.throws(() => c.spendCluePoints(Number.NaN), /finite number/);
+
+    c.addLogEntry("entry 1");
+    c.addLogEntry("entry 2");
+    assert.deepEqual(campaignBrief(c, [], 0).recentLog, []);
+
+    c.addSecret("Only secret");
+    assert.throws(() => c.revealSecret("   "), /No unrevealed secret/);
+
+    // upsertLocation normalizes wanderers and hand-edited NaN chaos is ignored safely
+    c.upsertLocation("Mire", { description: "Wet", wanderers: ["", "  ", "undead"] });
+    assert.deepEqual(c.locations[0].wanderers, ["undead"]);
+    assert.equal(new Campaign({ name: "NaN Chaos", chaos: Number.NaN }).chaos, undefined);
+
+    // Corrupt non-string continuity values don't crash Campaign.fromJSON, blank names/secrets are rejected, and NaN recentLogCount falls back safely
+    const corrupt = Campaign.fromJSON({
+      name: "Corrupt Continuity",
+      continuity: {
+        voiceNotes: { "Old Tam": null as unknown as string, "Sivka": "blunt" },
+        relationships: { "A <-> B": 123 as unknown as string },
+      },
+    });
+    assert.deepEqual(corrupt.continuity, { voiceNotes: { Sivka: "blunt" } });
+    assert.throws(() => c.addSecret("   "), /can't be empty/);
+    assert.throws(() => c.upsertQuest("   ", { notes: "n" }), /can't be empty/);
+    assert.throws(() => c.upsertNPC("  ", { description: "d", disposition: "wary" }), /can't be empty/);
+    assert.throws(() => c.upsertLocation("  ", { description: "d" }), /can't be empty/);
+    assert.equal(campaignBrief(c, [], Number.NaN).recentLog.length, 2);
+  });
 });

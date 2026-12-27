@@ -6,6 +6,7 @@ import os from "node:os"
 import path from "node:path"
 import {
   formatTravelHours,
+  normalizeAtlas,
   removeAtlasMap,
   removeAtlasPin,
   removeAtlasRoute,
@@ -254,7 +255,7 @@ describe("pointcrawl exploration atlas", () => {
       locations: [{ name: "Mirewatch", description: "Fortified fen crossing.", settlement: settled.profile }],
     })
     camp.atlas = upsertAtlasMap(camp.atlas, { name: "Fen", scope: "region" }).atlas
-    camp.atlas = upsertAtlasPin(camp.atlas, { mapId: "fen", name: "Mirewatch", x: 40, y: 50, status: "visited", locationName: "Mirewatch" }).atlas
+    camp.atlas = upsertAtlasPin(camp.atlas, { mapId: "fen", name: "Mirewatch", x: 40, y: 50, status: "visited" }).atlas
     saveCampaign(camp)
 
     const payload = buildAtlasPayload()
@@ -263,5 +264,80 @@ describe("pointcrawl exploration atlas", () => {
     assert.equal(pin.settlement?.lawStrictness, "strict")
     assert.ok(pin.settlement?.notableFeature && pin.settlement.notableFeature.length > 5)
     assert.ok((pin.settlement?.districts.length ?? 0) >= 3)
+  })
+
+  test("hardens atlas normalization, route direction updates, secret map image gating, and hidden villain disposition masking", () => {
+    // normalizeAtlas survives un-slugifiable parentMapId/childMapId
+    const norm = normalizeAtlas({
+      activeMapId: "fen",
+      maps: [
+        {
+          id: "fen",
+          name: "Fen",
+          scope: "region",
+          parentMapId: "---",
+          pins: [{ id: "a", name: "A", x: 10, y: 10, kind: "town", status: "known", childMapId: "!!!" }],
+          routes: [],
+        },
+      ],
+    })
+    assert.equal(norm?.maps[0].parentMapId, undefined)
+    assert.equal(norm?.maps[0].pins[0].childMapId, undefined)
+
+    // Blank names rejected even when id is supplied
+    assert.throws(() => upsertAtlasMap(undefined, { id: "fen", name: "   " }), /can't be empty/)
+    let atlas = upsertAtlasMap(undefined, { name: "Region", scope: "region" }).atlas
+    assert.throws(() => upsertAtlasPin(atlas, { id: "pin1", name: "  ", x: 10, y: 10 }), /can't be empty/)
+
+    // setPartyHere upgrades an existing "known" pin to "visited"
+    atlas = upsertAtlasPin(atlas, { name: "Town A", x: 20, y: 20, status: "known" }).atlas
+    atlas = upsertAtlasPin(atlas, { name: "Town B", x: 80, y: 80, status: "known" }).atlas
+    atlas = upsertAtlasPin(atlas, { name: "Town A", setPartyHere: true }).atlas
+    assert.equal(atlas.maps[0].pins.find(p => p.id === "town-a")?.status, "visited")
+
+    // Updating a bidirectional route to one-way in reverse replaces it cleanly without duplicates
+    upsertAtlasRoute(atlas, { from: "Town A", to: "Town B", bidirectional: true })
+    assert.equal(atlas.maps[0].routes.length, 1)
+    const updated = upsertAtlasRoute(atlas, { from: "Town B", to: "Town A", bidirectional: false })
+    assert.equal(updated.created, false)
+    assert.equal(atlas.maps[0].routes.length, 1)
+    assert.equal(updated.route.from, "town-b")
+    assert.equal(updated.route.to, "town-a")
+    assert.equal(updated.route.id, "town-b->town-a")
+
+    // Hidden map background images cannot be fetched via loadMapBackgroundImage, and "(hidden)" disposition is masked
+    const mapsDir = path.join(tmpCampaignsDir, "atlas-test-campaign", "maps")
+    fs.mkdirSync(mapsDir, { recursive: true })
+    fs.writeFileSync(path.join(mapsDir, "secret_lair.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    const camp = new Campaign({
+      name: TEST_CAMPAIGN,
+      npcs: [
+        { name: "Maren Vane", description: "Villain", disposition: "hostile (hidden)", lastSeen: "Town A square", nameKnown: false, alias: "Quiet scholar" },
+      ],
+    })
+    camp.atlas = atlas
+    camp.atlas = upsertAtlasMap(camp.atlas, { name: "Secret Lair", scope: "dungeon", backgroundImage: "secret_lair.png" }).atlas
+    camp.atlas = upsertAtlasPin(camp.atlas, { mapId: "secret-lair", name: "Altar", x: 50, y: 50, status: "hidden" }).atlas
+    saveCampaign(camp)
+
+    assert.throws(() => loadMapBackgroundImage("secret-lair"), /not been revealed yet/)
+    const payload = buildAtlasPayload({ mapId: "region" })
+    const townA = payload.activeMap!.pins.find(p => p.id === "town-a")!
+    assert.deepEqual(townA.npcsHere, [{ name: "Quiet scholar", disposition: "unknown" }])
+    assert.equal(formatTravelHours(Number.NaN), "")
+
+    // Directories ending in image extensions are excluded from map image lists and resolution
+    fs.mkdirSync(path.join(mapsDir, "fake_dir.png"), { recursive: true })
+    assert.equal(buildAtlasPayload({ mapId: "region" }).availableMapImages?.includes("fake_dir.png"), false)
+    camp.atlas = upsertAtlasMap(camp.atlas, { name: "Dir Map", scope: "local", backgroundImage: "fake_dir.png" }).atlas
+    saveCampaign(camp)
+    assert.throws(() => loadMapBackgroundImage("dir-map"), /No custom map image found/)
+
+    // normalizeAtlas slugifies activeMapId cleanly
+    const slugged = normalizeAtlas({
+      activeMapId: "My Region",
+      maps: [{ id: "my-region", name: "My Region", scope: "region", pins: [], routes: [] }],
+    })
+    assert.equal(slugged?.activeMapId, "my-region")
   })
 })

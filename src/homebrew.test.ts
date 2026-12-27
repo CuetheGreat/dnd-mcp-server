@@ -95,7 +95,7 @@ describe("adding homebrew", () => {
   })
 
   test("optional fields default to empty, so the stat block never meets a missing array", () => {
-    const { proficiencies, senses, languages, special_abilities, ...bare } = candleGolem()
+    const { proficiencies, senses, languages, special_abilities, ...bare } = candleGolem() as Record<string, unknown>
     void proficiencies, senses, languages, special_abilities
     addHomebrew("monster", { ...bare, damage_immunities: undefined, condition_immunities: undefined })
     const block = srd.monsterStatBlock(srd.findMonsterExact("Candle Golem"))
@@ -171,6 +171,7 @@ describe("adding homebrew", () => {
 
   test("a weapon's damage dice must parse", () => {
     assert.throws(() => addHomebrew("weapon", { ...waxblade, damage: { damage_dice: "d8x", damage_type: { name: "Slashing" } } }), /weapon: damage\.damage_dice: invalid dice notation/)
+    assert.throws(() => addHomebrew("weapon", { ...waxblade, armor_class: { base: 18, dex_bonus: false } }), /use kind: armor for armor_class/)
   })
 
   test("a weapon keeps its 2024 Weapon Mastery, and its lookup shows it", () => {
@@ -834,6 +835,8 @@ describe("homebrew feats and spells", () => {
     assert.equal(prepared.offList, false)
     assert.throws(() => addHomebrew("spell", { name: "Fireball", level: 3, school: { name: "Evocation" }, desc: "Dup" }), /already an SRD entry/)
     assert.throws(() => addHomebrew("spell", { name: "Bad Class Spell", level: 1, school: { name: "Evocation" }, classes: [{ name: "Death Knight" }], desc: "Invalid class" }), /not a recognized 2024 class/)
+    assert.throws(() => addHomebrew("spell", { name: "Bad Save Spell", level: 1, school: { name: "Evocation" }, saving_throw_ability: "agility", desc: "Invalid save" }), /not a valid ability name/)
+    assert.throws(() => addHomebrew("spell", { name: "Bad Opt Spell", level: 1, school: { name: "Evocation" }, casting_options: [{ type: "slot_level_2", damage_roll: "bogus" }], desc: "Invalid opt" }), /invalid damage dice notation/)
     removeHomebrew("spell", "Frostbolt Volley")
     assert.ok(!srd2024.listSpells2024().includes("Frostbolt Volley"))
   })

@@ -117,57 +117,66 @@ const UNDERDARK_BANDS: WeatherBand[] = [
 ]
 
 const ARCTIC_BANDS: Record<HarptosSeason, WeatherBand[]> = {
-  Winter: SEASONAL_BANDS.Winter,
+  // With CLIMATE_MOD.arctic = -5, total spans -4..15 across d20 rolls 1..20.
+  Winter: [
+    { max: 1, label: "Blizzard and driving gale", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; DC 12 CON save per hour without cold-weather gear or gain Exhaustion.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 4, label: "Heavy snowfall and biting wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Tracks bury within an hour; fires require extra kindling." },
+    { max: 7, label: "Freezing sleet and grey overcast", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Slick roads and chilled fingers; disadvantage on distant sight checks." },
+    { max: 11, label: "Crisp frost under pale winter sky", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Hard frozen ground makes good walking; breath steams visibly." },
+    { max: 13, label: "Bright cold sun and light breeze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Clear sightlines; snow glare on open flats." },
+    { max: 99, label: "Unseasonably mild thaw and drifting mist", severity: "mild", visibility: "lightly_obscured", campSurvivalMod: -1, travelNote: "Slushy trails and dripping eaves; tracks show clearly in soft mud." },
+  ],
   Spring: [
-    { max: 2, label: "Howling polar gale and whiteout drift", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; DC 12 CON save per hour without cold-weather gear or gain Exhaustion.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
-    { max: 6, label: "Driving sleet and biting tundra wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Crusty snowpack and wet chill; open flames struggle to stay lit." },
-    { max: 10, label: "Low freezing mist and grey ice-clouds", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Slick ice patches along trails; muffled distant sounds." },
-    { max: 15, label: "Crisp sub-zero sun under pale blue sky", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Firm frozen footing; bright snow glare across open flats." },
+    { max: 0, label: "Howling polar gale and whiteout drift", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; DC 12 CON save per hour without cold-weather gear or gain Exhaustion.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 4, label: "Driving sleet and biting tundra wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Crusty snowpack and wet chill; open flames struggle to stay lit." },
+    { max: 8, label: "Low freezing mist and grey ice-clouds", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Slick ice patches along trails; muffled distant sounds." },
+    { max: 12, label: "Crisp sub-zero sun under pale blue sky", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Firm frozen footing; bright snow glare across open flats." },
     { max: 99, label: "Brief arctic thaw with icy meltwater gusts", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Slushy low ground and cold dripping overhangs." },
   ],
   Summer: [
-    { max: 2, label: "Sudden polar squall with sleet and razor wind", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Seek shelter from open ridges; chilling spray imposes DC 11 CON save if soaked.", battleMapHint: "fogEnabled: true (20 ft vision)" },
-    { max: 6, label: "Cold coastal sleet and low glacial fog", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Damp cold cuts through cloaks quickly; limited sightlines." },
-    { max: 10, label: "Chilly overcast with biting northern breeze", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Cool marching weather; permafrost softens into boggy turf." },
-    { max: 15, label: "Bright cool tundra sun and crisp air", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Clear long sightlines and long daylight hours." },
+    { max: 0, label: "Sudden polar squall with sleet and razor wind", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Seek shelter from open ridges; chilling spray imposes DC 11 CON save if soaked.", battleMapHint: "fogEnabled: true (20 ft vision)" },
+    { max: 4, label: "Cold coastal sleet and low glacial fog", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Damp cold cuts through cloaks quickly; limited sightlines." },
+    { max: 8, label: "Chilly overcast with biting northern breeze", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Cool marching weather; permafrost softens into boggy turf." },
+    { max: 12, label: "Bright cool tundra sun and crisp air", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Clear long sightlines and long daylight hours." },
     { max: 99, label: "Still pale sun and swarming tundra midges", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Surprisingly mild day over thawed moss; insects cluster near water." },
   ],
   Autumn: [
-    { max: 2, label: "Early blizzard and freezing gale", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; DC 12 CON save per hour without cold-weather gear or gain Exhaustion.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
-    { max: 6, label: "Heavy early snowfall and bitter wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Tracks fill quickly; campfires require sheltered windbreaks." },
-    { max: 10, label: "Iron-grey sky with sharp frost squalls", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Streams skim with ice; fingers numb quickly without gloves." },
-    { max: 15, label: "Hard dry frost and low amber horizon", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Crisp frozen ground; twilight arrives swiftly." },
+    { max: 0, label: "Early blizzard and freezing gale", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; DC 12 CON save per hour without cold-weather gear or gain Exhaustion.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 4, label: "Heavy early snowfall and bitter wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Tracks fill quickly; campfires require sheltered windbreaks." },
+    { max: 8, label: "Iron-grey sky with sharp frost squalls", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Streams skim with ice; fingers numb quickly without gloves." },
+    { max: 12, label: "Hard dry frost and low amber horizon", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Crisp frozen ground; twilight arrives swiftly." },
     { max: 99, label: "Calm cold twilight under shimmering northern sky", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Clear visibility and quiet air; deep chill after dusk." },
   ],
 }
 
 const ARID_BANDS: Record<HarptosSeason, WeatherBand[]> = {
+  // With CLIMATE_MOD.arid = +5, total spans 6..25 across d20 rolls 1..20.
   Winter: [
-    { max: 4, label: "Freezing desert windstorm and stinging grit", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Cold sand blasts exposed skin; shelter behind dunes or rock faces." },
-    { max: 9, label: "Sharp dry chill under pale winter sky", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Crisp marching by day, near-freezing cold once the sun drops." },
-    { max: 15, label: "Cool bright sun and dry breeze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Ideal desert travel weather with clear long sightlines." },
-    { max: 20, label: "Warm dry afternoon with distant dust haze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Comfortable pace; keep waterskins topped off." },
+    { max: 8, label: "Freezing desert windstorm and stinging grit", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Cold sand blasts exposed skin; shelter behind dunes or rock faces." },
+    { max: 12, label: "Sharp dry chill under pale winter sky", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Crisp marching by day, near-freezing cold once the sun drops." },
+    { max: 17, label: "Cool bright sun and dry breeze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Ideal desert travel weather with clear long sightlines." },
+    { max: 22, label: "Warm dry afternoon with distant dust haze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Comfortable pace; keep waterskins topped off." },
     { max: 99, label: "Unseasonably hot dry sirocco wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Parched wind dries throats quickly; increase water consumption." },
   ],
   Spring: [
-    { max: 5, label: "Brief violent flash-squall and churning sand", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Dry wadis can flood without warning; blowing grit cuts visibility.", battleMapHint: "fogEnabled: true (20 ft vision)" },
-    { max: 9, label: "Gusty dry wind kicking up alkali dust", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Fine dust clogs gear and obscures distant tracks." },
-    { max: 15, label: "Clear warm sun and light desert breeze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Good dry footing and clear horizons." },
-    { max: 20, label: "Hot cloudless sky and shimmering flats", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Heat rises fast past midday; shade is scarce." },
+    { max: 7, label: "Brief violent flash-squall and churning sand", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Dry wadis can flood without warning; blowing grit cuts visibility.", battleMapHint: "fogEnabled: true (20 ft vision)" },
+    { max: 11, label: "Gusty dry wind kicking up alkali dust", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Fine dust clogs gear and obscures distant tracks." },
+    { max: 17, label: "Clear warm sun and light desert breeze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Good dry footing and clear horizons." },
+    { max: 22, label: "Hot cloudless sky and shimmering flats", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Heat rises fast past midday; shade is scarce." },
     { max: 99, label: "Scorching dry gale under brass-bright sky", severity: "severe", visibility: "clear", campSurvivalMod: -2, travelNote: "Extreme heat: double water intake or DC 10 CON save per watch to avoid Exhaustion." },
   ],
   Summer: [
-    { max: 6, label: "Rolling haboob sandstorm and choking dust", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; unprotected eyes/lungs risk Exhaustion without shelter.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
-    { max: 10, label: "Dry scorching wind and hazy copper sky", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Heat haze blurs distant figures past 100 ft." },
+    { max: 7, label: "Rolling haboob sandstorm and choking dust", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; unprotected eyes/lungs risk Exhaustion without shelter.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 11, label: "Dry scorching wind and hazy copper sky", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Heat haze blurs distant figures past 100 ft." },
     { max: 16, label: "Relentless desert sun and parched stillness", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Double water intake during daylight travel; travel at dawn or dusk if possible." },
-    { max: 18, label: "Dry sun and high bright skies", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Dust kicks up on roads; double water intake during forced marches." },
+    { max: 19, label: "Dry sun and high bright skies", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Dust kicks up on roads; double water intake during forced marches." },
     { max: 99, label: "Blistering heat wave under cloudless sky", severity: "severe", visibility: "clear", campSurvivalMod: -2, travelNote: "Extreme heat: require double water or DC 10 CON save per travel watch to avoid Exhaustion." },
   ],
   Autumn: [
-    { max: 5, label: "Howling sandstorm and lashing dry gusts", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Tracks erase in minutes; seek leeward rock shelter.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
-    { max: 10, label: "Dusty wind and low ochre haze", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Stinging grit and cool gusts after sundown." },
-    { max: 16, label: "Warm dry sun and crisp desert evening", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Prime caravan weather; sharp horizons." },
-    { max: 20, label: "Hot dry afternoon with clear starry night", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Steady water needs; cool relief once night falls." },
+    { max: 7, label: "Howling sandstorm and lashing dry gusts", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Tracks erase in minutes; seek leeward rock shelter.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 11, label: "Dusty wind and low ochre haze", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Stinging grit and cool gusts after sundown." },
+    { max: 17, label: "Warm dry sun and crisp desert evening", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Prime caravan weather; sharp horizons." },
+    { max: 22, label: "Hot dry afternoon with clear starry night", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Steady water needs; cool relief once night falls." },
     { max: 99, label: "Late-season heat wave and parching glare", severity: "severe", visibility: "clear", campSurvivalMod: -2, travelNote: "Extreme heat: require double water or DC 10 CON save per watch." },
   ],
 }
@@ -178,24 +187,26 @@ export function rollSeasonalWeather(
   climate: Climate = "temperate",
   rng: Rng = Math.random,
 ): WeatherRollResult {
+  const safeSeason: HarptosSeason = season in SEASONAL_BANDS ? season : "Autumn"
+  const safeClimate: Climate = climate in CLIMATE_MOD ? climate : "temperate"
   const roll = rollDie(20, rng)
-  const climateMod = CLIMATE_MOD[climate]
+  const climateMod = CLIMATE_MOD[safeClimate]
   const total = roll + climateMod
   const table =
-    climate === "underdark"
+    safeClimate === "underdark"
       ? UNDERDARK_BANDS
-      : climate === "arctic"
-        ? ARCTIC_BANDS[season]
-        : climate === "arid"
-          ? ARID_BANDS[season]
-          : SEASONAL_BANDS[season]
+      : safeClimate === "arctic"
+        ? ARCTIC_BANDS[safeSeason]
+        : safeClimate === "arid"
+          ? ARID_BANDS[safeSeason]
+          : SEASONAL_BANDS[safeSeason]
   const band = table.find(b => total <= b.max) ?? table[table.length - 1]
   return {
     roll,
     climateMod,
     total,
-    season,
-    climate,
+    season: safeSeason,
+    climate: safeClimate,
     label: band.label,
     severity: band.severity,
     visibility: band.visibility,
@@ -294,10 +305,23 @@ export interface CampProcedureResult {
   summaryLine: string
 }
 
+const VALID_DISTURBANCE_CATEGORIES = new Set<CampDisturbanceEntry["category"]>([
+  "omen_or_weather",
+  "camp_mishap",
+  "tracks_or_scout",
+  "visitor_or_npc",
+  "hostile_approach",
+])
+
 function isCampDisturbanceEntry(item: unknown): item is CampDisturbanceEntry {
   if (!item || typeof item !== "object") return false
   const e = item as Record<string, unknown>
-  return typeof e.text === "string" && e.text.trim().length > 0 && typeof e.category === "string"
+  return (
+    typeof e.text === "string" &&
+    e.text.trim().length > 0 &&
+    typeof e.category === "string" &&
+    VALID_DISTURBANCE_CATEGORIES.has(e.category as CampDisturbanceEntry["category"])
+  )
 }
 
 /**
@@ -307,24 +331,31 @@ function isCampDisturbanceEntry(item: unknown): item is CampDisturbanceEntry {
  * 3) Optionally resolves foraging for food and water.
  */
 export function resolveCampProcedure(input: CampProcedureInput, rng: Rng = Math.random): CampProcedureResult {
-  const shelter: ShelterKind = input.shelter ?? (input.terrain === "inn" ? "inn" : "tent")
-  const density: PopulationDensity = input.populationDensity ?? "sparse"
-  const weatherPenalty = Math.max(0, -(input.weatherSurvivalMod ?? 0))
-  const campDc = input.terrain === "inn" || shelter === "inn" ? 0 : Math.max(5, TERRAIN_CAMP_DC[input.terrain] + SHELTER_DC_MOD[shelter] + weatherPenalty)
+  const terrain: CampTerrain = input.terrain in TERRAIN_CAMP_DC ? input.terrain : "forest"
+  const shelter: ShelterKind = input.shelter && input.shelter in SHELTER_DC_MOD
+    ? input.shelter
+    : (terrain === "inn" ? "inn" : "tent")
+  const density: PopulationDensity = input.populationDensity && input.populationDensity in DENSITY_DISTURBANCE_MOD
+    ? input.populationDensity
+    : "sparse"
+  const weatherMod = input.weatherSurvivalMod !== undefined && Number.isFinite(input.weatherSurvivalMod) ? input.weatherSurvivalMod : 0
+  const weatherPenalty = Math.max(0, -weatherMod)
+  const campDc = terrain === "inn" || shelter === "inn" ? 0 : Math.max(5, TERRAIN_CAMP_DC[terrain] + SHELTER_DC_MOD[shelter] + weatherPenalty)
 
   let campQuality: CampProcedureResult["campQuality"]
   let qualityDisturbanceMod = 0
   let survivalMargin: number | undefined
   let restWarning: string | undefined
+  const survivalTotal = input.survivalTotal !== undefined && Number.isFinite(input.survivalTotal) ? input.survivalTotal : undefined
 
-  if (input.terrain === "inn" || shelter === "inn") {
+  if (terrain === "inn" || shelter === "inn") {
     campQuality = "secure_shelter"
     qualityDisturbanceMod = -3
-  } else if (input.survivalTotal === undefined) {
+  } else if (survivalTotal === undefined) {
     campQuality = "adequate"
     qualityDisturbanceMod = 0
   } else {
-    survivalMargin = input.survivalTotal - campDc
+    survivalMargin = survivalTotal - campDc
     if (survivalMargin >= 5) {
       campQuality = "well_hidden"
       qualityDisturbanceMod = -4
@@ -341,12 +372,13 @@ export function resolveCampProcedure(input: CampProcedureInput, rng: Rng = Math.
     }
   }
 
+  const questPullVal = input.questPull !== undefined && Number.isFinite(input.questPull) ? input.questPull : 0
   const rawChance =
-    TERRAIN_BASE_DISTURBANCE[input.terrain] +
+    TERRAIN_BASE_DISTURBANCE[terrain] +
     DENSITY_DISTURBANCE_MOD[density] +
     qualityDisturbanceMod +
-    (input.questPull ?? 0)
-  const disturbanceChanceOutOf20 = Math.max(1, Math.min(18, rawChance))
+    questPullVal
+  const disturbanceChanceOutOf20 = Math.max(1, Math.min(18, Math.round(rawChance)))
   const disturbanceRoll = rollDie(20, rng)
   const disturbed = disturbanceRoll <= disturbanceChanceOutOf20
 
@@ -366,18 +398,19 @@ export function resolveCampProcedure(input: CampProcedureInput, rng: Rng = Math.
   }
 
   let foraging: CampProcedureResult["foraging"]
-  if (input.foragingTotal !== undefined && FORAGE_DC[input.terrain] > 0) {
-    const dc = FORAGE_DC[input.terrain]
-    const success = input.foragingTotal >= dc
-    const wisBonus = Math.max(0, input.foragerWisMod ?? 0)
+  const foragingTotal = input.foragingTotal !== undefined && Number.isFinite(input.foragingTotal) ? input.foragingTotal : undefined
+  if (foragingTotal !== undefined && FORAGE_DC[terrain] > 0) {
+    const dc = FORAGE_DC[terrain]
+    const success = foragingTotal >= dc
+    const wisBonus = input.foragerWisMod !== undefined && Number.isFinite(input.foragerWisMod) ? Math.max(0, Math.round(input.foragerWisMod)) : 0
     const poundsFood = success ? rollDie(6, rng) + wisBonus : 0
     const gallonsWater = success ? Math.max(1, Math.floor((rollDie(6, rng) + wisBonus) / 2)) : 0
-    foraging = { dc, total: input.foragingTotal, success, poundsFood, gallonsWater }
+    foraging = { dc, total: foragingTotal, success, poundsFood, gallonsWater }
   }
 
-  const campPart = campDc > 0 && input.survivalTotal !== undefined
-    ? `Camp (${input.terrain}, ${shelter}): Survival ${input.survivalTotal} vs DC ${campDc} -> ${campQuality.replace("_", " ")}`
-    : `Camp (${input.terrain}, ${shelter}): ${campQuality.replace("_", " ")}`
+  const campPart = campDc > 0 && survivalTotal !== undefined
+    ? `Camp (${terrain}, ${shelter}): Survival ${survivalTotal} vs DC ${campDc} -> ${campQuality.replace(/_/g, " ")}`
+    : `Camp (${terrain}, ${shelter}): ${campQuality.replace(/_/g, " ")}`
   const watchPart = disturbed
     ? `Disturbance d20 ${disturbanceRoll} <= ${disturbanceChanceOutOf20}/20 (${watch})`
     : `Quiet night (d20 ${disturbanceRoll} > ${disturbanceChanceOutOf20}/20)`
@@ -386,10 +419,10 @@ export function resolveCampProcedure(input: CampProcedureInput, rng: Rng = Math.
     : ""
 
   return {
-    terrain: input.terrain,
+    terrain,
     shelter,
     campDc,
-    ...(input.survivalTotal !== undefined ? { survivalTotal: input.survivalTotal } : {}),
+    ...(survivalTotal !== undefined ? { survivalTotal } : {}),
     ...(survivalMargin !== undefined ? { survivalMargin } : {}),
     campQuality,
     disturbanceChanceOutOf20,

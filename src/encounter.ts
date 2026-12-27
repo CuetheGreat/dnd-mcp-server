@@ -181,21 +181,30 @@ export class Encounter {
     }
     const names = new Set<string>()
     for (const c of combatants) {
+      if (typeof c.name !== "string" || c.name.trim() === "") {
+        throw new Error("Combatant name can't be empty.")
+      }
       if (names.has(c.name)) {
         throw new Error(`Duplicate combatant name "${c.name}" -- give each combatant a unique name (e.g. "${c.name} 1", "${c.name} 2").`)
       }
       names.add(c.name)
-      if (c.maxHp <= 0) {
+      if (!Number.isFinite(c.maxHp) || c.maxHp <= 0) {
         throw new Error(`Combatant "${c.name}"'s maxHp must be positive, got ${c.maxHp}.`)
       }
-      if (c.hp > c.maxHp) {
+      if (!Number.isFinite(c.hp) || c.hp > c.maxHp) {
         throw new Error(`Combatant "${c.name}"'s hp (${c.hp}) can't exceed maxHp (${c.maxHp}).`)
       }
       if (c.hp < 0) {
         throw new Error(`Combatant "${c.name}"'s hp can't be negative, got ${c.hp}.`)
       }
-      if (c.ac <= 0) {
+      if (!Number.isFinite(c.ac) || c.ac <= 0) {
         throw new Error(`Combatant "${c.name}"'s ac must be positive, got ${c.ac}.`)
+      }
+      if (!Number.isFinite(c.initiative)) {
+        throw new Error(`Combatant "${c.name}"'s initiative must be finite, got ${c.initiative}.`)
+      }
+      if (!Number.isFinite(c.xp) || c.xp < 0) {
+        throw new Error(`Combatant "${c.name}"'s xp can't be negative, got ${c.xp}.`)
       }
     }
 
@@ -212,6 +221,7 @@ export class Encounter {
 
   /** Adjusts battlefield Menace Points (clamped >= 0). */
   adjustMenace(delta: number): number {
+    if (!Number.isFinite(delta)) return this.menacePoints
     this.menacePoints = Math.max(0, Math.round(this.menacePoints + delta))
     return this.menacePoints
   }
@@ -230,7 +240,7 @@ export class Encounter {
    * isn't dead (they roll death saves on their turn). A monster/ad-hoc combatant at 0 hp is out.
    */
   private takesTurn(c: Combatant): boolean {
-    return !c.isDead && (c.hp > 0 || c.isPersistedCharacter)
+    return !isCombatantDead(c) && (c.hp > 0 || c.isPersistedCharacter)
   }
 
   /**
@@ -307,13 +317,15 @@ export class Encounter {
    * returns exactly `count` entries, repeating a combatant when it acts again within the window.
    */
   upcomingTurns(count = 3): UpcomingTurn[] {
+    if (!Number.isFinite(count) || count <= 0) return []
+    const steps = Math.min(100, Math.floor(count))
     if (this.combatants.filter(c => this.takesTurn(c)).length <= 1) {
       return []
     }
     const result: UpcomingTurn[] = []
     let turnIndex = this.turnIndex
     let round = this.round
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < steps; i++) {
       const scan = this.scanForward(turnIndex)
       turnIndex = scan.turnIndex
       round += scan.roundsAdvanced
@@ -328,7 +340,7 @@ export class Encounter {
   }
 
   applyDamage(targetName: string, damage: number): Combatant {
-    if (damage < 0) throw new Error(`Damage can't be negative, got ${damage}.`)
+    if (!Number.isFinite(damage) || damage < 0) throw new Error(`Damage can't be negative, got ${damage}.`)
     const target = this.combatantNamed(targetName)
     target.hp = Math.max(0, target.hp - damage)
     this.version++
@@ -336,7 +348,7 @@ export class Encounter {
   }
 
   heal(targetName: string, amount: number): Combatant {
-    if (amount < 0) throw new Error(`Healing can't be negative, got ${amount}.`)
+    if (!Number.isFinite(amount) || amount < 0) throw new Error(`Healing can't be negative, got ${amount}.`)
     const target = this.combatantNamed(targetName)
     target.hp = Math.min(target.maxHp, target.hp + amount)
 
@@ -345,14 +357,16 @@ export class Encounter {
   }
 
   /**
-   * Directly sets a combatant's hp, clamped at 0 (matching applyDamage's clamp). Unlike
-   * applyDamage/heal, this doesn't compute the new value itself -- it's the sync point a caller
-   * uses when hp was already correctly computed elsewhere (e.g. a persisted Character's
-   * tempHP-aware takeDamage()), so the in-combat Combatant.hp doesn't drift from that value.
+   * Directly sets a combatant's hp, clamped to `[0, target.maxHp]` (matching applyDamage/heal and
+   * keeping snapshots valid for Encounter.fromJSON). Unlike applyDamage/heal, this doesn't compute
+   * the new value itself -- it's the sync point a caller uses when hp was already correctly computed
+   * elsewhere (e.g. a persisted Character's tempHP-aware takeDamage()), so the in-combat Combatant.hp
+   * doesn't drift from that value.
    */
   setHp(targetName: string, hp: number): Combatant {
+    if (!Number.isFinite(hp)) throw new Error(`HP must be a finite number, got ${hp}.`)
     const target = this.combatantNamed(targetName)
-    target.hp = Math.max(0, hp)
+    target.hp = Math.min(target.maxHp, Math.max(0, hp))
 
     this.version++
     return target
@@ -433,9 +447,18 @@ export class Encounter {
   /** Rebuilds a saved encounter, re-running the constructor's roster checks, then restoring its turn state. */
   static fromJSON(snapshot: EncounterSnapshot): Encounter {
     const encounter = new Encounter(snapshot.combatants)
-    encounter.turnIndex = snapshot.turnIndex
-    encounter.round = snapshot.round
-    encounter.version = snapshot.version
+    encounter.turnIndex =
+      typeof snapshot.turnIndex === "number" && Number.isInteger(snapshot.turnIndex) && snapshot.turnIndex >= 0
+        ? snapshot.turnIndex
+        : 0
+    encounter.round =
+      typeof snapshot.round === "number" && Number.isInteger(snapshot.round) && snapshot.round >= 1
+        ? snapshot.round
+        : 1
+    encounter.version =
+      typeof snapshot.version === "number" && Number.isInteger(snapshot.version) && snapshot.version >= 0
+        ? snapshot.version
+        : 0
     if (snapshot.battleMap) encounter.battleMap = snapshot.battleMap
     if (snapshot.lastMoves) encounter.lastMoves = snapshot.lastMoves
     if (snapshot.recentEvents) encounter.recentEvents = snapshot.recentEvents
@@ -462,13 +485,14 @@ export class Encounter {
     }
   }
 
-  /** Appends a compact combat event to the Battle Map activity ring buffer (capped at 12; does not bump version separately). */
+  /** Appends a compact combat event to the Battle Map activity ring buffer (capped at 12) and bumps version. */
   recordEvent(event: Omit<CombatEvent, "round">): void {
     if (!this.recentEvents) this.recentEvents = []
     this.recentEvents.push({ round: this.round, ...event })
     if (this.recentEvents.length > 12) {
       this.recentEvents = this.recentEvents.slice(-12)
     }
+    this.version++
   }
 
   /** Attach, replace, or clear the encounter's 2D battle map state. */
@@ -570,6 +594,14 @@ export class Encounter {
   /** Reveal a rectangular region of cells under fog of war (enabling fog if desired is left to caller). */
   revealFogRect(rect: FogRect): FogRect {
     const map = this.assertBattleMap()
+    if (
+      !Number.isFinite(rect.x) ||
+      !Number.isFinite(rect.y) ||
+      !Number.isFinite(rect.w) ||
+      !Number.isFinite(rect.h)
+    ) {
+      throw new Error(`Invalid fog rectangle coordinates: (${rect.x}, ${rect.y}, ${rect.w}, ${rect.h}).`)
+    }
     const x = Math.max(0, Math.min(map.config.widthCells - 1, Math.round(rect.x)))
     const y = Math.max(0, Math.min(map.config.heightCells - 1, Math.round(rect.y)))
     const clamped: FogRect = {
@@ -610,7 +642,7 @@ export class Encounter {
     if (combatant.isPersistedCharacter) {
       throw new Error(`${combatant.name} is a saved character; trade with character_item instead.`)
     }
-    if (combatant.hp > 0) {
+    if (combatant.hp > 0 && !isCombatantDead(combatant)) {
       throw new Error(`${combatant.name} is still standing. Lifting something from a living creature is a Sleight of Hand check.`)
     }
     if (combatant.looted) throw new Error(`${combatant.name} has already been searched.`)
@@ -645,16 +677,24 @@ export class Encounter {
   /** The "enemy" rule end_encounter shares: not party, and not on a party member's team (an ally). `isParty` defaults to every persisted character. */
   enemyFilter(isParty: (c: Combatant) => boolean = c => c.isPersistedCharacter): (c: Combatant) => boolean {
     const partyTeams = new Set(
-      this.combatants.filter(c => isParty(c) && c.team !== undefined).map(c => c.team),
+      this.combatants.filter(c => isParty(c)).map(c => normalizeTeam(c.team)).filter((t): t is string => t !== undefined),
     )
-    return c => !isParty(c) && !(c.team !== undefined && partyTeams.has(c.team))
+    return c => {
+      if (isParty(c)) return false
+      const team = normalizeTeam(c.team)
+      if (team !== undefined && partyTeams.has(team)) return false
+      // When party members have no explicit team (e.g. auto-added PCs alongside a team-tagged ally),
+      // non-persisted combatants explicitly on team "party" still count as party-allied.
+      if (partyTeams.size === 0 && !c.isPersistedCharacter && team === "party") return false
+      return true
+    }
   }
 
-  /** XP of every downed enemy (see enemyFilter): allies and party members pay nothing. */
+  /** XP of every downed or dead enemy (see enemyFilter): allies and party members pay nothing. */
   totalXPEarned(isParty: (c: Combatant) => boolean = c => c.isPersistedCharacter): number {
     const isEnemy = this.enemyFilter(isParty)
     return this.combatants
-      .filter(c => c.hp <= 0 && isEnemy(c))
+      .filter(c => (c.hp <= 0 || isCombatantDead(c)) && isEnemy(c))
       .reduce((total, c) => total + c.xp, 0)
   }
 
@@ -669,12 +709,22 @@ export class Encounter {
    * informational either way: never auto-ends the encounter.
    */
   isCombatOver(): boolean {
-    const conscious = this.combatants.filter(c => c.hp > 0 && !c.isDead)
-    const teamsInUse = new Set(this.combatants.map(c => c.team)).size > 1
+    const conscious = this.combatants.filter(c => c.hp > 0 && !isCombatantDead(c))
+    const teamsInUse = new Set(this.combatants.map(c => normalizeTeam(c.team))).size > 1
     return teamsInUse
-      ? new Set(conscious.map(c => c.team)).size <= 1
+      ? new Set(conscious.map(c => normalizeTeam(c.team))).size <= 1
       : conscious.length <= 1
   }
+}
+
+/** True when a combatant is explicitly marked dead or has reached 2024 Exhaustion level 6. */
+export function isCombatantDead(c: Pick<Combatant, "isDead" | "conditions">): boolean {
+  return Boolean(c.isDead) || (c.conditions?.some(cond => cond.name.trim().toLowerCase() === "exhaustion" && (cond.level ?? 0) >= 6) ?? false)
+}
+
+function normalizeTeam(team: string | undefined): string | undefined {
+  const clean = team?.trim().toLowerCase()
+  return clean || undefined
 }
 
 export interface XPThresholds {
@@ -754,6 +804,9 @@ export function suggestEncounterDifficulty(
   partyLevels: number[],
   monsterXPs: number[],
 ): EncounterDifficultyResult {
+  if (partyLevels.length === 0) {
+    throw new Error("partyLevels must contain at least one party member level (valid range: 1-20).")
+  }
   const partyThresholds = partyLevels.reduce<XPThresholds>(
     (totals, level) => {
       const t = XP_THRESHOLDS_BY_LEVEL[level]
@@ -770,6 +823,11 @@ export function suggestEncounterDifficulty(
     { easy: 0, medium: 0, hard: 0, deadly: 0 },
   )
 
+  for (const xp of monsterXPs) {
+    if (!Number.isFinite(xp) || xp < 0) {
+      throw new Error(`Monster XP must be a non-negative finite number, got ${xp}.`)
+    }
+  }
   const totalMonsterXP = monsterXPs.reduce((sum, xp) => sum + xp, 0)
   const adjustedXP = totalMonsterXP * encounterMultiplier(monsterXPs.length, partyLevels.length)
 

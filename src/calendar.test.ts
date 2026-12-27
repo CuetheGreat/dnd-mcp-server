@@ -155,7 +155,18 @@ describe("Calendar of Harptos (Forgotten Realms)", () => {
 
     assert.throws(() => setWorldClock(undefined, { month: "Hammer", festival: "Midwinter" }), /not both/)
     assert.throws(() => advanceWorldClock(c1, { until: "dawn", hours: 2 }), /not both/)
+    assert.throws(() => advanceWorldClock(c1, { until: "teatime" as never }), /Unknown until target/)
     assert.throws(() => advanceWorldClock(c1, { hours: 0 }), /at least 1 minute/)
     assert.equal(normalizeWorldClock(undefined), undefined)
+
+    // O(1) 4-year cycle skipping handles huge multi-millennium jumps instantly and accurately
+    const start = setWorldClock(undefined, { year: 1492, month: "Hammer", day: 1, hour: 0 })
+    const millennium = advanceWorldClock(start, { days: 1461 * 10000 }) // exactly 40,000 years
+    assert.equal(millennium.view.year, 41492)
+    assert.equal(millennium.view.month, "Hammer")
+    assert.equal(millennium.view.day, 1)
+
+    // decodeHarptosDate guards NaN safely
+    assert.equal(decodeHarptosDate(1492, Number.NaN).day, 1)
   })
 })

@@ -246,3 +246,24 @@ describe("rollD20 critOn", () => {
     }
   });
 });
+
+describe("dice parser & validation edge cases", () => {
+  test("parseNotation accepts spaces around +/- modifiers (2024 SRD spell format)", () => {
+    assert.deepEqual(parseNotation("4d8 + 15"), { count: 4, sides: 8, modifier: 15 });
+    assert.deepEqual(parseNotation("2d6 - 1"), { count: 2, sides: 6, modifier: -1 });
+    assert.throws(() => parseNotation("1d20 + 1001"), DiceNotationError);
+  });
+
+  test("fixed damage rejects huge numbers and rollDamage rejects non-finite flatBonus", () => {
+    assert.throws(() => rollDamage("1001"), DiceNotationError);
+    assert.throws(() => rollDamage("99999999999999999999"), DiceNotationError);
+    assert.throws(() => rollDamage("1d6", false, false, false, Number.NaN), DiceNotationError);
+  });
+
+  test("oracleResult validates roll range and weightedPick rejects infinite weights", () => {
+    assert.throws(() => oracleResult(0, "even"), /integer from 1 to 100/);
+    assert.throws(() => oracleResult(101, "even"), /integer from 1 to 100/);
+    assert.throws(() => oracleResult(Number.NaN, "even"), /integer from 1 to 100/);
+    assert.throws(() => weightedPick(["a", "b"], e => (e === "a" ? Infinity : 1)), /no positively weighted/);
+  });
+});

@@ -237,4 +237,41 @@ describe("monsterTactics", () => {
     assert.equal(wise.rallyCheck?.rallied, true)
     assert.equal(panicky.rallyCheck?.rallied, false)
   })
+
+  test("ad-hoc party hero taking damage lowers enemy Menace, swarm of beasts infers beast role, dragons don't infer caster, and NaN inputs stay safe", () => {
+    const enc = startEncounter(null, [
+      { name: "Hero", ac: 15, hp: 20, maxHp: 20, modifier: 2, team: "party" },
+      { name: "Goblin 1", ac: 15, hp: 7, maxHp: 7, modifier: 2, xp: 50, team: "enemies" },
+      { name: "Goblin 2", ac: 15, hp: 7, maxHp: 7, modifier: 2, xp: 50, team: "enemies" },
+    ])
+    enc.adjustMenace(40)
+    applyEncounterDamage(enc, "Hero", 5)
+    assert.equal(enc.menacePoints, 40 - enc.menaceStep, "hurting an ad-hoc party hero must lower enemy Menace")
+
+    const swarm = resolveMonsterTactics(
+      { combatantName: "Swarm of Rats", hp: 24, maxHp: 24, menacePoints: 0, creatureType: "swarm of Tiny beasts", intelligence: 2 },
+      seq(0.55),
+    )
+    assert.equal(swarm.role, "beast")
+    assert.doesNotMatch(swarm.action, /weapon/i)
+
+    const dragon = resolveMonsterTactics(
+      { combatantName: "Red Dragon", hp: 256, maxHp: 256, menacePoints: 0, creatureType: "dragon", intelligence: 16, hasSpecial: true },
+      seq(0.30),
+    )
+    assert.notEqual(dragon.role, "caster")
+
+    const waryZeroMenace = resolveMonsterTactics(
+      { combatantName: "Wounded Orc", hp: 10, maxHp: 15, menacePoints: 0, creatureType: "humanoid", intelligence: 8 },
+      seq(0.90),
+    )
+    assert.doesNotMatch(waryZeroMenace.guidance, /High Menace/)
+
+    const nanSafe = resolveMonsterTactics(
+      { combatantName: "Buggy", hp: Number.NaN, maxHp: Number.NaN, menacePoints: Number.NaN, intelligence: Number.NaN },
+      seq(0.5),
+    )
+    assert.equal(Number.isFinite(nanSafe.total), true)
+    assert.equal(Number.isFinite(nanSafe.hpPercent), true)
+  })
 })

@@ -44,4 +44,9 @@ describe("adjacent swaps", () => {
   test("a swapped pair of letters counts as one typo", () => {
     assert.equal(fuzzyMatch("Thron", ["Thorn", "Pike"]), "Thorn");
   });
+
+  test("duplicate candidates (including case variants) do not cause false ties", () => {
+    assert.equal(fuzzyMatch("goblin", ["Goblin", "goblin", "Orc"]), "Goblin");
+    assert.equal(fuzzyMatch("goblyn", ["Goblin", "goblin", "Orc"]), "Goblin");
+  });
 });

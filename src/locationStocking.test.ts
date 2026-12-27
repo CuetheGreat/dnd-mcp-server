@@ -70,5 +70,25 @@ describe("locationStocking", () => {
     assert.equal(resolveTierFormulas("Deduct (tier x d4) damage and roll (tier x d4) hit dice.", 2), "Deduct 2d4 damage and roll 2d4 hit dice.")
     assert.equal(resolveTierFormulas("Take (tier x 2) d8 poison damage or (tier) d6 lightning damage.", 3), "Take 6d8 poison damage or 3d6 lightning damage.")
     assert.equal(resolveTierFormulas("Encounter (tier x 1) thugs and pass a DC 13 Wisdom + tier (Animal Handling) check.", 2), "Encounter 2 thugs and pass a DC 15 Wisdom (Animal Handling) check.")
+    assert.equal(resolveTierFormulas("Pay 5 gp per tier or gain +1 per tier for tier * 10 minutes.", 3), "Pay 15 gp or gain +3 for 30 minutes.")
+  })
+
+  test("handles NaN partyLevel safely, avoids duplicate room dressing, reaches signs_only in special rooms, and guards invalid terrain", () => {
+    assert.equal(partyTierForLevel(Number.NaN), 1)
+
+    // dInhab = 3 (roll 0.2) in dungeon_special_room -> signs_only (was unreachable before)
+    // dTreas = 7 (roll 0.55) -> 2 distinct itemDressing entries even when rng returns 0 repeatedly
+    const res = stockLocation(
+      { context: "dungeon_special_room", partyLevel: 5 },
+      seq(0.1, 0.2, 0.1, 0.1, 0.55, 0.1, 0, 0, 0, 0, 0, 0, 0),
+    )
+    assert.equal(res.inhabitants.status, "signs_only")
+    assert.equal(res.treasure.status, "dressing_only")
+    assert.equal(res.treasure.itemDressing?.length, 2)
+    assert.notEqual(res.treasure.itemDressing![0], res.treasure.itemDressing![1])
+
+    // Invalid runtime terrain falls back safely instead of crashing
+    const wild = stockLocation({ context: "wilderness", terrain: "volcano" as never }, () => 0.1)
+    assert.match(wild.architecture.description, /^Forest feature:/)
   })
 })

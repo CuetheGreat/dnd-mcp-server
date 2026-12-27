@@ -6,6 +6,7 @@
  * rather than being folded into srd.ts. No MCP/transport imports, no network access.
  */
 
+import fs from "fs"
 import path from "path"
 import { fileURLToPath } from "url"
 import { z } from "zod"
@@ -61,8 +62,33 @@ function homebrewArmor(): Array<HomebrewArmor & { ac_display: string; homebrew: 
     })
 }
 
+function findWithExtraHomebrew<T extends { name: string }>(
+  category: string,
+  label: string,
+  name: string,
+  extras: T[],
+): unknown {
+  const slug = srdSlugify(name)
+  if (!slug) throw new Error(`SRD 2024 ${label} "${name}" not found`)
+  const exactExtra = extras.find(e => srdSlugify(e.name) === slug)
+  if (exactExtra) return exactExtra
+  const filePath = srdFileFor(path.join(srd2024Dir, category), name)
+  if (filePath) return readJson(filePath)
+  const extraBySlug = new Map(extras.map(e => [srdSlugify(e.name), e]))
+  const categoryDir = path.join(srd2024Dir, category)
+  const slugs = fs
+    .readdirSync(categoryDir)
+    .filter(file => file.endsWith(".json"))
+    .map(file => file.slice(0, -".json".length))
+  const match = fuzzyMatch(slug, [...slugs, ...extraBySlug.keys()])
+  if (match) {
+    return extraBySlug.get(match) ?? readJson(path.join(categoryDir, `${match}.json`))
+  }
+  throw new Error(`SRD 2024 ${label} "${name}" not found`)
+}
+
 export function findArmor2024(name: string): unknown {
-  return homebrewArmor().find(a => srdSlugify(a.name) === srdSlugify(name)) ?? findResource("armor", "armor", name)
+  return findWithExtraHomebrew("armor", "armor", name, homebrewArmor())
 }
 
 /** SRD armor names plus homebrew armor (see homebrewArmor). */
@@ -125,7 +151,8 @@ function tableMechanics(name: string): ItemMechanics | undefined {
   mechanicsTable ??= new Map(
     Object.entries(readJson<Record<string, ItemMechanics>>(path.join(srd2024Dir, "../magic-item-mechanics.json"))).map(([k, v]) => [srdSlugify(k), v]),
   )
-  return mechanicsTable.get(srdSlugify(name))
+  const found = mechanicsTable.get(srdSlugify(name))
+  return found ? structuredClone(found) : undefined
 }
 
 /** Built-in values with the table's laid over them field by field; undefined when neither knows anything. */
@@ -194,7 +221,7 @@ export function wornArmor(name: string, baseArmorName?: string): WornArmor | und
 const homebrewWeapons = () => [...readHomebrew("equipment"), ...readHomebrew("magic-items")].filter(isWeapon)
 
 export function findWeapon2024(name: string): unknown {
-  return homebrewWeapons().find(w => srdSlugify(w.name) === srdSlugify(name)) ?? findResource("weapons", "weapon", name, { category: "equipment", keep: isWeapon })
+  return findWithExtraHomebrew("weapons", "weapon", name, homebrewWeapons())
 }
 
 type DamagePart = { damage_dice: string; damage_type: { name: string } }
@@ -263,7 +290,7 @@ const AMMO_PACKS = new Map([["arrow", "Arrows (20)"], ["bolt", "Bolts (20)"], ["
 
 /** The 2024 equipment pack a weapon fires, from its Ammunition detail ("Range 150/600; Arrow" -> "Arrows (20)"), if any. */
 export function ammunitionFor(weaponName: string): string | undefined {
-  const properties = exactWeapon(weaponName)?.properties
+  const properties = (exactWeapon(weaponName) ?? magicWeapon2024(weaponName)?.weapon ?? undefined)?.properties
   const ammo = properties?.find(p => p.property?.name === "Ammunition")?.detail?.split(";")[1]?.trim().toLowerCase() ?? ""
   // The Pistol and Musket fire Bullets too; a Loading bullet weapon is a firearm, the Sling isn't.
   if (ammo === "bullet" && properties!.some(p => p.property?.name === "Loading")) return "Bullets, Firearm (10)"
@@ -308,7 +335,10 @@ function attunementClasses(detail: string | null | undefined): string[] | undefi
   if (!by) return undefined
   if (/spellcaster/i.test(by)) return SPELLCASTERS
   const classes = listResourceNames("classes")
-  const named = by.split(/,\s*(?:or\s+)?|\s+or\s+/).map(s => s.replace(/^an?\s+/, "").trim()).filter(c => classes.includes(c))
+  const named = by
+    .split(/,\s*(?:or\s+)?|\s+or\s+/)
+    .map(s => s.replace(/^an?\s+/, "").replace(/\.+$/, "").trim())
+    .filter(c => classes.includes(c))
   return named.length > 0 ? named : undefined
 }
 
@@ -332,7 +362,8 @@ export function magicItemUseLookup(): (name: string) => MagicItemUse | undefined
     const homebrew = homebrewBySlug.get(srdSlugify(name))
     if (homebrew) return homebrewItemUse(homebrew)
     if (!srdItemUse.has(name)) srdItemUse.set(name, srdMagicItemUse(name))
-    return srdItemUse.get(name)
+    const cached = srdItemUse.get(name)
+    return cached ? structuredClone(cached) : undefined
   }
 }
 
@@ -499,7 +530,7 @@ let srdMagicItems2024: { name: string; rarity: string }[] | undefined
 export function listMagicItems2024(): { name: string; rarity: string; homebrew?: true }[] {
   // Read once, as srd.ts's listMagicItems: only homebrew can change at runtime.
   srdMagicItems2024 ??= nameAndRarity(readCategory<RarityEntry>(srd2024Dir, "magic-items"))
-  return [...srdMagicItems2024, ...nameAndRarity(readHomebrew<RarityEntry>("magic-items"))].sort(byName)
+  return [...srdMagicItems2024.map(i => ({ ...i })), ...nameAndRarity(readHomebrew<RarityEntry>("magic-items"))].sort(byName)
 }
 
 /**

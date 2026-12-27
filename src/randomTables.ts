@@ -110,8 +110,15 @@ export function rollNPC(rng: Rng = Math.random, recent: Partial<Record<"npcWants
     const left = rows.filter(r => !skip.includes(r))
     return uniformPick(left.length ? left : rows, rng)
   }
-  const takenWords = taken.flatMap(n => n.toLowerCase().split(/\s+/))
-  const freshName = (rows: string[]) => fresh(rows, rows.filter(r => takenWords.includes(r.toLowerCase())))
+  const takenWords = new Set(
+    taken.flatMap(n =>
+      (n.toLowerCase().match(/[a-z0-9']+/g) ?? []).flatMap(w => {
+        const base = w.replace(/'s$/i, "").replace(/^'+|'+$/g, "")
+        return base && base !== w ? [w, base] : base ? [base] : []
+      }),
+    ),
+  )
+  const freshName = (rows: string[]) => fresh(rows, rows.filter(r => takenWords.has(r.toLowerCase())))
   const att = weightedPick(SOCIAL_ATTITUDES, e => e.weight, rng).value
   const dcStr = att.dcModifier === 0 ? "0 social DC" : `${att.dcModifier > 0 ? "+" : ""}${att.dcModifier} social DC`
   return {
@@ -178,6 +185,9 @@ export function rollEncounter(
   } = {},
   rng: Rng = Math.random,
 ): RolledEncounter {
+  if (partyLevels.length === 0 || partyLevels.some(l => !Number.isFinite(l) || l < 1)) {
+    throw new Error("partyLevels must contain at least one valid level (>= 1).")
+  }
   const weights = options.weights ?? DIFFICULTY_WEIGHTS
   const difficulties = Object.keys(weights) as RollableDifficulty[]
   const type = options.type?.trim().toLowerCase()

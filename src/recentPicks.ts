@@ -27,7 +27,15 @@ const legacyFile = () => path.join(dataDir, "mcguffin-history.json")
 
 function read(file: string): RecentPicks {
   try {
-    return readJson<RecentPicks>(file)
+    const parsed = readJson<unknown>(file)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+    const out: RecentPicks = {}
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(val)) {
+        out[key] = val.filter((v): v is string => typeof v === "string")
+      }
+    }
+    return out
   } catch {
     // A damaged history only costs variety, never a roll: start over.
     return {}
@@ -52,7 +60,10 @@ export function saveRecentPicks(recent: RecentPicks): void {
 export function rememberPicks(picks: Pick[]): void {
   if (picks.length === 0) return
   const recent = loadRecentPicks()
-  for (const { table, value, keep } of picks) recent[table] = [...(recent[table] ?? []).filter(v => v !== value), value].slice(-keep)
+  for (const { table, value, keep } of picks) {
+    const limit = Number.isFinite(keep) ? Math.max(0, Math.round(keep)) : 0
+    recent[table] = limit === 0 ? [] : [...(recent[table] ?? []).filter(v => v !== value), value].slice(-limit)
+  }
   saveRecentPicks(recent)
 }
 

@@ -489,7 +489,7 @@
     { "name": "Shaken Nerves", "duration": "charges", "charges": 1, "effect": "Disadvantage on your next saving throw against Fear or your next Initiative roll.", "removal": "Clears once triggered." },
     { "name": "Minor Hex of Clumsiness", "duration": "short_rest", "effect": "First natural 2-4 on an ability check before a short rest counts as an extra complication." },
     { "name": "Chill in the Bones", "duration": "long_rest", "effect": "Walking speed reduced by 5 ft until warmed by a full rest or magical healing." },
-    { "name": "Fickle Weave", "duration": "charges", "charges": 1, "effect": "The next leveled spell you cast triggers a harmless or mildly inconvenient minor arcane surge (DM rolls spark)." },
+    { "name": "Fickle Arcana", "duration": "charges", "charges": 1, "effect": "The next leveled spell you cast triggers a harmless or mildly inconvenient minor arcane surge (DM rolls spark)." },
     { "name": "Sour Reputation", "duration": "quest", "effect": "+2 DC on Persuasion checks with locals in the current settlement until cleared.", "removal": "Pay restitution, clear your name, or leave town." },
     { "name": "Heavy Fatigue", "duration": "long_rest", "effect": "Disadvantage on forced-march CON checks and camp Survival checks until a full undisturbed rest." },
     { "name": "Bitter Blood", "duration": "charges", "charges": 1, "effect": "The next healing potion or spell you receive restores 1d4 fewer HP (minimum 1)." },
@@ -568,7 +568,7 @@
     "Scouts spotted fresh campfires up by the old quarry where nobody has worked stone in ten years.",
     "A local apothecary is paying double coin for clean silverweed or rare cavern moss, no questions asked.",
     "The garrison sergeant doubled night patrols at the east gate after someone pried the iron grate.",
-    "A wealthy merchant's heir is quietly hiring discrete escorts for a trip off the main road.",
+    "A wealthy merchant's heir is quietly hiring discreet escorts for a trip off the main road.",
     "Stray dogs refuse to go near the abandoned millhouse after dusk.",
     "Two rival guild masters nearly came to blows in the square over a mislabeled cargo manifest.",
     "An old hermit who lives past the timberline came into town warning of poisoned wells.",
@@ -600,7 +600,7 @@
       "A wet cargo net snaps overhead, dumping heavy salt casks across the quay."
     ],
     "slums": [
-      "A gang lookout whistles twice from a roof eaves as toughs step out to collect a 'street toll'.",
+      "A gang lookout whistles twice from the roof eaves as toughs step out to collect a 'street toll'.",
       "A frantic neighbor begs for help after a roof beam caves in over a cellar room.",
       "Fences scatter into three alleys when a lantern patrol turns the corner unexpectedly."
     ],
