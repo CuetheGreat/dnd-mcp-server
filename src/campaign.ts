@@ -14,9 +14,11 @@ import {
 } from "./calendar.js"
 import { normalizeAtlas, type CampaignAtlas } from "./atlas.js"
 import { expireCampaignEffectsOnRest, normalizeCampaignEffects, type CampaignEffect } from "./boonsBanesFate.js"
+import { normalizeFactions, renownRank, type FactionStanding } from "./downtime.js"
 import { type EncounterClock, type Tempo, encounterClockView, newClock, normalizeClock } from "./encounterClock.js"
 import { fuzzyMatch } from "./fuzzyMatch.js"
 import { normalizeDiscoveredClues, type DiscoveredClue } from "./investigation.js"
+import { normalizeSettlementProfile, type SettlementProfile } from "./settlements.js"
 import { normalizeSkillChallenge, type SkillChallengeState } from "./skillChallenge.js"
 import { slugifyName } from "./slug.js"
 import { splitTopics } from "./topics.js"
@@ -89,6 +91,8 @@ export interface Location {
   notes?: string
   /** What wanders here, for encounter_check/roll_encounter without a type: SRD monster types, or "monster:<exact SRD name>" for a story creature. */
   wanderers?: string[]
+  /** Optional procedural settlement metadata (size, lawfulness, disorderMod, districts). */
+  settlement?: SettlementProfile
 }
 
 export interface LogEntry {
@@ -194,6 +198,8 @@ export interface CampaignOptions {
   activeSkillChallenge?: SkillChallengeState
   /** Active temporary/charged/quest-long Boons and Banes affecting the party or a hero. */
   activeEffects?: CampaignEffect[]
+  /** Tracked faction and settlement renown standings. */
+  factions?: FactionStanding[]
 }
 
 /** A threat's pieces as they join a campaign: its villain and allies, places, quest (with escalation stages) and secrets. */
@@ -247,6 +253,7 @@ export class Campaign {
   discoveredClues: DiscoveredClue[]
   activeSkillChallenge?: SkillChallengeState
   activeEffects: CampaignEffect[]
+  factions: FactionStanding[]
 
   constructor(options: CampaignOptions) {
     if (options.name.trim() === "") {
@@ -258,7 +265,14 @@ export class Campaign {
     // Saves from before Quest.kind: a progress track is a MacGuffin's, a named villain drives a villain's quest.
     this.quests = (options.quests ?? []).map(q => (q.kind || !(q.progress || q.villain) ? q : { ...q, kind: q.progress ? "mcguffin" : "villain" }))
     this.npcs = options.npcs ?? []
-    this.locations = (options.locations ?? []).map(l => (l.wanderers === undefined ? l : { ...l, wanderers: wandererList(l.wanderers) }))
+    this.locations = (options.locations ?? []).map(l => {
+      const settlement = normalizeSettlementProfile(l.settlement)
+      return {
+        ...l,
+        ...(l.wanderers !== undefined ? { wanderers: wandererList(l.wanderers) } : {}),
+        ...(settlement ? { settlement } : {}),
+      }
+    })
     this.log = options.log ?? []
     this.partyMembers = options.partyMembers ?? []
     this.stakes = options.stakes
@@ -285,6 +299,32 @@ export class Campaign {
     this.discoveredClues = normalizeDiscoveredClues(options.discoveredClues) ?? []
     this.activeSkillChallenge = normalizeSkillChallenge(options.activeSkillChallenge)
     this.activeEffects = normalizeCampaignEffects(options.activeEffects) ?? []
+    this.factions = normalizeFactions(options.factions) ?? []
+  }
+
+  /** Creates or updates a faction's renown standing (accepts either relative delta or absolute renown). */
+  upsertFaction(name: string, options: { delta?: number; renown?: number; notes?: string } = {}): FactionStanding {
+    const clean = name.trim()
+    if (!clean) throw new Error("Faction name can't be empty.")
+    const idx = indexNamed(this.factions, clean)
+    const existing = idx >= 0 ? this.factions[idx] : undefined
+    const nextRenown =
+      options.renown !== undefined
+        ? Math.round(options.renown)
+        : (existing?.renown ?? 0) + Math.round(options.delta ?? 0)
+    const updated: FactionStanding = {
+      name: existing?.name ?? clean,
+      renown: nextRenown,
+      rank: renownRank(nextRenown),
+      ...(options.notes !== undefined
+        ? (options.notes.trim() ? { notes: options.notes.trim() } : {})
+        : existing?.notes
+          ? { notes: existing.notes }
+          : {}),
+    }
+    if (idx >= 0) this.factions[idx] = updated
+    else this.factions.push(updated)
+    return updated
   }
 
   /** Records a discovered clue and awards Clue Points (default +1). */
@@ -758,6 +798,7 @@ export class Campaign {
       ...(this.discoveredClues.length > 0 ? { discoveredClues: this.discoveredClues } : {}),
       ...(this.activeSkillChallenge ? { activeSkillChallenge: this.activeSkillChallenge } : {}),
       ...(this.activeEffects.length > 0 ? { activeEffects: this.activeEffects } : {}),
+      ...(this.factions.length > 0 ? { factions: this.factions } : {}),
     }
   }
 }
@@ -946,6 +987,9 @@ export function campaignBrief<R>(campaign: Campaign, partyRoster: R[], recentLog
             ...(e.chargesLeft !== undefined ? { chargesLeft: e.chargesLeft } : {}),
           })),
         }
+      : {}),
+    ...(campaign.factions.length > 0
+      ? { factions: campaign.factions.map(f => ({ name: f.name, renown: f.renown, rank: f.rank })) }
       : {}),
     encounterClock: encounterClockView(campaign.encounterClock ?? newClock(), questPull(campaign)),
     currentSummary: campaign.currentSummary,

@@ -539,5 +539,94 @@
       "A lucrative commission from a respected ruler or guild arrives with advance coin.",
       "A distant relative leaves a modest holding, cottage, or workshop waiting to be claimed."
     ]
-  }
+  },
+  "quickCitizens": [
+    "A flour-dusted baker arguing softly over grain prices while carrying a warm basket",
+    "An off-duty watchman nursing a stiff knee and chewing pickled radish",
+    "A sharp-eyed scrivener clutching rolled deeds against the damp",
+    "A retired river pilot smoking a clay pipe and scanning strangers' boots",
+    "A breathless apprentice running an errand for a master smith or apothecary",
+    "A shrewd pawnbroker weighing small silver coins by feel",
+    "A street sweeper who notices who enters and leaves every alley",
+    "A gossiping washerwoman hanging heavy linen across a narrow court",
+    "A traveling muleteer greasing a squeaking wagon hub",
+    "A devout lay-acolyte collecting small alms in a dented copper bowl",
+    "A scarred ex-mercenary looking for quiet guard work",
+    "A theatrical bard tuning a battered cittern on an upturned crate",
+    "A worried herbalist searching for fresh spring water or clean jars",
+    "A brisk tax clerk ticking tallies off a wax tablet",
+    "A wary dock-hand coiling damp mooring rope",
+    "A streetwise urchin offering directions for a single copper",
+    "A well-dressed guild factor stepping carefully around puddles",
+    "A tired midwife returning home with a leather satchel",
+    "A cheerful cooper rolling a banded oak barrel down the cobbles",
+    "A quiet locksmith testing spare iron keys on a belt ring"
+  ],
+  "rumors": [
+    "Freight barges have been arriving half a day late, and boatmen blame lights moving beneath the water.",
+    "A magistrate's clerk vanished three nights ago with a locked strongbox and two pages cut from the tax ledger.",
+    "Scouts spotted fresh campfires up by the old quarry where nobody has worked stone in ten years.",
+    "A local apothecary is paying double coin for clean silverweed or rare cavern moss, no questions asked.",
+    "The garrison sergeant doubled night patrols at the east gate after someone pried the iron grate.",
+    "A wealthy merchant's heir is quietly hiring discrete escorts for a trip off the main road.",
+    "Stray dogs refuse to go near the abandoned millhouse after dusk.",
+    "Two rival guild masters nearly came to blows in the square over a mislabeled cargo manifest.",
+    "An old hermit who lives past the timberline came into town warning of poisoned wells.",
+    "A traveling relic-peddler sold three counterfeit charms before skipping town toward the next crossroads.",
+    "Hunters found iron traps laid along the public bridle path, sized for something much larger than deer.",
+    "A temple cellar wall cracked during last week's rain, revealing an older bricked-up passage behind it.",
+    "Militia deserters have been trading stamped army blankets in back-alley taverns.",
+    "A minor noble's prized signet was stolen during a feast, and the reward grows every morning.",
+    "Locals whisper that the ferryman carries hooded passengers across after midnight without lanterns.",
+    "Bells in the ruined hilltop chapel tolled twice at noon though the belfry has no rope."
+  ],
+  "urbanDisturbances": {
+    "general": [
+      "A runaway draft horse rattles a vegetable cart through the lane, forcing everyone to dive clear.",
+      "Two guild apprentices come to blows over a debt while onlookers bet coppers on the outcome.",
+      "A watch patrol halts traffic to search wagons for untaxed contraband.",
+      "A pickpocket bumps hard into a traveler's shoulder before bolting down a side alley.",
+      "A noisy street preacher denounces local officials, drawing a prickly crowd.",
+      "A shuttered upper loft bursts into cooking-grease smoke as neighbors scramble for buckets."
+    ],
+    "market": [
+      "A merchant accuses a customer of passing shaved silver coins, summoning the bailiff.",
+      "A broken crate spills live poultry across three stalls, turning the row into chaos.",
+      "A rare curio goes up for sudden loud bidding, drawing shady buyers out of the woodwork."
+    ],
+    "docks": [
+      "Rival stevedore crews block a gangplank over unpaid wages, clubs hidden under coats.",
+      "A customs barge intercepts a skiff drifting in without running lights.",
+      "A wet cargo net snaps overhead, dumping heavy salt casks across the quay."
+    ],
+    "slums": [
+      "A gang lookout whistles twice from a roof eaves as toughs step out to collect a 'street toll'.",
+      "A frantic neighbor begs for help after a roof beam caves in over a cellar room.",
+      "Fences scatter into three alleys when a lantern patrol turns the corner unexpectedly."
+    ],
+    "noble": [
+      "Liveried retainers shove commoners off the cobbles to clear way for a curtained carriage.",
+      "A hushed scandal erupts on a manor stoop as an outraged creditor demands entry.",
+      "A private duel of honor is about to begin behind a garden wall just out of watch sight."
+    ],
+    "temple": [
+      "Pilgrims surge around a weeping statue, arguing whether it is miracle or fraud.",
+      "An injured beggar collapses on the sanctuary steps, whispering a cryptic warning.",
+      "Two rival orders dispute jurisdiction over a sealed reliquary carried through the plaza."
+    ],
+    "tavern": [
+      "A high-stakes dice game turns sour when someone spots a weighted bone die.",
+      "A drunken sellsword challenges the quietest armed stranger in the room.",
+      "The barkeep quietly slides a bar across the back door as three hooded figures enter."
+    ]
+  },
+  "tavernPrefixes": [
+    "The Gilded", "The Crooked", "The Copper", "The Sunken", "The Briar", "The Iron",
+    "The Weary", "The Red", "The Silver", "The Salt", "The Broken", "The Lantern",
+    "The Quiet", "The Three", "The Black", "The Amber"
+  ],
+  "tavernSuffixes": [
+    "Oar", "Hound", "Kettle", "Barge", "Stag", "Crow", "Anvil", "Barrel",
+    "Spire", "Willow", "Pike", "Bell", "Hearth", "Fox", "Anchor", "Ferry"
+  ]
 }

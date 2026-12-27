@@ -1,0 +1,426 @@
+/**
+ * Procedural Settlement, District, Urban Disorder, Tavern, Rumor & Dynamic Merchant Generator.
+ *
+ * - Builds settlements (Thorp through Metropolis) with population, demographics, Law Strictness
+ *   & Disorder Modifier (-5 martial down to +4 lawless), and typed districts with disturbance DCs.
+ * - Rolls district disturbances adjusted by disorderMod plus quick street citizens.
+ * - Generates taverns with room/meal pricing, innkeep hooks, and rumors blending real campaign
+ *   quests/locations with local gossip.
+ * - Generates realistic merchant stock directly from SRD equipment & rarity-gated magic items,
+ *   always complying with srd.ts validateShopStock so stock plugs straight into NPC.shop / buy_item.
+ *
+ * Pure module: no MCP or transport imports.
+ */
+
+import { pickDistinct, rollDie, uniformPick, weightedPick, type Rng } from "./dice.js"
+import { itemValueInGold, listEquipment, listMagicItems, salePrice, validateShopStock } from "./srd.js"
+import { getToolboxList, loadToolboxDefaults, readLocalToolboxFile } from "./toolboxStore.js"
+
+export const SETTLEMENT_SIZES = [
+  "thorp",
+  "hamlet",
+  "village",
+  "small_town",
+  "large_town",
+  "small_city",
+  "large_city",
+  "metropolis",
+] as const
+export type SettlementSize = (typeof SETTLEMENT_SIZES)[number]
+
+export const LAW_STRICTNESS = ["lawless", "lax", "moderate", "strict", "martial"] as const
+export type LawStrictness = (typeof LAW_STRICTNESS)[number]
+
+export const MERCHANT_TYPES = [
+  "general",
+  "weaponsmith",
+  "armorer",
+  "alchemist",
+  "apothecary",
+  "magic",
+  "jeweler",
+  "scrolls",
+  "black_market",
+  "stables",
+] as const
+export type MerchantType = (typeof MERCHANT_TYPES)[number]
+
+export const MERCHANT_QUALITIES = ["poor", "modest", "wealthy", "aristocratic"] as const
+export type MerchantQuality = (typeof MERCHANT_QUALITIES)[number]
+
+export interface SettlementDistrict {
+  name: string
+  type: string
+  disturbanceDc: number
+}
+
+export interface SettlementProfile {
+  size: SettlementSize
+  population: number
+  lawStrictness: LawStrictness
+  /** Added to d20 urban disturbance checks (-5 martial police state to +4 lawless). */
+  disorderMod: number
+  demographics: string
+  districts: SettlementDistrict[]
+  notableFeature?: string
+}
+
+const SIZE_SPECS: Record<SettlementSize, { popMin: number; popMax: number; minDistricts: number; maxDistricts: number; maxGp: number; magicRarity: string[] }> = {
+  thorp: { popMin: 20, popMax: 80, minDistricts: 1, maxDistricts: 1, maxGp: 25, magicRarity: [] },
+  hamlet: { popMin: 81, popMax: 350, minDistricts: 1, maxDistricts: 2, maxGp: 50, magicRarity: [] },
+  village: { popMin: 351, popMax: 1000, minDistricts: 2, maxDistricts: 3, maxGp: 100, magicRarity: ["common"] },
+  small_town: { popMin: 1001, popMax: 3000, minDistricts: 3, maxDistricts: 4, maxGp: 250, magicRarity: ["common"] },
+  large_town: { popMin: 3001, popMax: 6000, minDistricts: 4, maxDistricts: 6, maxGp: 500, magicRarity: ["common", "uncommon"] },
+  small_city: { popMin: 6001, popMax: 15000, minDistricts: 6, maxDistricts: 8, maxGp: 1500, magicRarity: ["common", "uncommon"] },
+  large_city: { popMin: 15001, popMax: 35000, minDistricts: 8, maxDistricts: 11, maxGp: 5000, magicRarity: ["common", "uncommon", "rare"] },
+  metropolis: { popMin: 35001, popMax: 120000, minDistricts: 10, maxDistricts: 14, maxGp: 25000, magicRarity: ["common", "uncommon", "rare", "very rare"] },
+}
+
+const DISORDER_BY_LAW: Record<LawStrictness, number> = {
+  lawless: 4,
+  lax: 2,
+  moderate: 0,
+  strict: -2,
+  martial: -5,
+}
+
+const DEMOGRAPHICS = [
+  "Mostly local humans with a handful of dwarven smiths and halfling traders",
+  "Cosmopolitan river-port mix of humans, halflings, half-elves, and tieflings",
+  "Tight-knit frontier folk, wary of outsiders and proud of self-reliance",
+  "Dwarven and gnomish craft enclaves alongside human laborers and merchants",
+  "Elven-influenced border settlement with woodcarvers, herbalists, and scouts",
+  "Refugee-swollen crossroads where three regional dialects compete in every square",
+]
+
+const DISTRICT_TEMPLATES: { name: string; type: string; disturbanceDc: number }[] = [
+  { name: "Market Square", type: "market", disturbanceDc: 13 },
+  { name: "Guild Ward", type: "market", disturbanceDc: 15 },
+  { name: "Dockside / River Quay", type: "docks", disturbanceDc: 11 },
+  { name: "Old Quarter / Slums", type: "slums", disturbanceDc: 10 },
+  { name: "Temple Row", type: "temple", disturbanceDc: 16 },
+  { name: "High Terrace / Noble Ward", type: "noble", disturbanceDc: 17 },
+  { name: "Lantern Lane / Tavern Row", type: "tavern", disturbanceDc: 12 },
+  { name: "Gate Ward & Stables", type: "general", disturbanceDc: 13 },
+  { name: "Tanneries & Craft Yard", type: "general", disturbanceDc: 13 },
+  { name: "Scribes & Archive Court", type: "temple", disturbanceDc: 16 },
+  { name: "Garrison Yard", type: "noble", disturbanceDc: 17 },
+  { name: "Foreign / Caravan Quarter", type: "market", disturbanceDc: 12 },
+  { name: "Adventurers' & Mercenary Row", type: "tavern", disturbanceDc: 11 },
+  { name: "Foundry & Smithing Row", type: "general", disturbanceDc: 14 },
+]
+
+const NOTABLE_FEATURES = [
+  "An ancient stone bridge spanning a steep gorge with a tollhouse at the center",
+  "A bell tower whose cracked bronze bell rings out across every ward at dusk",
+  "Hot mineral springs channeled into public bathhouses and dye vats",
+  "A sprawling open-air stockyard and horse market held every tenday",
+  "Sunken foundation ruins visible beneath the oldest cellars",
+  "A fortified granary built around a dry medieval keep",
+  "Windmills crowding the western ridge, grinding grain day and night",
+  "A narrow timber canal network crisscrossed by footbridges and skiffs",
+]
+
+export function normalizeSettlementProfile(raw: unknown): SettlementProfile | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const s = raw as Record<string, unknown>
+  if (!SETTLEMENT_SIZES.includes(s.size as SettlementSize)) return undefined
+  const law = LAW_STRICTNESS.includes(s.lawStrictness as LawStrictness) ? (s.lawStrictness as LawStrictness) : "moderate"
+  const districts: SettlementDistrict[] = Array.isArray(s.districts)
+    ? s.districts
+        .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === "object" && typeof (d as { name?: unknown }).name === "string"))
+        .map(d => ({
+          name: String(d.name).trim(),
+          type: typeof d.type === "string" ? d.type.trim() : "general",
+          disturbanceDc: typeof d.disturbanceDc === "number" && Number.isFinite(d.disturbanceDc) ? Math.round(d.disturbanceDc) : 13,
+        }))
+    : []
+  return {
+    size: s.size as SettlementSize,
+    population: typeof s.population === "number" && Number.isFinite(s.population) ? Math.max(10, Math.round(s.population)) : 200,
+    lawStrictness: law,
+    disorderMod: typeof s.disorderMod === "number" && Number.isFinite(s.disorderMod) ? Math.round(s.disorderMod) : DISORDER_BY_LAW[law],
+    demographics: typeof s.demographics === "string" && s.demographics.trim() ? s.demographics.trim() : DEMOGRAPHICS[0],
+    districts,
+    ...(typeof s.notableFeature === "string" && s.notableFeature.trim() ? { notableFeature: s.notableFeature.trim() } : {}),
+  }
+}
+
+/** Generates a settlement profile (size, population, law strictness, disorderMod, districts, feature). */
+export function generateSettlement(
+  options: { name?: string; size?: SettlementSize; lawStrictness?: LawStrictness } = {},
+  rng: Rng = Math.random,
+): { name: string; profile: SettlementProfile; summaryLine: string } {
+  const sizeWeights: { value: SettlementSize; weight: number }[] = [
+    { value: "thorp", weight: 2 },
+    { value: "hamlet", weight: 4 },
+    { value: "village", weight: 5 },
+    { value: "small_town", weight: 4 },
+    { value: "large_town", weight: 3 },
+    { value: "small_city", weight: 2 },
+    { value: "large_city", weight: 1 },
+    { value: "metropolis", weight: 1 },
+  ]
+  const size = options.size ?? weightedPick(sizeWeights, s => s.weight, rng).value
+  const spec = SIZE_SPECS[size]
+  const population = spec.popMin + Math.floor(rng() * (spec.popMax - spec.popMin + 1))
+
+  const lawWeights: { value: LawStrictness; weight: number }[] = [
+    { value: "lawless", weight: 1 },
+    { value: "lax", weight: 3 },
+    { value: "moderate", weight: 5 },
+    { value: "strict", weight: 3 },
+    { value: "martial", weight: 1 },
+  ]
+  const lawStrictness = options.lawStrictness ?? weightedPick(lawWeights, l => l.weight, rng).value
+  const disorderMod = DISORDER_BY_LAW[lawStrictness]
+
+  const distCount = spec.minDistricts + Math.floor(rng() * (spec.maxDistricts - spec.minDistricts + 1))
+  const districts = pickDistinct(DISTRICT_TEMPLATES, distCount, rng)
+  const demographics = uniformPick(DEMOGRAPHICS, rng)
+  const notableFeature = uniformPick(NOTABLE_FEATURES, rng)
+  const name = options.name?.trim() || `${size.replace("_", " ")} settlement`
+
+  const profile: SettlementProfile = {
+    size,
+    population,
+    lawStrictness,
+    disorderMod,
+    demographics,
+    districts,
+    notableFeature,
+  }
+  const modStr = disorderMod === 0 ? "0" : `${disorderMod > 0 ? "+" : ""}${disorderMod}`
+  return {
+    name,
+    profile,
+    summaryLine: `Settlement "${name}" (${size.replace("_", " ")}, pop ~${population}, law: ${lawStrictness}, disorder ${modStr}, ${districts.length} district(s))`,
+  }
+}
+
+const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0
+
+/** Rolls an urban district disturbance check (d20 + disorderMod >= districtDc) plus a quick passerby citizen. */
+export function rollDistrictEvent(
+  options: { districtType?: string; disturbanceDc?: number; disorderMod?: number; dataRoot?: string } = {},
+  rng: Rng = Math.random,
+): {
+  districtType: string
+  roll: number
+  disorderMod: number
+  total: number
+  disturbanceDc: number
+  disturbanceTriggered: boolean
+  disturbance?: string
+  quickCitizen: string
+  summaryLine: string
+} {
+  const districtType = (options.districtType ?? "general").trim().toLowerCase()
+  const disorderMod = options.disorderMod ?? 0
+  const disturbanceDc = options.disturbanceDc ?? 13
+  const roll = rollDie(20, rng)
+  const total = roll + disorderMod
+  const disturbanceTriggered = total >= disturbanceDc
+
+  const localDist = readLocalToolboxFile<Record<string, string[]>>("urban-disturbances.json", options.dataRoot)
+  const defaultDist = loadToolboxDefaults().urbanDisturbances as Record<string, string[]>
+  const pool =
+    (Array.isArray(localDist?.[districtType]) && localDist[districtType].length ? localDist[districtType] : undefined) ??
+    (Array.isArray(localDist?.general) && localDist.general.length ? localDist.general : undefined) ??
+    defaultDist[districtType] ??
+    defaultDist.general
+
+  const disturbance = disturbanceTriggered ? uniformPick(pool, rng) : undefined
+  const citizens = getToolboxList<string>("quickCitizens", "quick-citizens.json", {
+    root: options.dataRoot,
+    validate: isNonEmptyString,
+  })
+  const quickCitizen = uniformPick(citizens, rng)
+
+  const modStr = disorderMod === 0 ? "" : ` ${disorderMod > 0 ? "+" : ""}${disorderMod}`
+  return {
+    districtType,
+    roll,
+    disorderMod,
+    total,
+    disturbanceDc,
+    disturbanceTriggered,
+    ...(disturbance ? { disturbance } : {}),
+    quickCitizen,
+    summaryLine: `Urban check (${districtType}): d20 ${roll}${modStr} = ${total} vs DC ${disturbanceDc} -> ${disturbanceTriggered ? "disturbance" : "calm street"}`,
+  }
+}
+
+/** Generates a tavern (name, quality, room/meal costs, innkeep hook, and 1-3 campaign-blended rumors). */
+export function generateTavern(
+  options: { quality?: MerchantQuality; campaignHooks?: string[]; rumorCount?: number; dataRoot?: string } = {},
+  rng: Rng = Math.random,
+): {
+  name: string
+  quality: MerchantQuality
+  roomPerNightGp: number
+  mealGp: number
+  atmosphere: string
+  innkeepHook: string
+  rumors: string[]
+  summaryLine: string
+} {
+  const defaults = loadToolboxDefaults()
+  const prefixes = defaults.tavernPrefixes as string[]
+  const suffixes = defaults.tavernSuffixes as string[]
+  const name = `${uniformPick(prefixes, rng)} ${uniformPick(suffixes, rng)}`
+  const quality = options.quality ?? uniformPick([...MERCHANT_QUALITIES], rng)
+  const rates: Record<MerchantQuality, { room: number; meal: number; atmo: string }> = {
+    poor: { room: 0.2, meal: 0.1, atmo: "Low rafters thick with peat smoke, sticky benches, and watered ale." },
+    modest: { room: 0.5, meal: 0.3, atmo: "Warm hearth, honest mutton stew, and noisy regulars trading local news." },
+    wealthy: { room: 2, meal: 0.8, atmo: "Polished oak booths, private upstairs chambers, and spiced wine in clean glass." },
+    aristocratic: { room: 4, meal: 2, atmo: "Quiet carpeted parlor, silver plate, and discreet attendants who remember names." },
+  }
+  const innkeeps = [
+    "Keeps a heavy cudgel behind the taps and asks every stranger where the road is washed out.",
+    "Nurses an old feud with the tax collector and discounts rooms for people who pay in silver.",
+    "Chats freely about everyone except one corner table that never gets disturbed.",
+    "Takes quiet messages for a single silver piece and delivers them before dawn.",
+    "Recently bought out the prior owner and is eager to hear what brings armed travelers to town.",
+  ]
+  const rumorPool = getToolboxList<string>("rumors", "rumors.json", {
+    root: options.dataRoot,
+    validate: isNonEmptyString,
+  })
+  const count = Math.max(1, Math.min(4, Math.round(options.rumorCount ?? 2)))
+  const rumors: string[] = []
+  if (options.campaignHooks?.length) {
+    const hook = uniformPick(options.campaignHooks, rng)
+    rumors.push(`Local talk connects to an active thread: ${hook}`)
+  }
+  const extraNeeded = Math.max(0, count - rumors.length)
+  rumors.push(...pickDistinct(rumorPool, extraNeeded, rng))
+
+  return {
+    name,
+    quality,
+    roomPerNightGp: rates[quality].room,
+    mealGp: rates[quality].meal,
+    atmosphere: rates[quality].atmo,
+    innkeepHook: uniformPick(innkeeps, rng),
+    rumors,
+    summaryLine: `Tavern "${name}" (${quality}, room ${rates[quality].room} gp/night, ${rumors.length} rumor(s))`,
+  }
+}
+
+const QUALITY_PRICE_MULT: Record<MerchantQuality, number> = {
+  poor: 0.85,
+  modest: 1.0,
+  wealthy: 1.15,
+  aristocratic: 1.35,
+}
+
+const MERCHANT_FILTERS: Record<MerchantType, RegExp> = {
+  general: /rope|torch|lantern|ration|waterskin|backpack|bedroll|tent|blanket|oil|tinderbox|chalk|crowbar|piton|hammer|sack|pouch|soap|mirror|bell|candle|flask|mess kit|climber|healer/i,
+  weaponsmith: /sword|dagger|axe|mace|spear|bow|crossbow|bolt|arrow|javelin|halberd|glaive|flail|hammer|morningstar|rapier|scimitar|trident|whip|club|quarterstaff|sling|dart|lance|maul|pike/i,
+  armorer: /armor|leather|mail|plate|shield|breastplate|half plate|hide|padded|studded/i,
+  alchemist: /acid|alchemist|antitoxin|oil|vial|flask|poison|potion|holy water|perfume|tinderbox|alchemical/i,
+  apothecary: /healer|herbalism|antitoxin|potion of healing|vial|poultice|perfume|soap|mortar|candle/i,
+  magic: /arcane|focus|orb|crystal|rod|staff|wand|component|spellbook|parchment|ink|potion|scroll|ring|cloak|amulet|boots/i,
+  jeweler: /signet|mirror|hourglass|spyglass|magnifying|jeweler|chest|lock|bell|ring|amulet/i,
+  scrolls: /book|paper|parchment|ink|case|spellbook|calligrapher|cartographer|scroll|candle|sealing/i,
+  black_market: /thieves|poison|caltrops|ball bearings|crowbar|grappling|hooded|disguise|forgery|dagger|hand crossbow|dart|manacles|oil|vial/i,
+  stables: /saddle|bit|bridle|feed|cart|wagon|carriage|mule|horse|pony|donkey|mastiff|rope|lantern|barding/i,
+}
+
+export interface MerchantStockItem {
+  itemName: string
+  price: number
+  catalogGp: number
+  rarity?: string
+}
+
+/**
+ * Dynamically generates realistic, catalog-validated merchant inventory sized by settlementSize,
+ * merchantType, and quality. Every entry passes srd.ts validateShopStock for immediate buy_item use.
+ */
+export function generateMerchantStock(
+  options: {
+    settlementSize?: SettlementSize
+    merchantType?: MerchantType
+    quality?: MerchantQuality
+    itemCount?: number
+  } = {},
+  rng: Rng = Math.random,
+): {
+  settlementSize: SettlementSize
+  merchantType: MerchantType
+  quality: MerchantQuality
+  priceMultiplier: number
+  stock: MerchantStockItem[]
+  summaryLine: string
+} {
+  const settlementSize = options.settlementSize ?? "small_town"
+  const merchantType = options.merchantType ?? "general"
+  const quality = options.quality ?? "modest"
+  const spec = SIZE_SPECS[settlementSize]
+  const baseMult = QUALITY_PRICE_MULT[quality]
+  const targetCount = Math.max(3, Math.min(18, Math.round(options.itemCount ?? (settlementSize === "thorp" || settlementSize === "hamlet" ? 6 : 10))))
+
+  const filterRe = MERCHANT_FILTERS[merchantType]
+  const allEquip = listEquipment()
+    .map(e => ({ name: e.name, value: itemValueInGold(e.name) }))
+    .filter((e): e is { name: string; value: number } => e.value !== undefined && e.value > 0 && e.value <= spec.maxGp)
+
+  const matchingEquip = allEquip.filter(e => filterRe.test(e.name))
+  const equipPool = matchingEquip.length >= 3 ? matchingEquip : allEquip
+
+  const toShopPrice = (name: string, catalogGp: number): number => {
+    const jitter = 0.92 + rng() * 0.16 // +/-8% local haggle variance
+    const raw = catalogGp * baseMult * jitter
+    const floor = salePrice(name)
+    const clamped = Math.min(catalogGp * 3, Math.max(floor, raw))
+    return clamped >= 5 ? Math.round(clamped) : Math.max(floor, Number(clamped.toFixed(2)))
+  }
+
+  // Reserve 1-3 slots for magic items in magic/alchemist/apothecary/scrolls/black_market/jeweler when town supports them.
+  const magicFriendly = ["magic", "alchemist", "apothecary", "scrolls", "black_market", "jeweler"].includes(merchantType)
+  const magicSlots =
+    magicFriendly && spec.magicRarity.length > 0
+      ? Math.min(3, quality === "aristocratic" ? 3 : quality === "wealthy" ? 2 : 1)
+      : 0
+
+  const mundanePicked = pickDistinct(equipPool, Math.max(2, targetCount - magicSlots), rng)
+  const stock: MerchantStockItem[] = mundanePicked.map(item => ({
+    itemName: item.name,
+    price: toShopPrice(item.name, item.value),
+    catalogGp: item.value,
+  }))
+
+  if (magicSlots > 0) {
+    const allowedRarities = new Set(spec.magicRarity)
+    const magicPool = listMagicItems()
+      .filter(m => allowedRarities.has(m.rarity.toLowerCase()))
+      .map(m => ({ name: m.name, rarity: m.rarity, value: itemValueInGold(m.name) }))
+      .filter((m): m is { name: string; rarity: string; value: number } => m.value !== undefined && m.value <= spec.maxGp * 2)
+    const magicPicked = pickDistinct(magicPool, magicSlots, rng)
+    for (const m of magicPicked) {
+      if (!stock.some(s => s.itemName === m.name)) {
+        stock.push({
+          itemName: m.name,
+          price: toShopPrice(m.name, m.value),
+          catalogGp: m.value,
+          rarity: m.rarity,
+        })
+      }
+    }
+  }
+
+  // Guarantee 100% compatibility with shop.ts buy_item validation.
+  validateShopStock(stock.map(s => ({ itemName: s.itemName, price: s.price })))
+  stock.sort((a, b) => a.price - b.price || a.itemName.localeCompare(b.itemName))
+
+  return {
+    settlementSize,
+    merchantType,
+    quality,
+    priceMultiplier: baseMult,
+    stock,
+    summaryLine: `Merchant stock (${merchantType}, ${quality}, ${settlementSize.replace("_", " ")}): ${stock.length} item(s) priced ${stock[0]?.price ?? 0}-${stock[stock.length - 1]?.price ?? 0} gp`,
+  }
+}

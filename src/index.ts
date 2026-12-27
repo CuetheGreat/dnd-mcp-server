@@ -28,6 +28,18 @@ import {
 import { CLUE_SPEND_COSTS, CLUE_SPEND_OPTIONS } from "./investigation.js"
 import { createCampaignEffect, rollBane, rollBoon, rollDailyFate } from "./boonsBanesFate.js"
 import {
+  LAW_STRICTNESS,
+  MERCHANT_QUALITIES,
+  MERCHANT_TYPES,
+  SETTLEMENT_SIZES,
+  generateMerchantStock,
+  generateSettlement,
+  generateTavern,
+  rollDistrictEvent,
+} from "./settlements.js"
+import { DOWNTIME_ACTIVITIES, LIFESTYLES, resolveDowntimeActivity } from "./downtime.js"
+import { generateVillainAndLair } from "./villainGenerator.js"
+import {
   MAP_PIN_KINDS,
   MAP_SCOPES,
   MAP_THEMES,
@@ -4118,6 +4130,227 @@ server.registerTool(
       kind: action,
       ...spec,
       ...(attached ? { attached } : {}),
+    })
+  },
+)
+
+server.registerTool(
+  "generate_settlement",
+  {
+    title: "Generate a settlement, urban district event, tavern/rumors, or dynamic merchant stock",
+    description:
+      "Living-settlement generator covering four actions:\n" +
+      "- action \"settlement\": rolls settlement size, population, law strictness & disorder modifier (-5..+4), demographics, districts, and notable feature (pass saveLocation: true to persist onto Campaign.locations).\n" +
+      "- action \"district_event\": rolls an urban disturbance check adjusted by settlement disorderMod plus a quick passerby citizen.\n" +
+      "- action \"tavern\": rolls a tavern with room/meal pricing, innkeep hook, and 1-4 rumors blended with active campaign quests.\n" +
+      "- action \"merchant_stock\": rolls realistic, catalog-validated SRD/magic vendor inventory gated by settlementSize, merchantType, and quality (pass attachToNpc to populate an NPC's shop immediately for buy_item).",
+    inputSchema: z.object({
+      action: z.enum(["settlement", "district_event", "tavern", "merchant_stock"]).describe("Settlement generation action"),
+      name: z.string().max(120).optional().describe('Settlement or location name (used for "settlement" and auto-lookup of disorderMod in "district_event")'),
+      size: z.enum(SETTLEMENT_SIZES).optional().describe("Settlement size (thorp..metropolis)"),
+      lawStrictness: z.enum(LAW_STRICTNESS).optional().describe("Law enforcement strictness (lawless..martial)"),
+      saveLocation: z.boolean().default(false).describe('For action "settlement": save/update this settlement on the active campaign locations'),
+      districtType: z.string().max(40).optional().describe('For action "district_event": district type (market, docks, slums, noble, temple, tavern, general)'),
+      disturbanceDc: z.number().int().min(5).max(25).optional().describe('For action "district_event": disturbance DC (default 13)'),
+      disorderMod: z.number().int().min(-6).max(6).optional().describe('For action "district_event": disorder modifier override (-5..+4)'),
+      quality: z.enum(MERCHANT_QUALITIES).optional().describe('Quality tier for "tavern" or "merchant_stock" (poor, modest, wealthy, aristocratic)'),
+      rumorCount: z.number().int().min(1).max(4).optional().describe('For action "tavern": number of rumors to roll (default 2)'),
+      merchantType: z.enum(MERCHANT_TYPES).optional().describe('For action "merchant_stock": general, weaponsmith, armorer, alchemist, apothecary, magic, jeweler, scrolls, black_market, stables'),
+      itemCount: z.number().int().min(3).max(18).optional().describe('For action "merchant_stock": approximate number of items to stock'),
+      attachToNpc: z.string().max(100).optional().describe('For action "merchant_stock": attach rolled stock directly to this campaign NPC so buy_item works right away'),
+    }).strict(),
+  },
+  async input => {
+    const campaign = campaignExists() ? loadCampaign() : null
+    if (input.action === "settlement") {
+      const res = generateSettlement({ name: input.name, size: input.size, lawStrictness: input.lawStrictness })
+      if (input.saveLocation && campaign) {
+        const desc = `${res.profile.size.replace("_", " ")} (pop ~${res.profile.population}, law: ${res.profile.lawStrictness}). ${res.profile.notableFeature ?? ""}`.trim()
+        const existing = campaign.locations.find(l => l.name.toLowerCase() === res.name.toLowerCase())
+        if (existing) {
+          existing.settlement = res.profile
+          if (!existing.description) existing.description = desc
+        } else {
+          campaign.locations.push({ name: res.name, description: desc, settlement: res.profile })
+        }
+        saveCampaign(campaign, false)
+      }
+      return reply(res.summaryLine, res)
+    }
+    if (input.action === "district_event") {
+      const loc = input.name && campaign
+        ? campaign.locations.find(l => l.name.toLowerCase() === input.name!.trim().toLowerCase())
+        : undefined
+      const disorderMod = input.disorderMod ?? loc?.settlement?.disorderMod ?? 0
+      const res = rollDistrictEvent({
+        districtType: input.districtType,
+        disturbanceDc: input.disturbanceDc,
+        disorderMod,
+      })
+      return reply(res.summaryLine, res)
+    }
+    if (input.action === "tavern") {
+      const hooks = campaign
+        ? campaign.quests.filter(q => q.status === "active").map(q => `${q.name} — ${q.notes.split("\n")[0]}`)
+        : []
+      const res = generateTavern({ quality: input.quality, campaignHooks: hooks, rumorCount: input.rumorCount })
+      return reply(res.summaryLine, res)
+    }
+    const loc = input.name && campaign
+      ? campaign.locations.find(l => l.name.toLowerCase() === input.name!.trim().toLowerCase())
+      : undefined
+    const res = generateMerchantStock({
+      settlementSize: input.size ?? loc?.settlement?.size ?? "small_town",
+      merchantType: input.merchantType,
+      quality: input.quality,
+      itemCount: input.itemCount,
+    })
+    let attachedNpc: string | undefined
+    if (input.attachToNpc?.trim() && campaign) {
+      const shopEntries = res.stock.map(s => ({ itemName: s.itemName, price: s.price }))
+      const updated = campaign.updateNPC(input.attachToNpc.trim(), { shop: shopEntries })
+      saveCampaign(campaign, false)
+      attachedNpc = updated.name
+    }
+    return reply(
+      res.summaryLine + (attachedNpc ? ` -> attached to ${attachedNpc}` : ""),
+      { ...res, ...(attachedNpc ? { attachedNpc } : {}) },
+    )
+  },
+)
+
+server.registerTool(
+  "run_downtime",
+  {
+    title: "Resolve multi-day downtime activities and manage Faction Renown",
+    description:
+      "Resolves downtime stretches (carouse, craft, research, train, work, crime, pit_fight, recuperate, temple_service) and tracks faction renown:\n" +
+      "- action \"activity\": advances Harptos worldClock by `days` (if set), adjusts character gold for lifestyle + activity net earnings/costs, updates faction renown when applicable, rolls complications, and logs the outcome.\n" +
+      "- action \"adjust_renown\": directly adjust or set standing with any campaign faction or settlement.\n" +
+      "- action \"faction_status\": list all tracked factions and renown ranks.",
+    inputSchema: z.object({
+      action: z.enum(["activity", "adjust_renown", "faction_status"]).default("activity").describe("Downtime or renown operation"),
+      character: z.string().optional().describe('For action "activity": saved character name'),
+      activity: z.enum(DOWNTIME_ACTIVITIES).optional().describe('For action "activity": downtime activity type'),
+      days: z.number().int().min(1).max(365).optional().describe('For action "activity": number of days spent'),
+      lifestyle: z.enum(LIFESTYLES).default("modest").describe('Living expenses tier (squalid..aristocratic)'),
+      checkTotal: z.number().int().min(-10).max(50).optional().describe("Optional skill/tool check total (rolls d20+2 if omitted)"),
+      itemOrTopic: z.string().max(160).optional().describe("Optional item crafted, research topic, language/tool trained, etc."),
+      advanceClock: z.boolean().default(true).describe("Advance campaign worldClock by `days` when initialized"),
+      applyGold: z.boolean().default(true).describe("Adjust character gold on their saved sheet by netGoldGp"),
+      faction: z.string().max(120).optional().describe("Faction or settlement name for renown updates"),
+      renownDelta: z.number().int().min(-50).max(50).optional().describe('For action "adjust_renown": relative renown shift'),
+      renown: z.number().int().min(-100).max(100).optional().describe('For action "adjust_renown": absolute renown score'),
+      notes: z.string().max(240).optional().describe('Optional faction notes'),
+    }).strict(),
+  },
+  async input => {
+    return withCampaign(campaign => {
+      if (input.action === "faction_status") {
+        return json({ factions: campaign.factions })
+      }
+      if (input.action === "adjust_renown") {
+        if (!input.faction?.trim()) throw new Error('run_downtime action "adjust_renown" requires `faction`.')
+        const standing = campaign.upsertFaction(input.faction, {
+          delta: input.renownDelta,
+          renown: input.renown,
+          notes: input.notes,
+        })
+        return reply(`Faction "${standing.name}": renown ${standing.renown} (${standing.rank})`, standing)
+      }
+      if (!input.character?.trim() || !input.activity || !input.days) {
+        throw new Error('run_downtime action "activity" requires `character`, `activity`, and `days`.')
+      }
+      const res = resolveDowntimeActivity({
+        character: input.character.trim(),
+        activity: input.activity,
+        days: input.days,
+        lifestyle: input.lifestyle,
+        checkTotal: input.checkTotal,
+        faction: input.faction,
+        itemOrTopic: input.itemOrTopic,
+      })
+
+      let goldAfter: number | undefined
+      let goldWarning: string | undefined
+      if (input.applyGold && exists(res.character)) {
+        const char = loadOrThrow(res.character)
+        if (res.netGoldGp >= 0) {
+          char.addGold(res.netGoldGp)
+        } else if (!char.spendGold(-res.netGoldGp)) {
+          const spent = char.gold
+          if (spent > 0) char.spendGold(spent)
+          goldWarning = `${char.name} ran short of gold (needed ${-res.netGoldGp} gp, paid ${spent} gp; remainder owed as debt).`
+        }
+        saveAndSync(char)
+        goldAfter = char.gold
+      }
+
+      let timeView: ReturnType<typeof worldClockView> | undefined
+      let crossedFestivals: string[] | undefined
+      if (input.advanceClock && campaign.worldClock) {
+        const adv = campaign.advanceWorldClock({ days: res.days })
+        timeView = adv.view
+        if (adv.crossedFestivals.length) crossedFestivals = adv.crossedFestivals
+      }
+
+      let factionUpdated: ReturnType<typeof campaign.upsertFaction> | undefined
+      if (input.faction?.trim() && res.renownDelta !== 0) {
+        factionUpdated = campaign.upsertFaction(input.faction.trim(), { delta: res.renownDelta })
+      }
+
+      campaign.addLogEntry(`${res.summaryLine} — ${res.outcome}`)
+      return reply(res.summaryLine, {
+        ...res,
+        ...(goldAfter !== undefined ? { goldAfter } : {}),
+        ...(goldWarning ? { goldWarning } : {}),
+        ...(timeView ? { time: timeView } : {}),
+        ...(crossedFestivals ? { crossedFestivals } : {}),
+        ...(factionUpdated ? { faction: factionUpdated } : {}),
+      })
+    })
+  },
+)
+
+server.registerTool(
+  "generate_villain",
+  {
+    title: "Generate an emergent Villain/BBEG and Lair (optionally deduced from Clues)",
+    description:
+      "DM-only emergent Villain/BBEG & Lair generator. Can deduce a matching villain archetype directly from gathered campaign Clues " +
+      "(or roll fresh for the party's tier), returning creature archetype, CR band, motivation, disposition, methods, distinctive feature, " +
+      "an exploitable flaw/weakness, a humanizing likeable trait, lair & 3 interactive terrain features, and a ready-to-save CampaignArc. " +
+      "Pass saveToCampaign: true to inject the villain, lair, escalating quest, and hidden DM secret straight into the active campaign.",
+    inputSchema: z.object({
+      partyLevel: z.number().int().min(1).max(20).optional().describe("Party average level for tier/CR scaling (defaults to active party average)"),
+      clues: z.array(z.string()).max(20).optional().describe("Optional clue texts for emergent archetype deduction (defaults to active campaign's discoveredClues)"),
+      name: z.string().max(80).optional().describe("Optional explicit villain name"),
+      archetypeHint: z.string().max(120).optional().describe('Optional theme hint, e.g. "necromancer", "hag", "smuggler", "cult", "dragon"'),
+      saveToCampaign: z.boolean().default(false).describe("Inject the generated villain NPC, lair location, escalating quest, and secret into the active campaign"),
+    }).strict(),
+  },
+  async ({ partyLevel, clues, name, archetypeHint, saveToCampaign }) => {
+    const campaign = campaignExists() ? loadCampaign() : null
+    let resolvedLevel = partyLevel
+    if (resolvedLevel === undefined && campaign) {
+      const party = campaignParty(campaign)
+      if (party.length > 0) resolvedLevel = averagePartyLevel(party)
+    }
+    const effectiveClues = clues ?? (campaign ? campaign.discoveredClues.map(c => c.text) : [])
+    const result = generateVillainAndLair({
+      partyLevel: resolvedLevel ?? 1,
+      clues: effectiveClues,
+      name,
+      archetypeHint,
+    })
+    if (saveToCampaign && campaign) {
+      campaign.addArc(result.arcPreview)
+      campaign.addLogEntry(`New emergent villain arc seeded: ${result.arcPreview.quest.name}`)
+      saveCampaign(campaign, false)
+    }
+    return reply(result.summaryLine + (saveToCampaign && campaign ? " [saved to campaign]" : ""), {
+      ...result,
+      savedToCampaign: Boolean(saveToCampaign && campaign),
     })
   },
 )
