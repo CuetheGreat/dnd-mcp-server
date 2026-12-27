@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { Campaign } from "./campaign.js";
-import { askOracle, oracleCandidates, pickPrices, rollOracleEvent, ORACLE_EVENT_PREFIX, type OracleCandidates } from "./oracle.js";
+import { askOracle, oracleCandidates, pickPrices, rollOracleEvent, rollStorySpark, rollWhatNoticed, ORACLE_EVENT_PREFIX, type OracleCandidates } from "./oracle.js";
 import { oracleLine } from "./summary.js";
 import { readJson } from "./atomicWrite.js";
 
@@ -146,5 +146,20 @@ describe("rolled likelihood", () => {
     assert.equal(result.likelihood, "likely");
     assert.equal(result.likelihoodRolled, false);
     assert.match(oracleLine("Q?", result), /^Oracle \(likely\)/);
+  });
+
+  test("skillMargin shifts likelihood up/down and extremeInterrupt flags 01 and 100", () => {
+    const boosted = askOracle("even", 5, none, seq(0.0), { skillMargin: 10, extremeInterrupt: true });
+    assert.equal(boosted.likelihood, "very_likely");
+    assert.equal(boosted.skillShift?.steps, 2);
+    assert.equal(boosted.extremeInterrupt, "windfall_event");
+
+    const penalized = askOracle("very_unlikely", 5, none, seq(0.995), { skillMargin: -6, extremeInterrupt: true });
+    assert.equal(penalized.likelihood, "almost_impossible");
+    assert.equal(penalized.extremeInterrupt, "combat_complication");
+
+    const spark = rollStorySpark(seq(0, 0));
+    assert.ok(spark.verb.length > 0 && spark.keyword.length > 0);
+    assert.ok(rollWhatNoticed(seq(0)).observation.length > 10);
   });
 });

@@ -34,6 +34,44 @@ function npcTables(): NpcTables {
   return tables!
 }
 
+export type SocialClass = "destitute" | "poor" | "modest" | "comfortable" | "wealthy" | "aristocratic"
+
+export interface SocialAttitude {
+  attitude: "hostile" | "suspicious" | "guarded" | "indifferent" | "warm" | "friendly"
+  /** Modifier to social skill check DCs against this NPC (+4 hostile down to -4 friendly). */
+  dcModifier: number
+}
+
+const SOCIAL_CLASSES: { value: SocialClass; weight: number }[] = [
+  { value: "destitute", weight: 1 },
+  { value: "poor", weight: 3 },
+  { value: "modest", weight: 5 },
+  { value: "comfortable", weight: 3 },
+  { value: "wealthy", weight: 2 },
+  { value: "aristocratic", weight: 1 },
+]
+
+const SOCIAL_ATTITUDES: { value: SocialAttitude; weight: number }[] = [
+  { value: { attitude: "hostile", dcModifier: 4 }, weight: 1 },
+  { value: { attitude: "suspicious", dcModifier: 2 }, weight: 2 },
+  { value: { attitude: "guarded", dcModifier: 1 }, weight: 3 },
+  { value: { attitude: "indifferent", dcModifier: 0 }, weight: 5 },
+  { value: { attitude: "warm", dcModifier: -2 }, weight: 2 },
+  { value: { attitude: "friendly", dcModifier: -4 }, weight: 1 },
+]
+
+const ALIGNMENT_TENDENCIES = [
+  "Lawful Good",
+  "Neutral Good",
+  "Chaotic Good",
+  "Lawful Neutral",
+  "True Neutral",
+  "Chaotic Neutral",
+  "Lawful Evil",
+  "Neutral Evil",
+  "Chaotic Evil",
+] as const
+
 export interface RolledNPC {
   name: string
   occupation: string
@@ -54,6 +92,12 @@ export interface RolledNPC {
   reactions: Record<PressureSituation, string>
   /** How they are right now, for the first scene only: a mood, not a trait. */
   mood: string
+  /** Economic standing (affects gear, dress, and bribe/favor expectations). */
+  socialClass: SocialClass
+  /** Soft moral/ethical leaning for how they solve problems. */
+  alignmentTendency: (typeof ALIGNMENT_TENDENCIES)[number]
+  /** Opening social disposition and its DC modifier for Persuasion/Deception/Intimidation. */
+  openingAttitude: string
 }
 
 /**
@@ -68,6 +112,8 @@ export function rollNPC(rng: Rng = Math.random, recent: Partial<Record<"npcWants
   }
   const takenWords = taken.flatMap(n => n.toLowerCase().split(/\s+/))
   const freshName = (rows: string[]) => fresh(rows, rows.filter(r => takenWords.includes(r.toLowerCase())))
+  const att = weightedPick(SOCIAL_ATTITUDES, e => e.weight, rng).value
+  const dcStr = att.dcModifier === 0 ? "0 social DC" : `${att.dcModifier > 0 ? "+" : ""}${att.dcModifier} social DC`
   return {
     name: `${freshName(t.firstNames)} ${freshName(t.surnames)}`,
     occupation: uniformPick(t.occupations, rng),
@@ -81,6 +127,9 @@ export function rollNPC(rng: Rng = Math.random, recent: Partial<Record<"npcWants
     drive: uniformPick(t.drives, rng),
     reactions: Object.fromEntries(PRESSURE_SITUATIONS.map(s => [s, uniformPick(t.reactions[s], rng)])) as Record<PressureSituation, string>,
     mood: fresh(t.moods, recent.npcMoods),
+    socialClass: weightedPick(SOCIAL_CLASSES, e => e.weight, rng).value,
+    alignmentTendency: uniformPick([...ALIGNMENT_TENDENCIES], rng),
+    openingAttitude: `${att.attitude} (${dcStr})`,
   }
 }
 

@@ -132,6 +132,18 @@ export interface CloseSessionOptions {
   chaosDelta?: -1 | 1
 }
 
+/** Optional solo / small-party house rules (all opt-in, off by default; supports 1-PC, PC+1, PC+2, or full parties). */
+export interface SoloRules {
+  /** Take maximum hit die value on level-up instead of average/rolled. */
+  maxHpPerLevel?: boolean
+  /** Allow spending up to half hit dice as an action once per short/long rest (DMG Healing Surges). */
+  healingSurges?: boolean
+  /** Heroic reroll/nudge tokens granted per session (0 or omitted = disabled). */
+  benniesPerSession?: number
+  /** Cap single-hit damage against PCs to this percent of maxHP (e.g. 50 = at most 50% maxHP per blow). */
+  damageCapPercent?: number
+}
+
 export interface CampaignOptions {
   name: string
   /** Defaults to "". The one thing worth reading first when picking a session back up. */
@@ -167,6 +179,10 @@ export interface CampaignOptions {
   worldClock?: WorldClock
   /** Exploration pointcrawl atlas: nested maps, pins, routes, custom map art refs, and party position. */
   atlas?: CampaignAtlas
+  /** Opt-in daily background Fate Rolls & Life Events (default false). */
+  fateRollsEnabled?: boolean
+  /** Opt-in solo / small-party survival house rules (off by default). */
+  soloRules?: SoloRules
 }
 
 /** A threat's pieces as they join a campaign: its villain and allies, places, quest (with escalation stages) and secrets. */
@@ -214,6 +230,8 @@ export class Campaign {
   setting?: string
   worldClock?: WorldClock
   atlas?: CampaignAtlas
+  fateRollsEnabled?: boolean
+  soloRules?: SoloRules
 
   constructor(options: CampaignOptions) {
     if (options.name.trim() === "") {
@@ -243,6 +261,19 @@ export class Campaign {
     if (typeof options.setting === "string" && options.setting.trim()) this.setting = options.setting.trim()
     this.worldClock = normalizeWorldClock(options.worldClock)
     this.atlas = normalizeAtlas(options.atlas)
+    if (options.fateRollsEnabled === true) this.fateRollsEnabled = true
+    this.soloRules = normalizeSoloRules(options.soloRules)
+  }
+
+  /** Enables or disables opt-in daily Fate Rolls & Life Events. */
+  setFateRollsEnabled(enabled: boolean): void {
+    this.fateRollsEnabled = enabled ? true : undefined
+  }
+
+  /** Updates opt-in solo / small-party house rules (omitted keys keep their value; pass all false/0 to clear). */
+  setSoloRules(updates: SoloRules): void {
+    const merged: SoloRules = { ...(this.soloRules ?? {}), ...updates }
+    this.soloRules = normalizeSoloRules(merged)
   }
 
   /** Sets or clears the campaign's setting/region label (e.g. "Forgotten Realms — Sword Coast"). */
@@ -644,6 +675,8 @@ export class Campaign {
       ...(this.setting ? { setting: this.setting } : {}),
       ...(this.worldClock ? { worldClock: this.worldClock } : {}),
       ...(this.atlas ? { atlas: this.atlas } : {}),
+      ...(this.fateRollsEnabled ? { fateRollsEnabled: true } : {}),
+      ...(this.soloRules ? { soloRules: this.soloRules } : {}),
     }
   }
 }
@@ -667,6 +700,21 @@ export const DEFAULT_MCGUFFIN_CHANCE = 0.5
 
 /** Prefix of party.ts's awardXP log entries, counted by close_session. */
 export const XP_AWARD_PREFIX = "XP award ("
+
+/** Cleans optional SoloRules, returning undefined when every house rule is off. */
+function normalizeSoloRules(raw: SoloRules | undefined): SoloRules | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const out: SoloRules = {}
+  if (raw.maxHpPerLevel === true) out.maxHpPerLevel = true
+  if (raw.healingSurges === true) out.healingSurges = true
+  if (typeof raw.benniesPerSession === "number" && Number.isFinite(raw.benniesPerSession) && raw.benniesPerSession >= 1) {
+    out.benniesPerSession = Math.min(10, Math.round(raw.benniesPerSession))
+  }
+  if (typeof raw.damageCapPercent === "number" && Number.isFinite(raw.damageCapPercent) && raw.damageCapPercent >= 10 && raw.damageCapPercent <= 99) {
+    out.damageCapPercent = Math.round(raw.damageCapPercent)
+  }
+  return Object.keys(out).length ? out : undefined
+}
 
 /** A saved wanderers list made safe: non-empty strings only. */
 const wandererList = (xs: unknown): string[] => (Array.isArray(xs) ? xs.filter((x): x is string => typeof x === "string" && x.trim() !== "") : [])
@@ -790,6 +838,8 @@ export function campaignBrief<R>(campaign: Campaign, partyRoster: R[], recentLog
     stakes: campaign.stakes ?? null,
     linesAndVeils: campaign.linesAndVeils ?? null,
     chaos: campaign.chaos ?? DEFAULT_CHAOS,
+    ...(campaign.fateRollsEnabled ? { fateRollsEnabled: true } : {}),
+    ...(campaign.soloRules ? { soloRules: campaign.soloRules } : {}),
     encounterClock: encounterClockView(campaign.encounterClock ?? newClock(), questPull(campaign)),
     currentSummary: campaign.currentSummary,
     lastSessionRecap: campaign.lastSessionRecap ?? null,

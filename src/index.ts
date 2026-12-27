@@ -7,8 +7,17 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
 import { CompanionDispatchSession } from "./companionDispatch.js"
 import { conversationOptionsSchema, sceneBlockSchema } from "./conversation.js"
-import { type Campaign, DEFAULT_MCGUFFIN_CHANCE, campaignConstraints, wanderersFor } from "./campaign.js"
+import { type Campaign, DEFAULT_MCGUFFIN_CHANCE, campaignConstraints, questPull, wanderersFor } from "./campaign.js"
 import { ADVANCE_UNTIL_TARGETS, HARPTOS_FESTIVALS, HARPTOS_MONTHS, worldClockView } from "./calendar.js"
+import { MONSTER_ROLES, resolveMonsterTactics } from "./monsterTactics.js"
+import {
+  CAMP_TERRAINS,
+  CLIMATES,
+  POPULATION_DENSITIES,
+  SHELTERS,
+  resolveCampProcedure,
+  rollSeasonalWeather,
+} from "./wildernessSurvival.js"
 import {
   MAP_PIN_KINDS,
   MAP_SCOPES,
@@ -56,7 +65,7 @@ import {
   DEFAULT_CHAOS,
   ORACLE_ODDS,
 } from "./dice.js"
-import { askOracle, oracleCandidates } from "./oracle.js"
+import { askOracle, oracleCandidates, rollStorySpark, rollWhatNoticed } from "./oracle.js"
 import { Encounter, suggestEncounterDifficulty } from "./encounter.js"
 import {
   applyDamage,
@@ -123,6 +132,7 @@ import { loadRecentPicks, rememberPicks, saveRecentPicks, section, withSection }
 import { CAMPAIGN_TONES } from "./campaignTone.js"
 import {
   findCondition,
+  findMonster,
   findMonsterExact,
   validateShopStock,
 } from "./srd.js"
@@ -701,26 +711,44 @@ server.registerTool(
 server.registerTool(
   "oracle",
   {
-    title: "Ask the oracle a yes/no question",
+    title: "Ask the oracle a yes/no question or roll a story spark",
     description:
       "Let the dice answer a yes/no question about the world that no rule covers (\"Is the guard asleep?\", \"Does the merchant have it?\") " +
       "instead of deciding it yourself. By default the dice pick the likelihood too (odds \"roll\"); pass roll_leaning_yes or roll_leaning_no " +
-        "when the fiction clearly favors one side, or a fixed likelihood only when something established settles it. Phrase the question so yes is the interesting answer. " +
-      "Six answers: \"yes, and\" (better than hoped), yes, \"yes, but\" (yes, at a cost or with a catch), \"no, but\" (a consolation), " +
-      "no, \"no, and\" (worse than feared -- it comes with a price; use the most obvious consequence first). Sometimes (chaos% of rolls, " +
-      "see set_campaign chaos) a random event fires too: it names a real NPC, quest, location or secret from the campaign plus a two-word " +
-      "spark -- follow its guidance, read the spark loosely, only hint at a secret, and never close a quest because of it. The oracle never " +
-      "changes the campaign: once an event is canon, pass its logLine to add_log_entry. Never reroll a result you dislike -- ask a narrower " +
-      "follow-up instead. Don't use it for anything a character's own roll decides.",
+      "when the fiction clearly favors one side, or a fixed likelihood (almost_impossible..almost_certain) when something established settles it. " +
+      "Optionally pass skillMargin (check total minus DC) to shift the odds based on a prior skill check, or extremeInterrupt: true to treat d100 01/100 as dramatic interrupts. " +
+      "Pass mode: \"spark\" for an open-ended Action Verb + Keyword story-interaction prompt (e.g. \"How does this NPC react?\"), or mode: \"what_noticed\" for a concrete sensory detail. " +
+      "Six yes/no answers: \"yes, and\", yes, \"yes, but\", \"no, but\", no, \"no, and\" (comes with a price). Chaos% of rolls trigger a grounded random event naming a real campaign NPC, quest, location or secret.",
     inputSchema: z.object({
-      question: z.string().describe("The yes/no question, as you'd ask it"),
-      likelihood: z.enum(ORACLE_ODDS).default("roll").describe("How likely yes is: \"roll\" (the dice decide), a lean, or a fixed likelihood"),
+      question: z.string().optional().describe("The yes/no question (required for mode \"question\"; optional context label for spark/what_noticed)"),
+      mode: z.enum(["question", "spark", "what_noticed"]).default("question").describe('\"question\" (default yes/no oracle), \"spark\" (Action Verb + Keyword story interaction), or \"what_noticed\" (sensory detail prompt)'),
+      likelihood: z.enum(ORACLE_ODDS).default("roll").describe("How likely yes is: \"roll\" (the dice decide), a lean, or a fixed likelihood (almost_impossible..almost_certain)"),
+      skillMargin: z.number().int().min(-30).max(30).optional().describe("Optional skill-check margin (total minus DC): +5..+9 shifts odds +1 step, >=+10 shifts +2, -5..-9 shifts -1, <=-10 shifts -2"),
+      extremeInterrupt: z.boolean().default(false).describe("Optional: treat natural d100 01 as a windfall/event interrupt and 100 as a sudden combat/complication interrupt"),
     }).strict(),
   },
-  async ({ question, likelihood }) => {
+  async ({ question, mode, likelihood, skillMargin, extremeInterrupt }) => {
+    if (mode === "spark") {
+      const spark = rollStorySpark()
+      const label = question?.trim() ? ` (${question.trim()})` : ""
+      return reply(`Oracle spark${label}: ${spark.verb} / ${spark.keyword}`, { mode, ...(question ? { question } : {}), ...spark })
+    }
+    if (mode === "what_noticed") {
+      const noticed = rollWhatNoticed()
+      const label = question?.trim() ? ` (${question.trim()})` : ""
+      return reply(`Oracle noticed${label}: ${noticed.observation}`, { mode, ...(question ? { question } : {}), ...noticed })
+    }
+    const q = question?.trim()
+    if (!q) throw new Error('oracle mode "question" requires a non-empty `question`.')
     const campaign = campaignExists() ? loadCampaign() : null
-    const result = askOracle(likelihood, campaign?.chaos ?? DEFAULT_CHAOS, campaign ? oracleCandidates(campaign) : undefined)
-    return reply(oracleLine(question, result), { question, ...result })
+    const result = askOracle(
+      likelihood,
+      campaign?.chaos ?? DEFAULT_CHAOS,
+      campaign ? oracleCandidates(campaign) : undefined,
+      Math.random,
+      { ...(skillMargin !== undefined ? { skillMargin } : {}), ...(extremeInterrupt ? { extremeInterrupt: true } : {}) },
+    )
+    return reply(oracleLine(q, result), { question: q, ...result })
   },
 )
 
@@ -1354,7 +1382,8 @@ server.registerTool(
     }).strict(),
   },
   async ({ name, amount, critical, damageType }) => {
-    const { line, playerLine, data } = applyDamage(currentEncounter, name, amount, { critical, damageType })
+    const damageCapPercent = campaignExists() ? loadCampaign().soloRules?.damageCapPercent : undefined
+    const { line, playerLine, data } = applyDamage(currentEncounter, name, amount, { critical, damageType, damageCapPercent })
     return reply(playerLine ?? line, { ...data, ...(playerLine && playerLine !== line ? { dmLine: line } : {}) })
   },
 )
@@ -2468,12 +2497,92 @@ server.registerTool(
       autoPlace: z.boolean().default(true).describe("Auto-place combatants onto walkable floor cells (party and enemies separated)"),
       fogEnabled: z.boolean().default(false).describe("Start with fog of war enabled (revealing around placed party tokens)"),
       revealPartyRadiusFt: z.number().int().min(5).max(120).default(30).describe("Initial reveal radius in feet around each party token when fogEnabled is true"),
+      terrainFeatures: z.number().int().min(0).max(6).default(0).describe("Optional count (0-6) of biome-matched interactive tactical terrain features (hazards, cover, braziers, bogs, fissures) to place as MapObjects"),
     }).strict(),
   },
   async input => {
     assertEncounterActive(currentEncounter)
     const { line, ...result } = generateEncounterMap(currentEncounter, input)
     return reply(line, result)
+  },
+)
+
+server.registerTool(
+  "encounter_tactics",
+  {
+    title: "Roll tactical AI and morale for an enemy combatant",
+    description:
+      "DM-only enemy combat AI and morale check (Menace Points). Reads the combatant's live HP%, stat-block creature type and Intelligence, " +
+      "active Battle Map terrain features, concentrating party spellcasters, and the encounter's running Menace Points (which automatically climb as enemies take wounds/fall " +
+      "and ease when PCs take hits). Returns an intelligence-aware tactical action (flank, exploit terrain, focus caster, use cover/ranged, rally, flee below 50% HP at 30+ Menace, " +
+      "or surrender/parley below 20% HP for intelligent humanoids). Mindless undead/constructs/oozes ignore morale collapse. Never reveal exact enemy HP or Menace numbers to the player.",
+    inputSchema: z.object({
+      combatantName: z.string().describe("Enemy combatant name in the active encounter"),
+      role: z.enum(MONSTER_ROLES).default("auto").describe('Optional tactical role override ("auto", "brute", "skirmisher", "ranged", "caster", "leader", "beast", "mindless")'),
+      hasRanged: z.boolean().optional().describe("Override whether this combatant has a ranged attack"),
+      hasSpecial: z.boolean().optional().describe("Override whether this combatant has an unused spell/recharge/signature feature"),
+      nearbyCover: z.boolean().optional().describe("Override whether cover is reachable this turn"),
+      nearbyTerrainFeature: z.string().max(160).optional().describe("Optional nearby interactive terrain feature description"),
+      leaderCharismaMod: z.number().int().min(-5).max(10).optional().describe("Optional allied commander CHA modifier for morale rally checks"),
+      allyWisdomScore: z.number().int().min(1).max(30).optional().describe("Optional Wisdom score DC for rally checks (default 10)"),
+    }).strict(),
+  },
+  async ({ combatantName, role, hasRanged, hasSpecial, nearbyCover, nearbyTerrainFeature, leaderCharismaMod, allyWisdomScore }) => {
+    assertEncounterActive(currentEncounter)
+    const combatant = currentEncounter.combatantNamed(combatantName)
+    let creatureType: string | undefined
+    let intelligence: number | undefined
+    let inferredRanged = false
+    let inferredSpecial = false
+    if (combatant.monsterName) {
+      try {
+        const m = findMonster(combatant.monsterName) as {
+          type?: string
+          intelligence?: number
+          actions?: { name?: string; desc?: string }[]
+          special_abilities?: { name?: string; desc?: string }[]
+        }
+        creatureType = m.type
+        intelligence = typeof m.intelligence === "number" ? m.intelligence : undefined
+        const actionText = (m.actions ?? []).map(a => `${a.name ?? ""} ${a.desc ?? ""}`).join(" ")
+        inferredRanged = /\branged\b|\brange\s+\d+/i.test(actionText)
+        inferredSpecial =
+          (m.special_abilities ?? []).some(s => /spellcasting|breath|recharge/i.test(`${s.name ?? ""} ${s.desc ?? ""}`)) ||
+          /recharge|spell|breath/i.test(actionText)
+      } catch {
+        // ad-hoc or non-SRD monster
+      }
+    }
+    const isEnemy = currentEncounter.enemyFilter()
+    const alliesStanding = currentEncounter.combatants.filter(c => isEnemy(c) && c.hp > 0 && !c.isDead).length
+    const enemyCasterConcentrating = currentEncounter.combatants.some(
+      c => !isEnemy(c) && c.hp > 0 && Boolean(c.concentratingOn),
+    )
+    const mapObjects = currentEncounter.battleMap?.objects ?? []
+    const detectedCover = nearbyCover ?? mapObjects.some(o => o.kind === "pillar" || o.kind === "wall" || o.kind === "prop")
+    const detectedTerrain = nearbyTerrainFeature ?? mapObjects.find(o => o.label && o.kind !== "marker")?.label
+
+    const result = resolveMonsterTactics({
+      combatantName: combatant.name,
+      hp: combatant.hp,
+      maxHp: combatant.maxHp,
+      menacePoints: currentEncounter.menacePoints,
+      creatureType,
+      intelligence,
+      role,
+      hasRanged: hasRanged ?? inferredRanged,
+      hasSpecial: hasSpecial ?? inferredSpecial,
+      nearbyCover: detectedCover,
+      nearbyTerrainFeature: detectedTerrain,
+      alliesStanding,
+      enemyCasterConcentrating,
+      leaderCharismaMod,
+      allyWisdomScore,
+    })
+    return reply(
+      `[DM Tactics] ${result.combatantName} (${result.role}, ${result.moraleState}, d100 ${result.roll} + Menace ${result.menacePoints} = ${result.total}): ${result.action}`,
+      result,
+    )
   },
 )
 
@@ -2897,12 +3006,19 @@ server.registerTool(
       chaos: z.number().int().min(1).max(9).optional().describe("New chaos (absolute): 1 calm, 5 default, 9 spiralling"),
       mcguffinChance: z.number().min(0).max(1).optional().describe("Chance a new arc gets a MacGuffin"),
       setting: z.string().max(160).optional().describe('Campaign setting / region, e.g. "Forgotten Realms — Sword Coast". Pass "" to clear.'),
+      fateRollsEnabled: z.boolean().optional().describe("Opt-in daily background Fate Rolls & Life Events (default false)"),
+      soloRules: z.object({
+        maxHpPerLevel: z.boolean().optional().describe("Take maximum hit die value on level-up (opt-in solo/small-party house rule)"),
+        healingSurges: z.boolean().optional().describe("Allow DMG Healing Surges as an action (opt-in solo/small-party house rule)"),
+        benniesPerSession: z.number().int().min(0).max(10).optional().describe("Heroic reroll/nudge tokens per session (0 disables)"),
+        damageCapPercent: z.number().int().min(0).max(99).optional().describe("Cap single-hit damage on PCs to this % of maxHP (e.g. 50; 0 disables)"),
+      }).strict().optional().describe("Optional solo / small-party survival house rules (supports 1-PC, PC+1, PC+2, or any party size; all off by default)"),
     }).strict(),
   },
-  async ({ stakes, lines, veils, tempo, chaos, mcguffinChance, setting }) => {
+  async ({ stakes, lines, veils, tempo, chaos, mcguffinChance, setting, fateRollsEnabled, soloRules }) => {
     let campaign = loadCampaign()
     let answers: { stakes?: string; lines?: string[]; veils?: string[] } = { stakes, lines, veils }
-    if ([stakes, lines, veils, tempo, chaos, mcguffinChance, setting].every(v => v === undefined)) {
+    if ([stakes, lines, veils, tempo, chaos, mcguffinChance, setting, fateRollsEnabled, soloRules].every(v => v === undefined)) {
       const asked = await askStakes()
       if (!asked) {
         return json({
@@ -2920,6 +3036,8 @@ server.registerTool(
     if (chaos !== undefined) campaign.setChaos(chaos)
     if (mcguffinChance !== undefined) campaign.setMcGuffinChance(mcguffinChance)
     if (setting !== undefined) campaign.setSetting(setting)
+    if (fateRollsEnabled !== undefined) campaign.setFateRollsEnabled(fateRollsEnabled)
+    if (soloRules !== undefined) campaign.setSoloRules(soloRules)
     saveCampaign(campaign, false)
     return json({
       ...(campaign.setting ? { setting: campaign.setting } : {}),
@@ -2928,6 +3046,8 @@ server.registerTool(
       encounterClock: encounterClockView(campaign.encounterClock ?? newClock()),
       chaos: campaign.chaos ?? DEFAULT_CHAOS,
       mcguffinChance: campaign.mcguffinChance ?? DEFAULT_MCGUFFIN_CHANCE,
+      fateRollsEnabled: Boolean(campaign.fateRollsEnabled),
+      ...(campaign.soloRules ? { soloRules: campaign.soloRules } : {}),
     })
   },
 )
@@ -3537,25 +3657,35 @@ server.registerTool(
       mapId: z.string().max(80).optional().describe("Optional map id or name (searches active map first, then other maps when omitted)"),
       hours: z.number().min(0).max(2400).optional().describe("Override travel duration in hours (defaults to the connecting route's travelHours, or 0 if unlinked)"),
       weather: z.string().max(160).optional().describe('Optional updated weather upon arrival; pass "" to clear'),
+      rollWeather: z.boolean().optional().describe("Automatically roll seasonal Harptos weather upon arrival (ignored if explicit `weather` is passed)"),
+      climate: z.enum(CLIMATES).optional().describe('Climate for rollWeather (default "temperate")'),
       log: z.boolean().optional().describe("Append a journey line to the campaign log (default true)"),
       note: z.string().max(240).optional().describe("Optional extra note appended to the travel log line"),
     }).strict(),
   },
-  async ({ destination, mapId, hours, weather, log, note }) => {
+  async ({ destination, mapId, hours, weather, rollWeather, climate, log, note }) => {
     return withCampaign(campaign => {
-      const result = travelPartyTo(campaign, { destination, mapId, hours, weather, log, note })
+      let resolvedWeather = weather
+      let weatherRoll: ReturnType<typeof rollSeasonalWeather> | undefined
+      if (resolvedWeather === undefined && rollWeather && campaign.worldClock) {
+        const season = worldClockView(campaign.worldClock).season
+        weatherRoll = rollSeasonalWeather(season, climate ?? "temperate")
+        resolvedWeather = weatherRoll.label
+      }
+      const result = travelPartyTo(campaign, { destination, mapId, hours, weather: resolvedWeather, log, note })
       const elapsedMinutes = Math.round((result.travelHours ?? 0) * 60)
       const expiredEffects = elapsedMinutes > 0
         ? expireTemporaryEffects({ maxDurationMinutes: elapsedMinutes, partyMembers: campaign.partyMembers, encounter: currentEncounter })
         : []
       const timeSuffix = result.time ? ` · Now ${result.time.formatted}` : ""
+      const weatherSuffix = weatherRoll ? ` · Weather: ${weatherRoll.label}` : ""
       const watchSuffix =
         result.recommendedEncounterChecks > 0
           ? ` (${result.recommendedEncounterChecks} travel watch${result.recommendedEncounterChecks > 1 ? "es" : ""} — consider encounter_check)`
           : ""
       return reply(
-        `Party traveled ${result.from ? `from ${result.from.name} ` : ""}to ${result.to.name} (${result.travelLabel})${timeSuffix}${watchSuffix}`,
-        { ...result, ...(expiredEffects.length ? { expiredEffects } : {}) },
+        `Party traveled ${result.from ? `from ${result.from.name} ` : ""}to ${result.to.name} (${result.travelLabel})${timeSuffix}${weatherSuffix}${watchSuffix}`,
+        { ...result, ...(weatherRoll ? { weatherRoll } : {}), ...(expiredEffects.length ? { expiredEffects } : {}) },
       )
     })
   },
@@ -3653,17 +3783,28 @@ server.registerTool(
       tendays: z.number().int().min(0).optional().describe("Tendays to advance (1 tenday = 10 days)"),
       until: z.enum(ADVANCE_UNTIL_TARGETS).optional().describe("Jump forward to the next occurrence of this time of day (mutually exclusive with numeric durations)"),
       weather: z.string().max(160).optional().describe('Optional updated weather after time passes; pass "" to clear'),
+      rollWeather: z.boolean().optional().describe("Automatically roll seasonal Harptos weather for the new time (ignored if explicit `weather` is passed)"),
+      climate: z.enum(CLIMATES).optional().describe('Climate for rollWeather (default "temperate")'),
       log: z.string().max(300).optional().describe("Optional short note to append to the campaign log stamped with the new Harptos date/time"),
     }).strict(),
   },
-  async ({ minutes, hours, days, tendays, until, weather, log }) => {
+  async ({ minutes, hours, days, tendays, until, weather, rollWeather, climate, log }) => {
     return withCampaign(campaign => {
       const result = campaign.advanceWorldClock({ minutes, hours, days, tendays, until, weather })
+      let weatherRoll: ReturnType<typeof rollSeasonalWeather> | undefined
+      if (weather === undefined && rollWeather) {
+        weatherRoll = rollSeasonalWeather(result.view.season, climate ?? "temperate")
+        campaign.setWorldClock({ weather: weatherRoll.label })
+        result.view.weather = weatherRoll.label
+      }
       const expiredEffects = result.elapsedMinutes > 0
         ? expireTemporaryEffects({ maxDurationMinutes: result.elapsedMinutes, partyMembers: campaign.partyMembers, encounter: currentEncounter })
         : []
       const logged = log?.trim()
         ? campaign.addLogEntry(`[${result.view.formatted}] ${log.trim()}`)
+        : undefined
+      const fateHint = campaign.fateRollsEnabled && result.daysPassed > 0
+        ? "New day reached with fateRollsEnabled: consider rolling a daily Fate check."
         : undefined
       const summaryLine =
         result.view.formatted +
@@ -3674,12 +3815,67 @@ server.registerTool(
         elapsedMinutes: result.elapsedMinutes,
         daysPassed: result.daysPassed,
         crossedFestivals: result.crossedFestivals,
+        ...(weatherRoll ? { weatherRoll } : {}),
+        ...(fateHint ? { fateHint } : {}),
         ...(expiredEffects.length ? { expiredEffects } : {}),
         ...(result.seasonChanged ? { seasonChanged: result.seasonChanged } : {}),
         ...(result.yearChanged ? { yearChanged: result.yearChanged } : {}),
         ...(logged ? { logged } : {}),
       })
     })
+  },
+)
+
+server.registerTool(
+  "weather_and_camp",
+  {
+    title: "Roll seasonal weather or resolve wilderness camping and rest disturbances",
+    description:
+      "Two travel/survival procedures tied to the Harptos calendar and campaign danger:\n" +
+      "- action \"weather\": rolls seasonal weather adjusted by climate (temperate, arid, arctic, mountain, coastal, fen, underdark), returning visibility, camp Survival modifier, and travel effects, and optionally saves it to worldClock.weather.\n" +
+      "- action \"camp\": resolves campsite Survival DC (terrain + shelter + weather penalty) -> concealment tier -> watch-based rest disturbance roll (factoring region population density and active quest pull) plus optional foraging yield.",
+    inputSchema: z.object({
+      action: z.enum(["weather", "camp"]).describe('"weather" to roll seasonal weather, or "camp" to resolve campsite quality, foraging, and rest disturbances'),
+      climate: z.enum(CLIMATES).default("temperate").describe("Regional climate for weather rolls"),
+      season: z.enum(["Winter", "Spring", "Summer", "Autumn"]).optional().describe("Season override (defaults to active campaign's Harptos worldClock season, or Autumn if unset)"),
+      applyToClock: z.boolean().default(true).describe('For action "weather": save rolled weather onto campaign.worldClock.weather when worldClock is active'),
+      terrain: z.enum(CAMP_TERRAINS).optional().describe('For action "camp": camp terrain (inn, town, road, plains, forest, hills, swamp, desert, mountains, arctic, underdark, dungeon)'),
+      shelter: z.enum(SHELTERS).optional().describe('For action "camp": shelter quality ("inn", "building", "tent", "bivouac", "none")'),
+      survivalTotal: z.number().int().min(-10).max(50).optional().describe('For action "camp": the party\'s best Survival check total for choosing/concealing camp'),
+      populationDensity: z.enum(POPULATION_DENSITIES).optional().describe('For action "camp": region density ("uninhabited", "sparse", "settled", "dense")'),
+      weatherSurvivalMod: z.number().int().min(-6).max(2).optional().describe("Optional weather penalty from a recent weather roll (e.g. -2 rain, -4 storm)"),
+      foragingTotal: z.number().int().min(-10).max(50).optional().describe("Optional Survival check total for foraging food and water"),
+      foragerWisMod: z.number().int().min(-5).max(10).optional().describe("Optional forager Wisdom modifier for food/water yield"),
+    }).strict(),
+  },
+  async ({ action, climate, season, applyToClock, terrain, shelter, survivalTotal, populationDensity, weatherSurvivalMod, foragingTotal, foragerWisMod }) => {
+    const campaign = campaignExists() ? loadCampaign() : null
+    if (action === "weather") {
+      const resolvedSeason = season ?? (campaign?.worldClock ? worldClockView(campaign.worldClock).season : "Autumn")
+      const result = rollSeasonalWeather(resolvedSeason, climate)
+      if (applyToClock && campaign?.worldClock) {
+        campaign.setWorldClock({ weather: result.label })
+        saveCampaign(campaign, false)
+      }
+      const modStr = result.climateMod === 0 ? "" : ` ${result.climateMod > 0 ? "+" : ""}${result.climateMod}`
+      return reply(
+        `Weather (${result.season}, ${result.climate}): d20 ${result.roll}${modStr} = ${result.total} -> ${result.label}`,
+        result,
+      )
+    }
+    const resolvedTerrain = terrain ?? "forest"
+    const pull = campaign ? questPull(campaign) : 0
+    const result = resolveCampProcedure({
+      terrain: resolvedTerrain,
+      shelter,
+      survivalTotal,
+      populationDensity,
+      weatherSurvivalMod,
+      questPull: pull,
+      foragingTotal,
+      foragerWisMod,
+    })
+    return reply(result.summaryLine, result)
   },
 )
 

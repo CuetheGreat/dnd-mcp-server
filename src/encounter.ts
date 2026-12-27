@@ -152,6 +152,10 @@ export interface EncounterSnapshot {
   battleMap?: BattleMapState
   lastMoves?: Record<string, MovementTrail>
   recentEvents?: CombatEvent[]
+  /** Running enemy morale pressure (rises when foes take hits/fall, drops when PCs take hits). */
+  menacePoints?: number
+  /** Per-hit Menace increment computed from total enemy CR at encounter start. */
+  menaceStep?: number
 }
 
 export class Encounter {
@@ -166,6 +170,10 @@ export class Encounter {
   lastMoves?: Record<string, MovementTrail>
   /** Compact ring buffer (up to 12) of recent combat moves/attacks/spells/effects. */
   recentEvents?: CombatEvent[]
+  /** Running enemy morale pressure for encounter_tactics (clamped >= 0). */
+  menacePoints: number
+  /** Per-hit Menace step computed from total enemy CR (defaults to 4 if uninitialized). */
+  menaceStep: number
 
   constructor(combatants: Combatant[]) {
     if (combatants.length === 0) {
@@ -198,6 +206,14 @@ export class Encounter {
     this.turnIndex = Math.max(0, this.combatants.findIndex(c => this.takesTurn(c)))
     this.round = 1
     this.version = 0
+    this.menacePoints = 0
+    this.menaceStep = 4
+  }
+
+  /** Adjusts battlefield Menace Points (clamped >= 0). */
+  adjustMenace(delta: number): number {
+    this.menacePoints = Math.max(0, Math.round(this.menacePoints + delta))
+    return this.menacePoints
   }
 
   /** The combatant an absolute (unbounded, ever-incrementing) turn index maps to in the roster. */
@@ -409,6 +425,8 @@ export class Encounter {
       ...(this.battleMap ? { battleMap: this.battleMap } : {}),
       ...(this.lastMoves && Object.keys(this.lastMoves).length > 0 ? { lastMoves: this.lastMoves } : {}),
       ...(this.recentEvents && this.recentEvents.length > 0 ? { recentEvents: this.recentEvents } : {}),
+      ...(this.menacePoints > 0 ? { menacePoints: this.menacePoints } : {}),
+      ...(this.menaceStep !== 4 ? { menaceStep: this.menaceStep } : {}),
     }
   }
 
@@ -421,6 +439,12 @@ export class Encounter {
     if (snapshot.battleMap) encounter.battleMap = snapshot.battleMap
     if (snapshot.lastMoves) encounter.lastMoves = snapshot.lastMoves
     if (snapshot.recentEvents) encounter.recentEvents = snapshot.recentEvents
+    if (typeof snapshot.menacePoints === "number" && Number.isFinite(snapshot.menacePoints)) {
+      encounter.menacePoints = Math.max(0, Math.round(snapshot.menacePoints))
+    }
+    if (typeof snapshot.menaceStep === "number" && Number.isFinite(snapshot.menaceStep) && snapshot.menaceStep >= 1) {
+      encounter.menaceStep = Math.round(snapshot.menaceStep)
+    }
     return encounter
   }
 

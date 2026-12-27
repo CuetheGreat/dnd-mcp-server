@@ -8,7 +8,7 @@
 const READ_ONLY = [
   /^(get|list|srd|lore|ui_get)_/,
   /^roll/,
-  /^(oracle|suggest_encounter_difficulty|ability_score_generator|character_ability_check)$/,
+  /^(oracle|suggest_encounter_difficulty|ability_score_generator|character_ability_check|encounter_tactics|stock_location)$/,
 ]
 // a removed condition is trivially re-added, so remove_condition stays non-destructive
 // homebrew_add can overwrite a saved entry with replace; the merged character and party writers take remove: true.

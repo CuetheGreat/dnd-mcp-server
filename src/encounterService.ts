@@ -53,6 +53,8 @@ import {
 } from "./map/geometry.js"
 import { autoPlaceCombatants, generateBattleMap, getMapCell, renderBattleMapSvg, type GenerateMapInput } from "./map/mapGenerator.js"
 import type { AoeShape, AoeTemplate, BattleMapState, FogRect, MapObject, MapObjectKind } from "./map/types.js"
+import { computeMenaceStep, estimateCRFromXP } from "./monsterTactics.js"
+import { seedBattlefieldFeatures } from "./terrainFeatures.js"
 import { encounterView } from "./views.js"
 
 /** One raw combatant as passed to start_encounter, before it's resolved to a persisted character, SRD monster, or ad-hoc entry. */
@@ -205,7 +207,26 @@ export function startEncounter(current: Encounter | null, inputs: CombatantInput
     if (seen.has(slugify(c.name))) throw new Error(`"${c.name}" is listed twice (names that differ only in case or punctuation are the same saved character).`)
     seen.add(slugify(c.name))
   }
-  return new Encounter(combatants)
+  const encounter = new Encounter(combatants)
+  const isEnemy = encounter.enemyFilter()
+  const totalEnemyCR = encounter.combatants
+    .filter(isEnemy)
+    .reduce((sum, c) => {
+      if (c.monsterName) {
+        try {
+          const m = findMonsterExact(c.monsterName) as { challenge_rating?: number }
+          if (typeof m.challenge_rating === "number" && Number.isFinite(m.challenge_rating)) {
+            return sum + m.challenge_rating
+          }
+        } catch {
+          // fall back to XP estimate
+        }
+      }
+      return sum + estimateCRFromXP(c.xp)
+    }, 0)
+  encounter.menaceStep = computeMenaceStep(totalEnemyCR)
+  encounter.menacePoints = 0
+  return encounter
 }
 
 /** Throws if `name` is a persisted-character combatant in the active encounter -- deleting them would make next_turn/end_encounter fail on every later call. */
@@ -372,25 +393,52 @@ export function applyEncounterDamage(
   encounter: Encounter,
   name: string,
   amount: number,
-  options?: { critical?: boolean; damageType?: string },
-): Combatant & { concentrationCheck?: string } {
+  options?: { critical?: boolean; damageType?: string; damageCapPercent?: number },
+): Combatant & { concentrationCheck?: string; damageCappedFrom?: number } {
   const target = encounter.combatantNamed(name)
+  const prevHp = target.hp
+  const isEnemy = encounter.enemyFilter()(target)
   if (!target.isPersistedCharacter) {
     const own = options?.damageType ? defenseAgainst(target, options.damageType) : NO_DEFENSE
     if (options?.damageType && amount > 0) recordObservedDefense(target, options.damageType, own)
     const scaled = own.immune ? 0 : rollDamage(String(amount), false, own.vulnerable, own.resistant).total
-    return encounter.applyDamage(name, scaled)
+    const updated = encounter.applyDamage(name, scaled)
+    if (isEnemy && scaled > 0 && prevHp > 0) {
+      encounter.adjustMenace(updated.hp <= 0 ? encounter.menaceStep * 2 : encounter.menaceStep)
+    }
+    return updated
   }
   const character = loadOrThrow(name)
   const prevConc = character.concentration
-  character.takeDamage(amount, options)
+  let effectiveAmount = amount
+  let damageCappedFrom: number | undefined
+  if (
+    options?.damageCapPercent !== undefined &&
+    options.damageCapPercent > 0 &&
+    options.damageCapPercent < 100 &&
+    amount > 0
+  ) {
+    const cap = Math.max(1, Math.floor((character.maxHP * options.damageCapPercent) / 100))
+    if (amount > cap) {
+      damageCappedFrom = amount
+      effectiveAmount = cap
+    }
+  }
+  character.takeDamage(effectiveAmount, options)
   save(character)
   syncEncounterCombatant(encounter, character)
   if (prevConc && !character.concentration) {
     clearSustainedSpellEffect(character.name, prevConc, { encounter })
   }
   const combatant = encounter.combatantNamed(name)
-  return character.concentrationCheck ? { ...combatant, concentrationCheck: character.concentrationCheck } : combatant
+  if (!isEnemy && combatant.hp < prevHp) {
+    encounter.adjustMenace(-encounter.menaceStep)
+  }
+  return {
+    ...combatant,
+    ...(character.concentrationCheck ? { concentrationCheck: character.concentrationCheck } : {}),
+    ...(damageCappedFrom !== undefined ? { damageCappedFrom } : {}),
+  }
 }
 
 /** The concentration save a hit forced, as a suffix for a reply line. */
@@ -1955,7 +2003,7 @@ export function applyDamage(
   encounter: Encounter | null,
   name: string,
   amount: number,
-  options: { critical?: boolean; damageType?: string } = {},
+  options: { critical?: boolean; damageType?: string; damageCapPercent?: number } = {},
 ): RoutedResult {
   if (inFight(encounter, name)) {
     const targetBefore = encounter.combatantNamed(name)
@@ -2160,6 +2208,8 @@ export interface GenerateEncounterMapOptions extends GenerateMapInput {
   autoPlace?: boolean
   fogEnabled?: boolean
   revealPartyRadiusFt?: number
+  /** Optional count (0-6) of biome-matched interactive tactical terrain features to place as MapObjects. */
+  terrainFeatures?: number
 }
 
 /** Generate and attach a procedural battle map to the active encounter, optionally auto-placing tokens and initial fog. */
@@ -2216,9 +2266,19 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
     revealFogAroundParty(encounter, radiusFt)
   }
 
+  const featureCount = options.terrainFeatures ?? 0
+  const occupied = encounter.combatants.map(c => c.position).filter((p): p is { x: number; y: number } => Boolean(p))
+  const seeded = featureCount > 0
+    ? seedBattlefieldFeatures(generated.grid, generated.rooms, generated.config.theme, featureCount, seed, occupied)
+    : { objects: [], features: [] }
+  for (const obj of seeded.objects) {
+    encounter.upsertMapObject(obj)
+  }
+
   const line =
     `Battle map generated: ${generated.config.kind} (${generated.config.theme}, ${generated.config.widthCells}×${generated.config.heightCells} @ ${generated.config.gridScale} ft, seed "${seed}")` +
     (Object.keys(placed).length ? ` — placed ${Object.keys(placed).length} token(s)` : "") +
+    (seeded.features.length ? ` · ${seeded.features.length} terrain feature(s)` : "") +
     (state.fog.enabled ? " [fog on]" : "")
 
   return {
@@ -2226,6 +2286,7 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
     config: generated.config,
     rooms: generated.rooms,
     placed,
+    ...(seeded.features.length ? { terrainFeatures: seeded.features } : {}),
     fog: state.fog,
     version: encounter.version,
   }

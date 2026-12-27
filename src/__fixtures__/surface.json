@@ -50,6 +50,7 @@
     "encounter_move_token",
     "encounter_reveal_intel",
     "encounter_set_zone",
+    "encounter_tactics",
     "end_encounter",
     "generate_companion",
     "generate_hoard",
@@ -113,7 +114,8 @@
     "upsert_map_pin",
     "upsert_map_route",
     "upsert_npc",
-    "upsert_quest"
+    "upsert_quest",
+    "weather_and_camp"
   ],
   "prompts": [
     "checkpoint",

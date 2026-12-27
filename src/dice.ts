@@ -229,31 +229,59 @@ export function weightedPick<T>(entries: T[], weight: (entry: T) => number, rng:
 }
 
 /** How likely the answer is to be yes, before the dice. */
-export const ORACLE_LIKELIHOODS = ["very_unlikely", "unlikely", "even", "likely", "very_likely"] as const
+export const ORACLE_LIKELIHOODS = [
+  "almost_impossible",
+  "very_unlikely",
+  "unlikely",
+  "even",
+  "likely",
+  "very_likely",
+  "almost_certain",
+] as const
 export type OracleLikelihood = (typeof ORACLE_LIKELIHOODS)[number]
 
 const ORACLE_YES_CHANCE: Record<OracleLikelihood, number> = {
+  almost_impossible: 5,
   very_unlikely: 15,
   unlikely: 30,
   even: 50,
   likely: 70,
   very_likely: 85,
+  almost_certain: 95,
 }
 
 /** What the oracle tool takes: a likelihood the DM picks, or "roll" to let the dice pick it (optionally leaning one step). */
 export const ORACLE_ODDS = [...ORACLE_LIKELIHOODS, "roll", "roll_leaning_yes", "roll_leaning_no"] as const
 export type OracleOdds = (typeof ORACLE_ODDS)[number]
 
-// Bell-shaped: "even" most often, the extremes least.
+// Bell-shaped across the core five bands (very_unlikely..very_likely); leaning or skill shifts can reach the extremes.
+const ROLLED_CORE_INDICES = [1, 2, 3, 4, 5] as const
 const ROLLED_LIKELIHOOD_WEIGHTS = [1, 2, 3, 2, 1]
 
-/** Resolves odds to a likelihood: a pick passes through; a roll draws from the bell, then a lean moves it one step. */
+/** Shifts a likelihood along ORACLE_LIKELIHOODS by `steps` (positive = more likely yes), clamped to valid bounds. */
+export function shiftOracleLikelihood(likelihood: OracleLikelihood, steps: number): OracleLikelihood {
+  const idx = ORACLE_LIKELIHOODS.indexOf(likelihood)
+  const next = Math.min(ORACLE_LIKELIHOODS.length - 1, Math.max(0, idx + Math.trunc(steps)))
+  return ORACLE_LIKELIHOODS[next]
+}
+
+/** Converts a skill-check margin (total minus DC) into an oracle likelihood shift (-2..+2). */
+export function skillMarginToShift(margin: number): number {
+  if (!Number.isFinite(margin)) return 0
+  if (margin >= 10) return 2
+  if (margin >= 5) return 1
+  if (margin <= -10) return -2
+  if (margin <= -5) return -1
+  return 0
+}
+
+/** Resolves odds to a likelihood: a pick passes through; a roll draws from the core 5-band bell, then a lean moves it one step (clamped to very_unlikely..very_likely). */
 export function resolveOracleOdds(odds: OracleOdds, rng: Rng = Math.random): { likelihood: OracleLikelihood; rolled: boolean } {
   if ((ORACLE_LIKELIHOODS as readonly string[]).includes(odds)) return { likelihood: odds as OracleLikelihood, rolled: false }
-  const indices = ROLLED_LIKELIHOOD_WEIGHTS.map((_, i) => i)
+  const slot = weightedPick([0, 1, 2, 3, 4], i => ROLLED_LIKELIHOOD_WEIGHTS[i], rng)
   const shift = odds === "roll_leaning_yes" ? 1 : odds === "roll_leaning_no" ? -1 : 0
-  const i = Math.min(4, Math.max(0, weightedPick(indices, i => ROLLED_LIKELIHOOD_WEIGHTS[i], rng) + shift))
-  return { likelihood: ORACLE_LIKELIHOODS[i], rolled: true }
+  const clampedSlot = Math.min(4, Math.max(0, slot + shift))
+  return { likelihood: ORACLE_LIKELIHOODS[ROLLED_CORE_INDICES[clampedSlot]], rolled: true }
 }
 
 export type OracleAnswer = "yes, and" | "yes" | "yes, but" | "no, but" | "no" | "no, and"

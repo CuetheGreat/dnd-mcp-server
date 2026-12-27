@@ -119,7 +119,13 @@ export function hoardLine(hoard: { size: string; sizeRolled: boolean; gp: number
 
 /** 'Oracle (even): "Is the bridge guarded?" d100 44 → yes, but. Event (chaos 5): npc acts | spark: Betray / Supplies'. */
 export function oracleLine(question: string, result: OracleAnswerResult): string {
-  const parts = [`Oracle (${result.likelihoodRolled ? "rolled: " : ""}${result.likelihood.replace("_", " ")}): "${question}" d100 ${result.roll} → ${result.answer}.`]
+  const shiftNote = result.skillShift
+    ? ` [shifted ${result.skillShift.steps > 0 ? "+" : ""}${result.skillShift.steps} from ${result.skillShift.from.replace("_", " ")}]`
+    : ""
+  const parts = [`Oracle (${result.likelihoodRolled ? "rolled: " : ""}${result.likelihood.replace("_", " ")}${shiftNote}): "${question}" d100 ${result.roll} → ${result.answer}.`]
+  if (result.extremeInterrupt) {
+    parts.push(`Extreme interrupt: ${result.extremeInterrupt === "windfall_event" ? "unexpected windfall/event (01)" : "sudden combat/complication (100)"}.`)
+  }
   if (result.price) parts.push(`Price: ${result.price.map(p => p.category).join("; ")}.`)
   const event = result.randomEvent
   if (event) {

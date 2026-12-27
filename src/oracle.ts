@@ -9,7 +9,19 @@ import path from "path"
 import { fileURLToPath } from "url"
 import { readJson } from "./atomicWrite.js"
 import { campaignConstraints, isDefeatedNPC, type Campaign, type LinesAndVeils } from "./campaign.js"
-import { oracleResult, resolveOracleOdds, uniformPick, weightedPick, type OracleOdds, type OracleRoll, type Rng } from "./dice.js"
+import {
+  oracleResult,
+  resolveOracleOdds,
+  shiftOracleLikelihood,
+  skillMarginToShift,
+  uniformPick,
+  weightedPick,
+  type OracleLikelihood,
+  type OracleOdds,
+  type OracleRoll,
+  type Rng,
+} from "./dice.js"
+import { getToolboxList } from "./toolboxStore.js"
 
 /** Every event's logLine starts with this, so later events can find recent picks in the log. */
 export const ORACLE_EVENT_PREFIX = "Oracle event:"
@@ -168,9 +180,20 @@ export function pickPrices(rng: Rng = Math.random): OraclePrice[] {
   return [strip(a), strip(b)]
 }
 
+export interface AskOracleOptions {
+  /** Optional skill check margin (roll total minus DC) to nudge odds up/down (-2..+2 steps). */
+  skillMargin?: number
+  /** When true, natural 01 flags a dramatic Windfall/Event interrupt and natural 100 flags a Combat/Complication interrupt. */
+  extremeInterrupt?: boolean
+}
+
 export interface OracleAnswerResult extends OracleRoll {
   /** True when the dice picked the likelihood (odds "roll..."), so the player sees it wasn't the DM's call. */
   likelihoodRolled: boolean
+  /** Set when skillMargin nudged the resolved likelihood before rolling. */
+  skillShift?: { margin: number; from: OracleLikelihood; to: OracleLikelihood; steps: number }
+  /** Set when extremeInterrupt was enabled and the d100 landed on 1 or 100. */
+  extremeInterrupt?: "windfall_event" | "combat_complication"
   randomEvent?: OracleEvent
   /** On "no, and": what it costs. Use the most obvious consequence first; this is a fallback direction. */
   price?: OraclePrice[]
@@ -181,9 +204,24 @@ export interface OracleAnswerResult extends OracleRoll {
 }
 
 /** Rolls the oracle: the d100 answer, plus a grounded random event on a chaos-gated double and a price on "no, and". */
-export function askOracle(odds: OracleOdds, chaos: number, candidates?: OracleCandidates, rng: Rng = Math.random): OracleAnswerResult {
-  const { likelihood, rolled } = resolveOracleOdds(odds, rng)
+export function askOracle(
+  odds: OracleOdds,
+  chaos: number,
+  candidates?: OracleCandidates,
+  rng: Rng = Math.random,
+  options?: AskOracleOptions,
+): OracleAnswerResult {
+  const { likelihood: baseLikelihood, rolled } = resolveOracleOdds(odds, rng)
+  const shiftSteps = options?.skillMargin !== undefined ? skillMarginToShift(options.skillMargin) : 0
+  const likelihood = shiftSteps !== 0 ? shiftOracleLikelihood(baseLikelihood, shiftSteps) : baseLikelihood
   const result: OracleAnswerResult = { ...oracleResult(Math.floor(rng() * 100) + 1, likelihood, chaos), likelihoodRolled: rolled }
+  if (shiftSteps !== 0 && options?.skillMargin !== undefined && likelihood !== baseLikelihood) {
+    result.skillShift = { margin: options.skillMargin, from: baseLikelihood, to: likelihood, steps: shiftSteps }
+  }
+  if (options?.extremeInterrupt) {
+    if (result.roll === 1) result.extremeInterrupt = "windfall_event"
+    else if (result.roll === 100) result.extremeInterrupt = "combat_complication"
+  }
   if (result.answer === "no, and") result.price = pickPrices(rng)
   if (result.eventTriggered) {
     const event = rollOracleEvent(candidates, rng)
@@ -194,4 +232,26 @@ export function askOracle(odds: OracleOdds, chaos: number, candidates?: OracleCa
   }
   if ((result.price || result.randomEvent) && candidates?.constraints) result.constraints = candidates.constraints
   return result
+}
+
+const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0
+
+/** Rolls an open-ended Action Verb + Keyword Story Interaction spark (using local packs when installed). */
+export function rollStorySpark(rng: Rng = Math.random, dataRoot?: string): { verb: string; keyword: string; guidance: string } {
+  const verbs = getToolboxList<string>("verbs", "verbs.json", { mode: "merge", root: dataRoot, validate: isNonEmptyString })
+  const keywords = getToolboxList<string>("keywords", "keywords.json", { mode: "merge", root: dataRoot, validate: isNonEmptyString })
+  const base = sparkWords()
+  const verb = uniformPick(verbs.length ? verbs : base.verbs, rng)
+  const keyword = uniformPick(keywords.length ? keywords : base.nouns, rng)
+  return {
+    verb,
+    keyword,
+    guidance: "Interpret the verb + keyword loosely to decide what an NPC, faction, or scene element does right now.",
+  }
+}
+
+/** Rolls a concrete sensory clue/observation when the party searches or pauses to inspect a scene. */
+export function rollWhatNoticed(rng: Rng = Math.random, dataRoot?: string): { observation: string } {
+  const pool = getToolboxList<string>("whatNoticed", "what-noticed.json", { root: dataRoot, validate: isNonEmptyString })
+  return { observation: uniformPick(pool, rng) }
 }
