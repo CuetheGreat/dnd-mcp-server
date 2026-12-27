@@ -234,6 +234,7 @@ export interface PartySheetPayload {
     worldClock: WorldClockView | null
     activeQuests: { name: string; escalation?: string; progress?: { marked: number; needed: number } }[]
     cluePoints?: number
+    discoveredClues?: { text: string; quest?: string }[]
     activeSkillChallenge?: {
       name: string
       stakes: string
@@ -1323,6 +1324,14 @@ export function buildPartySheetPayload(options: { sinceHash?: string } = {}): Pa
           ...(q.progress ? { progress: q.progress } : {}),
         })),
       ...(campaign.cluePoints > 0 ? { cluePoints: campaign.cluePoints } : {}),
+      ...(campaign.discoveredClues.length > 0
+        ? {
+            discoveredClues: campaign.discoveredClues.slice(-8).map(c => ({
+              text: c.text,
+              ...(c.quest ? { quest: c.quest } : {}),
+            })),
+          }
+        : {}),
       ...(campaign.activeSkillChallenge?.status === "active"
         ? {
             activeSkillChallenge: {

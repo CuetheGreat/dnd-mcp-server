@@ -375,9 +375,12 @@ export class Campaign {
     return { removed: true, effect: target }
   }
 
-  /** Expires short_rest / long_rest Boons & Banes when the party rests. */
-  expireEffectsOnRest(rest: "short" | "long"): CampaignEffect[] {
-    const { remaining, expired } = expireCampaignEffectsOnRest(this.activeEffects, rest)
+  /** Expires short_rest / long_rest Boons & Banes when the party or a hero rests. */
+  expireEffectsOnRest(
+    rest: "short" | "long",
+    options?: { targets?: string[]; includeParty?: boolean },
+  ): CampaignEffect[] {
+    const { remaining, expired } = expireCampaignEffectsOnRest(this.activeEffects, rest, options)
     this.activeEffects = remaining
     return expired
   }

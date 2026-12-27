@@ -125,8 +125,10 @@ export interface DowntimeInput {
   activity: DowntimeActivity
   days: number
   lifestyle?: LifestyleTier
-  /** Character's skill/tool/ability check total (optional; defaults to a flat d20 roll if omitted). */
+  /** Character's skill/tool/ability check total (optional; rolls d20 + defaultCheckMod if omitted). */
   checkTotal?: number
+  /** Fallback check modifier when checkTotal is omitted (derived from character sheet in index.ts, else +2). */
+  defaultCheckMod?: number
   faction?: string
   itemOrTopic?: string
 }
@@ -152,7 +154,8 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
   const days = Math.max(1, Math.min(365, Math.round(input.days)))
   const lifestyle: LifestyleTier = input.lifestyle ?? "modest"
   const lifestyleCostGp = Number((LIFESTYLE_GP_PER_DAY[lifestyle] * days).toFixed(2))
-  const checkTotal = input.checkTotal !== undefined ? Math.round(input.checkTotal) : rollDie(20, rng) + 2
+  const fallbackMod = input.defaultCheckMod !== undefined && Number.isFinite(input.defaultCheckMod) ? Math.round(input.defaultCheckMod) : 2
+  const checkTotal = input.checkTotal !== undefined ? Math.round(input.checkTotal) : rollDie(20, rng) + fallbackMod
   const outcomeTier: DowntimeResult["outcomeTier"] =
     checkTotal <= 9 ? "poor" : checkTotal <= 14 ? "modest" : checkTotal <= 19 ? "strong" : "exceptional"
 
@@ -160,6 +163,8 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
   let renownDelta = 0
   let outcome = ""
   const subject = input.itemOrTopic?.trim() ? ` (${input.itemOrTopic.trim()})` : ""
+  // Multi-day scale for non-linear activities (1-5d = 1x, 6-10d = 2x, 11-15d = 3x, capped at 4x).
+  const workweeks = Math.max(1, Math.min(4, Math.ceil(days / 5)))
 
   switch (input.activity) {
     case "carouse": {
@@ -168,14 +173,16 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
       if (outcomeTier === "poor") {
         outcome = `Awkward nights out${subject}: spent ${extraSpend} gp with little to show besides sore heads.`
       } else if (outcomeTier === "modest") {
-        outcome = `Made 1 useful local contact and picked up 1 fresh rumor${subject}.`
-        renownDelta = input.faction ? 1 : 0
+        const contacts = workweeks
+        outcome = `Made ${contacts} useful local contact${contacts > 1 ? "s" : ""} and picked up ${contacts} fresh rumor${contacts > 1 ? "s" : ""}${subject}.`
+        renownDelta = input.faction ? workweeks : 0
       } else if (outcomeTier === "strong") {
-        outcome = `Won warm standing: gained 2 solid contacts, 2 concrete rumors, and +1 Clue Point lead${subject}.`
-        renownDelta = 1
+        const contacts = workweeks + 1
+        outcome = `Won warm standing: gained ${contacts} solid contacts, ${contacts} concrete rumors, and +${workweeks} Clue Point lead${workweeks > 1 ? "s" : ""}${subject}.`
+        renownDelta = workweeks
       } else {
-        outcome = `Toast of the ward: gained an influential ally, 2 actionable leads, and notable local goodwill${subject}.`
-        renownDelta = 2
+        outcome = `Toast of the ward: gained an influential ally, ${workweeks + 1} actionable leads, and notable local goodwill${subject}.`
+        renownDelta = workweeks * 2
       }
       break
     }
@@ -190,10 +197,11 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
     case "research": {
       const archiveFees = Math.round(days * 2)
       goldDeltaGp = -archiveFees
-      const lorePieces = outcomeTier === "poor" ? 0 : outcomeTier === "modest" ? 1 : outcomeTier === "strong" ? 2 : 3
+      const baseLore = outcomeTier === "poor" ? 0 : outcomeTier === "modest" ? 1 : outcomeTier === "strong" ? 2 : 3
+      const lorePieces = baseLore * workweeks
       outcome = lorePieces === 0
         ? `Hit dead ends in local records${subject} (archive fees ${archiveFees} gp).`
-        : `Uncovered ${lorePieces} verified piece${lorePieces > 1 ? "s" : ""} of lore${subject} (consider awarding ${Math.min(2, lorePieces)} Clue Point${lorePieces > 1 ? "s" : ""}; fees ${archiveFees} gp).`
+        : `Uncovered ${lorePieces} verified piece${lorePieces > 1 ? "s" : ""} of lore${subject} (consider awarding ${Math.min(3, lorePieces)} Clue Point${lorePieces > 1 ? "s" : ""}; fees ${archiveFees} gp).`
       break
     }
     case "train": {
@@ -207,7 +215,7 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
       const rate = outcomeTier === "poor" ? 0.5 : outcomeTier === "modest" ? 2 : outcomeTier === "strong" ? 4 : 6
       goldDeltaGp = Math.round(days * rate)
       outcome = `Earned ${goldDeltaGp} gp through honest trade or guard work${subject} (${rate} gp/day).`
-      if (outcomeTier === "exceptional" && input.faction) renownDelta = 1
+      if (outcomeTier === "exceptional" && input.faction) renownDelta = workweeks
       break
     }
     case "crime": {
@@ -229,7 +237,7 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
       } else {
         const purse = days * (outcomeTier === "modest" ? 5 : outcomeTier === "strong" ? 15 : 30)
         goldDeltaGp = purse
-        renownDelta = outcomeTier === "exceptional" ? 2 : outcomeTier === "strong" ? 1 : 0
+        renownDelta = outcomeTier === "exceptional" ? workweeks * 2 : outcomeTier === "strong" ? workweeks : 0
         outcome = `Won crowd backing in the ring${subject}, claiming ${purse} gp in purses.`
       }
       break
@@ -242,7 +250,8 @@ export function resolveDowntimeActivity(input: DowntimeInput, rng: Rng = Math.ra
       break
     }
     case "temple_service": {
-      renownDelta = outcomeTier === "poor" ? 0 : outcomeTier === "modest" ? 1 : outcomeTier === "strong" ? 2 : 3
+      const baseRenown = outcomeTier === "poor" ? 0 : outcomeTier === "modest" ? 1 : outcomeTier === "strong" ? 2 : 3
+      renownDelta = baseRenown * workweeks
       outcome =
         renownDelta === 0
           ? `Performed quiet chores for ${days} day(s)${subject} with polite thanks.`

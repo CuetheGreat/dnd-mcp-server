@@ -42,6 +42,12 @@ describe("toolAnnotations", () => {
     assert.deepEqual(toolAnnotations("upsert_map_pin"), { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(toolAnnotations("upsert_map_route"), { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(toolAnnotations("travel_to"), { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    assert.deepEqual(toolAnnotations("roll_boon_bane"), { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    assert.deepEqual(toolAnnotations("encounter_tactics"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    assert.deepEqual(toolAnnotations("stock_location"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    for (const name of ["weather_and_camp", "skill_challenge", "clue_points", "generate_settlement", "run_downtime", "generate_villain"]) {
+      assert.deepEqual(toolAnnotations(name), { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }, name);
+    }
   });
 
   test("the always-load set names per-turn tools", () => {

@@ -17,12 +17,15 @@ import { Character, characterSummary } from "./character.js";
 import { save, loadOrThrow, exists, slugify } from "./characterStore.js";
 import { Campaign } from "./campaign.js";
 import {
+  HEROIC_BENNIES_RESOURCE,
   expandCombatantsWithParty,
   partyLongRest,
   partyShortRest,
   resolvePartyCharacters,
   resolvePartyLevels as resolvePartyLevelsFromCampaign,
+  syncPartyBennies,
 } from "./party.js";
+import { createCampaignEffect } from "./boonsBanesFate.js";
 
 // get_campaign's partyRoster composition.
 function partyRoster(campaign: Campaign) {
@@ -370,5 +373,47 @@ describe("party rests and worldClock auto-advance", () => {
     assert.equal(longRes.results.length, 0);
     assert.equal(longRes.time, undefined);
     assert.equal(campaign.worldClock?.hour, 10);
+  });
+
+  test("partyLongRest expires effects only for rested members + Party, and syncPartyBennies / maxHpPerLevel work end-to-end", () => {
+    makePersistedCharacter("RestedSolo", { hp: 10, maxHP: 12 });
+    makePersistedCharacter("DownedAlly", { hp: 0, maxHP: 12, deathSaveFailures: 1 });
+    const campaign = makeCampaign(["RestedSolo", "DownedAlly"]);
+    campaign.setSoloRules({ maxHpPerLevel: true, benniesPerSession: 3 });
+    campaign.addEffect(createCampaignEffect("boon", { name: "Clear Mind", duration: "long_rest", effect: "Adv Fear" }, "RestedSolo", 0));
+    campaign.addEffect(createCampaignEffect("bane", { name: "Heavy Fatigue", duration: "long_rest", effect: "Fatigue" }, "DownedAlly", 1));
+    campaign.addEffect(createCampaignEffect("boon", { name: "Camp Ward", duration: "long_rest", effect: "Warmth" }, "Party", 2));
+
+    const longRes = partyLongRest(campaign);
+    assert.deepEqual(longRes.expiredCampaignEffects?.map(e => e.name).sort(), ["Camp Ward", "Clear Mind"]);
+    // DownedAlly did not rest -> keeps their personal long_rest effect
+    assert.deepEqual(campaign.activeEffects.map(e => e.name), ["Heavy Fatigue"]);
+
+    // syncPartyBennies creates/refreshes per-session Heroic Bennies pool (recharge: "session" — survives long rests!)
+    const synced = syncPartyBennies(campaign, { resetToFull: true });
+    assert.deepEqual(synced, ["RestedSolo", "DownedAlly"]);
+    const rested = loadOrThrow("RestedSolo");
+    assert.equal(rested.getResource(HEROIC_BENNIES_RESOURCE)?.current, 3);
+    assert.equal(rested.getResource(HEROIC_BENNIES_RESOURCE)?.recharge, "session");
+    rested.useResource(HEROIC_BENNIES_RESOURCE, 2);
+    save(rested);
+
+    // Long rest must NOT refill per-session Heroic Bennies
+    partyLongRest(campaign);
+    assert.equal(loadOrThrow("RestedSolo").getResource(HEROIC_BENNIES_RESOURCE)?.current, 1);
+
+    // close_session / explicit reset refills them to full
+    syncPartyBennies(campaign, { resetToFull: true });
+    assert.equal(loadOrThrow("RestedSolo").getResource(HEROIC_BENNIES_RESOURCE)?.current, 3);
+
+    // Disabling benniesPerSession removes the pool cleanly from sheets
+    campaign.setSoloRules({ benniesPerSession: 0 });
+    const removed = syncPartyBennies(campaign);
+    assert.deepEqual(removed, ["RestedSolo", "DownedAlly"]);
+    assert.equal(loadOrThrow("RestedSolo").getResource(HEROIC_BENNIES_RESOURCE), undefined);
+
+    // maxHp: true takes full hit die + CON mod on level-up
+    const lv = loadOrThrow("RestedSolo").levelUp(10, { roll: true, maxHp: true });
+    assert.equal(lv.hpGained, 10); // CON 10 (+0) + full d10
   });
 });

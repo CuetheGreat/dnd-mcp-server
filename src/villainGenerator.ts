@@ -173,6 +173,10 @@ export interface GenerateVillainInput {
   clues?: string[]
   name?: string
   archetypeHint?: string
+  /** Existing campaign names (party, NPCs, locations) to avoid echoing when rolling a fresh name. */
+  takenNames?: string[]
+  /** Existing campaign quest names so saved arcs never collide on duplicate quest titles. */
+  existingQuestNames?: string[]
 }
 
 export interface GeneratedVillain {
@@ -224,7 +228,12 @@ export function generateVillainAndLair(input: GenerateVillainInput = {}, rng: Rn
   const deducedFromClues = Boolean(chosen && matchedClueKeywords.length > 0)
   if (!chosen) chosen = uniformPick(ARCHETYPES, rng)
 
-  const name = input.name?.trim() || `${uniformPick(FIRST_NAMES, rng)} ${uniformPick(SURNAMES, rng)}`
+  const takenWords = new Set((input.takenNames ?? []).flatMap(n => n.toLowerCase().split(/\s+/)).filter(Boolean))
+  const freshPart = (pool: string[]) => {
+    const left = pool.filter(w => !takenWords.has(w.toLowerCase()))
+    return uniformPick(left.length ? left : pool, rng)
+  }
+  const name = input.name?.trim() || `${freshPart(FIRST_NAMES)} ${freshPart(SURNAMES)}`
   const motivation = uniformPick(MOTIVATIONS, rng)
   const disposition = uniformPick(DISPOSITIONS, rng)
   const methods = uniformPick(METHODS, rng)
@@ -242,7 +251,14 @@ export function generateVillainAndLair(input: GenerateVillainInput = {}, rng: Rn
     terrainFeatures.push({ label: f.label, kind: f.kind, effect: f.effect })
   }
 
-  const questName = `Unmask ${name}'s Design`
+  // Keep the villain's unlearned proper name out of the player-visible quest title (partySheet surfaces activeQuests[].name).
+  const existingQuests = new Set((input.existingQuestNames ?? []).map(q => q.trim().toLowerCase()))
+  const baseQuestName = `The Shadow Behind ${lairSpec.label}`
+  let questName = baseQuestName
+  let suffix = 2
+  while (existingQuests.has(questName.toLowerCase())) {
+    questName = `${baseQuestName} (${suffix++})`
+  }
   const lv = Math.max(1, Math.min(20, Math.round(input.partyLevel ?? 1)))
   const arcPreview: CampaignArc = {
     npcs: [

@@ -1,3 +1,4 @@
+import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
 import { partyTierForLevel, rollProceduralTrap, STOCK_CONTEXTS, stockLocation } from "./locationStocking.js"
@@ -41,11 +42,26 @@ describe("locationStocking", () => {
       seq(0.8, 0.9, 0.9, 0.9, 0.9, 0.95, 0.5, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8),
     )
     assert.equal(res.inhabitants.status, "monsters_active")
+    assert.ok(res.architecture.notableFeature && res.architecture.notableFeature.length > 5)
     assert.equal(res.clue.present, true)
     assert.equal(res.clue.awardsCluePoint, true)
     assert.equal(res.trap.present, true)
     assert.ok(res.trap.details)
     assert.equal(res.treasure.status, "hoard_hook")
     assert.equal(res.event.kind, "boon_opportunity")
+  })
+
+  test("resolves tiered door DCs accurately without corrupting DC 14 iron/secret doors", () => {
+    // At Tier 2 (level 6), DC 12 + tier -> DC 14, DC 14 + tier -> DC 16 (never "DC 14 + 2 (DC 14)")
+    const doors: string[] = []
+    for (let i = 0; i < 40; i++) {
+      let step = i
+      const res = stockLocation({ context: "dungeon_room", partyLevel: 6 }, () => ((step++ * 17) % 100) / 100)
+      doors.push(...(res.architecture.doors ?? []))
+    }
+    assert.ok(doors.some(d => d.includes("Heavy iron door") && d.includes("DC 16")))
+    assert.ok(doors.some(d => d.includes("Secret masonry door") && d.includes("DC 16")))
+    assert.ok(doors.some(d => d.includes("Locked wooden door") && d.includes("DC 14")))
+    assert.ok(doors.every(d => !d.includes("+ tier") && !/\+\s*\d+\s*\(DC/i.test(d)))
   })
 })

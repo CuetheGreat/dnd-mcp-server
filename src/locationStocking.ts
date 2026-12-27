@@ -49,6 +49,21 @@ export function partyTierForLevel(level: number): PartyTier {
   return 4
 }
 
+/**
+ * Resolves embedded tier scaling formulas in toolbox prose (e.g. "DC 12 + tier", "1d6 bludgeoning
+ * damage per tier", "5 gp x tier", "(tier) hd") into concrete numbers for the given party tier.
+ */
+export function resolveTierFormulas(text: string, tier: PartyTier): string {
+  return text
+    .replace(/\bDC\s*(\d+)\s*\+\s*tier\b/gi, (_, base) => `DC ${Number(base) + tier}`)
+    .replace(/\b(\d+)d(\d+)(\s+[a-z]+\s+damage|\s+damage)?\s+per\s+tier\b/gi, (_, count, sides, mid) => `${Number(count) * tier}d${sides}${mid ?? ""}`)
+    .replace(/\b(\d+)d(\d+)\s*[x×]\s*tier\b/gi, (_, count, sides) => `${Number(count) * tier}d${sides}`)
+    .replace(/\b(\d+)\s*(gp|sp|cp|pp)\s*[x×]\s*tier\b/gi, (_, amt, unit) => `${Number(amt) * tier} ${unit}`)
+    .replace(/\b(\d+)\s*[x×]\s*tier\b/gi, (_, amt) => String(Number(amt) * tier))
+    .replace(/\(tier\)\s*(hd|hit\s+dice|rounds?|minutes?|hours?|days?|gp|sp)\b/gi, (_, unit) => `${tier} ${unit}`)
+    .replace(/\bper\s+tier\b/gi, `(tier ${tier})`)
+}
+
 export interface ProceduralTrap {
   trigger: string
   mechanism: string
@@ -217,6 +232,40 @@ const URBAN_STREETS = [
 
 const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0
 
+const NOTABLE_ARCHITECTURAL_FEATURES: Record<"dungeon" | "cavern" | "castle" | "wilderness" | "urban", string[]> = {
+  dungeon: [
+    "Narrow overhead gallery or catwalk 10 ft up along one wall",
+    "Echoing vaulted acoustics that carry whispered voices two rooms away",
+    "Half-flooded sunken center with raised dry flagstone ledges",
+    "Collapsed side alcove revealing older masonry beneath",
+    "Heavy iron portcullis or winch mechanism mounted beside the main arch",
+  ],
+  cavern: [
+    "Natural 10 ft rock shelf overlooking the chamber floor",
+    "Chimney vent drawing a chill upward draft from a deeper tunnel",
+    "Echoing stalactite curtain that breaks long sightlines",
+    "Slippery mineral terrace coated in wet calcite",
+  ],
+  castle: [
+    "Arrow-slit embrasures commanding the courtyard approach",
+    "Spiral service stair concealed behind a tapestry or wainscot",
+    "Charred roof beams threatening loose slate overhead",
+    "Murder-hole grating cut cleanly through the ceiling vault",
+  ],
+  wilderness: [
+    "Elevated rocky outcrop offering a wide view of surrounding approaches",
+    "Tangled sunken hollow that conceals tracks and camp smoke",
+    "Natural bottleneck formed by fallen timber, scree, or deep water",
+    "Old boundary cairn or carved waystone half-swallowed by growth",
+  ],
+  urban: [
+    "Covered timber overpass connecting second-story lofts above the lane",
+    "Stepped cellar entrances and storm grates offering quick duck-ins",
+    "Busy choke point where side alleys split in three directions",
+    "Public water pump or notice board drawing lingering onlookers",
+  ],
+}
+
 export interface StockLocationInput {
   context: StockContext
   partyLevel?: number
@@ -238,6 +287,7 @@ export interface StockLocationResult {
   }
   architecture: {
     description: string
+    notableFeature?: string
     exits?: number
     doors?: string[]
     condition?: string
@@ -288,31 +338,46 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
   const isWild = input.context === "wilderness" || input.context === "wilderness_special"
   const isUrban = input.context === "urban_street"
 
-  // 1. Architecture / Feature
+  const resolveTierDc = (text: string) => resolveTierFormulas(text, tier)
+
+  // 1. Architecture / Feature (dArch 9+ — or 7+ in special areas — adds a notable tactical/spatial feature)
+  const archKind: keyof typeof NOTABLE_ARCHITECTURAL_FEATURES =
+    input.context === "cavern"
+      ? "cavern"
+      : input.context === "castle"
+        ? "castle"
+        : isWild
+          ? "wilderness"
+          : isUrban
+            ? "urban"
+            : "dungeon"
+  const notableFeature = dArch >= (isSpecial ? 7 : 9) ? uniformPick(NOTABLE_ARCHITECTURAL_FEATURES[archKind], rng) : undefined
   let architecture: StockLocationResult["architecture"]
   if (input.context === "dungeon_room" || input.context === "dungeon_special_room") {
     const exits = rollDie(3, rng) + (isSpecial ? 1 : 0)
-    const doors = Array.from({ length: exits }, () =>
-      uniformPick(DOOR_STATES, rng).replace("+ tier", `+ ${tier} (DC ${12 + tier})`),
-    )
+    const doors = Array.from({ length: exits }, () => resolveTierDc(uniformPick(DOOR_STATES, rng)))
     architecture = {
       description: `${uniformPick(DUNGEON_SHAPES, rng)} — former ${uniformPick(DUNGEON_PURPOSES, rng).toLowerCase()}`,
+      ...(notableFeature ? { notableFeature } : {}),
       exits,
       doors,
     }
   } else if (input.context === "dungeon_passage") {
     architecture = {
-      description: uniformPick(PASSAGE_CONTENTS, rng).replace("14 + tier", String(14 + tier)),
+      description: resolveTierDc(uniformPick(PASSAGE_CONTENTS, rng)),
+      ...(notableFeature ? { notableFeature } : {}),
       exits: rollDie(2, rng),
     }
   } else if (input.context === "cavern") {
     architecture = {
       description: uniformPick(CAVERN_FEATURES, rng),
+      ...(notableFeature ? { notableFeature } : {}),
       exits: rollDie(3, rng),
     }
   } else if (input.context === "castle") {
     architecture = {
       description: uniformPick(CASTLE_AREAS, rng),
+      ...(notableFeature ? { notableFeature } : {}),
       condition: uniformPick(CASTLE_CONDITIONS, rng),
       exits: rollDie(3, rng),
     }
@@ -320,10 +385,12 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
     const biome = input.terrain ?? "forest"
     architecture = {
       description: `${biome[0].toUpperCase()}${biome.slice(1)} feature: ${uniformPick(BIOME_LANDMARKS[biome], rng)}`,
+      ...(notableFeature ? { notableFeature } : {}),
     }
   } else {
     architecture = {
       description: uniformPick(URBAN_STREETS, rng),
+      ...(notableFeature ? { notableFeature } : {}),
     }
   }
 
@@ -398,7 +465,8 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
       ? { present: true, details: rollProceduralTrap(tier, rng) }
       : { present: false }
 
-  // 5. Treasure / Item Dressing
+  // 5. Treasure / Item Dressing (gate full "hoard" on occupied or special spaces, per TSAT2 6d12)
+  const hasHostiles = inhabitants.status === "monsters_active" || inhabitants.status === "monsters_lurking"
   const dressingPool = getToolboxList<string>("itemDressing", "item-dressing.json", {
     root: input.dataRoot,
     validate: isNonEmptyString,
@@ -406,11 +474,12 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
   const wantDressing = input.includeDressing !== false
   let treasure: StockLocationResult["treasure"]
   if (dTreas >= (isSpecial ? 9 : 11)) {
+    const hoardSize = isSpecial || (hasHostiles && dTreas === 12) ? "hoard" : "stash"
     treasure = {
       status: "hoard_hook",
-      suggestedHoardSize: isSpecial ? "hoard" : "stash",
+      suggestedHoardSize: hoardSize,
       ...(wantDressing ? { itemDressing: [uniformPick(dressingPool, rng)] } : {}),
-      note: `Hidden or guarded treasure cache (call generate_hoard size: "${isSpecial ? "hoard" : "stash"}" if recovered).`,
+      note: `${hasHostiles ? "Guarded" : "Hidden or sealed"} treasure cache (call generate_hoard size: "${hoardSize}" if recovered).`,
     }
   } else if (dTreas >= 8) {
     treasure = {

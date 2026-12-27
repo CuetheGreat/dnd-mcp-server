@@ -11,7 +11,7 @@
  */
 
 import { uniformPick, type Rng } from "./dice.js"
-import { partyTierForLevel, type PartyTier } from "./locationStocking.js"
+import { partyTierForLevel, resolveTierFormulas, type PartyTier } from "./locationStocking.js"
 import { getToolboxList } from "./toolboxStore.js"
 
 export const CHALLENGE_ENVIRONMENTS = ["any", "dungeon", "wilderness", "urban"] as const
@@ -94,10 +94,10 @@ export function rollSkillChallenge(
     title: chosen.title,
     environment: chosen.environment,
     tier,
-    situation: chosen.situation,
+    situation: resolveTierFormulas(chosen.situation, tier),
     checks,
-    onSuccess: chosen.onSuccess,
-    onFailure: chosen.onFailure,
+    onSuccess: resolveTierFormulas(chosen.onSuccess, tier),
+    onFailure: resolveTierFormulas(chosen.onFailure, tier),
     ...(chosen.rewardTag ? { rewardTag: chosen.rewardTag } : {}),
     summaryLine: `Skill Challenge (${chosen.title}, Tier ${tier}): ${checkSummary}`,
   }

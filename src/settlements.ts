@@ -13,7 +13,7 @@
  */
 
 import { pickDistinct, rollDie, uniformPick, weightedPick, type Rng } from "./dice.js"
-import { itemValueInGold, listEquipment, listMagicItems, salePrice, validateShopStock } from "./srd.js"
+import { RARITY_VALUE_GP, itemValueInGold, listEquipment, listMagicItems, salePrice, validateShopStock } from "./srd.js"
 import { getToolboxList, loadToolboxDefaults, readLocalToolboxFile } from "./toolboxStore.js"
 
 export const SETTLEMENT_SIZES = [
@@ -200,6 +200,16 @@ export function generateSettlement(
 
 const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0
 
+export const DISTRICT_DEFAULT_DC: Record<string, number> = {
+  slums: 10,
+  docks: 11,
+  tavern: 12,
+  market: 13,
+  general: 13,
+  temple: 16,
+  noble: 17,
+}
+
 /** Rolls an urban district disturbance check (d20 + disorderMod >= districtDc) plus a quick passerby citizen. */
 export function rollDistrictEvent(
   options: { districtType?: string; disturbanceDc?: number; disorderMod?: number; dataRoot?: string } = {},
@@ -217,7 +227,7 @@ export function rollDistrictEvent(
 } {
   const districtType = (options.districtType ?? "general").trim().toLowerCase()
   const disorderMod = options.disorderMod ?? 0
-  const disturbanceDc = options.disturbanceDc ?? 13
+  const disturbanceDc = options.disturbanceDc ?? DISTRICT_DEFAULT_DC[districtType] ?? 13
   const roll = rollDie(20, rng)
   const total = roll + disorderMod
   const disturbanceTriggered = total >= disturbanceDc
@@ -328,6 +338,14 @@ const MERCHANT_FILTERS: Record<MerchantType, RegExp> = {
   stables: /saddle|bit|bridle|feed|cart|wagon|carriage|mule|horse|pony|donkey|mastiff|rope|lantern|barding/i,
 }
 
+const MAGIC_MERCHANT_FILTERS: Partial<Record<MerchantType, RegExp>> = {
+  alchemist: /potion|oil|philter|elixir|dust|salve|sovereign|alchemy|poison|eversmoking|bead of/i,
+  apothecary: /potion|elixir|periapt|keoghtom|salve|ointment|healing|vitality|health/i,
+  scrolls: /scroll|tome|manual|book|wand|rod|staff|spellguard|spell|deck|libram/i,
+  jeweler: /ring|amulet|necklace|brooch|gem|ioun|medallion|periapt|pearl|scarab|talisman|circlet|diadem|stone|cube|figurine/i,
+  black_market: /dagger|cloak|boots|gloves|dust|poison|ring|hat of disguise|goggles|slippers|rope|bag|portable|chime|eyes of|deck/i,
+}
+
 export interface MerchantStockItem {
   itemName: string
   price: number
@@ -363,19 +381,29 @@ export function generateMerchantStock(
   const targetCount = Math.max(3, Math.min(18, Math.round(options.itemCount ?? (settlementSize === "thorp" || settlementSize === "hamlet" ? 6 : 10))))
 
   const filterRe = MERCHANT_FILTERS[merchantType]
-  const allEquip = listEquipment()
-    .map(e => ({ name: e.name, value: itemValueInGold(e.name) }))
-    .filter((e): e is { name: string; value: number } => e.value !== undefined && e.value > 0 && e.value <= spec.maxGp)
+  const rawEquip = listEquipment()
+  const filteredNames = rawEquip.filter(e => filterRe.test(e.name))
+  const priceEquipmentPool = (list: { name: string }[]) =>
+    list
+      .map(e => ({ name: e.name, value: itemValueInGold(e.name) }))
+      .filter((e): e is { name: string; value: number } => e.value !== undefined && e.value > 0 && e.value <= spec.maxGp)
 
-  const matchingEquip = allEquip.filter(e => filterRe.test(e.name))
-  const equipPool = matchingEquip.length >= 3 ? matchingEquip : allEquip
+  // Filter by merchant specialty BEFORE pricing so we only read ~15-30 SRD files instead of ~240+.
+  let equipPool = priceEquipmentPool(filteredNames)
+  if (equipPool.length < 3) {
+    // Only sample a bounded fallback slice if a specialty has too few affordable items in small hamlets.
+    const fallbackNames = pickDistinct(rawEquip, Math.min(rawEquip.length, 40), rng)
+    equipPool = priceEquipmentPool(fallbackNames)
+  }
 
   const toShopPrice = (name: string, catalogGp: number): number => {
     const jitter = 0.92 + rng() * 0.16 // +/-8% local haggle variance
     const raw = catalogGp * baseMult * jitter
     const floor = salePrice(name)
-    const clamped = Math.min(catalogGp * 3, Math.max(floor, raw))
-    return clamped >= 5 ? Math.round(clamped) : Math.max(floor, Number(clamped.toFixed(2)))
+    const ceiling = catalogGp * 3
+    const clamped = Math.min(ceiling, Math.max(floor, raw))
+    const rounded = clamped >= 5 ? Math.round(clamped) : Number(clamped.toFixed(2))
+    return Math.min(ceiling, Math.max(floor, rounded))
   }
 
   // Reserve 1-3 slots for magic items in magic/alchemist/apothecary/scrolls/black_market/jeweler when town supports them.
@@ -394,10 +422,14 @@ export function generateMerchantStock(
 
   if (magicSlots > 0) {
     const allowedRarities = new Set(spec.magicRarity)
-    const magicPool = listMagicItems()
+    // Derive magic item value directly from RARITY_VALUE_GP (O(1), zero disk lookups across 360+ items).
+    const allMagicPool = listMagicItems()
       .filter(m => allowedRarities.has(m.rarity.toLowerCase()))
-      .map(m => ({ name: m.name, rarity: m.rarity, value: itemValueInGold(m.name) }))
+      .map(m => ({ name: m.name, rarity: m.rarity, value: RARITY_VALUE_GP[m.rarity.toLowerCase()] }))
       .filter((m): m is { name: string; rarity: string; value: number } => m.value !== undefined && m.value <= spec.maxGp * 2)
+    const magicRe = MAGIC_MERCHANT_FILTERS[merchantType]
+    const typedMagicPool = magicRe ? allMagicPool.filter(m => magicRe.test(m.name)) : allMagicPool
+    const magicPool = typedMagicPool.length > 0 ? typedMagicPool : allMagicPool
     const magicPicked = pickDistinct(magicPool, magicSlots, rng)
     for (const m of magicPicked) {
       if (!stock.some(s => s.itemName === m.name)) {

@@ -117,9 +117,11 @@ function inferRole(input: MonsterTacticsInput): Exclude<MonsterRole, "auto"> {
   if (input.role && input.role !== "auto") return input.role
   if (isMindlessCreature(input.creatureType, input.intelligence)) return "mindless"
   const t = (input.creatureType ?? "").trim().toLowerCase()
+  if (t === "giant") return "brute"
   if (t === "beast" || t === "monstrosity") return "beast"
   if (input.hasRanged && !input.hasSpecial) return "ranged"
   if (input.hasSpecial && (input.intelligence ?? 10) >= 12) return "caster"
+  if (!input.hasRanged && !input.hasSpecial && input.maxHp >= 45 && (input.intelligence ?? 10) <= 9) return "brute"
   return "skirmisher"
 }
 
@@ -146,15 +148,13 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
     casterFocusCheck = { roll: cRoll, intMod, total: cTotal, dc, spotted: cTotal >= dc }
   }
 
-  const moraleState: MoraleState = mindless
+  const baseMoraleState: MoraleState = mindless
     ? "relentless"
-    : hpPercent <= 20 && menacePoints >= 25
-      ? "breaking"
-      : hpPercent <= 50 && menacePoints >= 30
-        ? "shaken"
-        : menacePoints >= 15
-          ? "steady"
-          : "pressing"
+    : hpPercent <= 50 && menacePoints >= 25
+      ? "shaken"
+      : menacePoints >= 15
+        ? "steady"
+        : "pressing"
 
   const terrainTip = input.nearbyTerrainFeature
     ? `Battlefield feature available: ${input.nearbyTerrainFeature}.`
@@ -227,6 +227,9 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
 
   // Remap high rolls for mindless foes into relentless aggression
   const effectiveTotal = mindless ? ((roll - 1) % 65) + 1 : total
+  // Never report "breaking" when the creature held its nerve and chose an aggressive or steady action.
+  const moraleState: MoraleState =
+    !mindless && effectiveTotal > 84 ? "shaken" : baseMoraleState
 
   let action: string
   let targetPriority: string
@@ -245,6 +248,10 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
       action = "Take superior firing angle or cover and target high-priority caster/backliner"
       targetPriority = casterFocusCheck?.spotted ? "Concentrating spellcaster" : "Unarmored or wounded backline PC"
       guidance = "Stay out of melee reach, use cover, and disrupt party support."
+    } else if (role === "brute") {
+      action = "Bull-rush through the frontline: Shove prone, smash light cover, or grapple the toughest blocker"
+      targetPriority = casterFocusCheck?.spotted ? "Break through toward concentrating spellcaster" : "Strongest frontline PC holding the line"
+      guidance = "Use raw bulk and reach to shatter formation and force melee attention."
     } else {
       action = "Flank, Grapple, Shove prone, or set up Help/Pack advantage before attacking"
       targetPriority = casterFocusCheck?.spotted ? "Concentrating spellcaster" : "Closest frontline PC blocking access"

@@ -1,8 +1,11 @@
+import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
+import { Character } from "./character.js"
+import { save as saveChar } from "./characterStore.js"
 import { computeMenaceStep, estimateCRFromXP, isIntelligentCreature, isMindlessCreature, resolveMonsterTactics } from "./monsterTactics.js"
 import { Encounter } from "./encounter.js"
-import { applyEncounterDamage, startEncounter } from "./encounterService.js"
+import { applyEncounterDamage, encounterAttack, startEncounter } from "./encounterService.js"
 
 const seq = (...xs: number[]) => () => xs.shift() ?? 0
 
@@ -102,5 +105,91 @@ describe("monsterTactics", () => {
     const restored = Encounter.fromJSON(enc.toJSON())
     assert.equal(restored.menacePoints, enc.menacePoints)
     assert.equal(restored.menaceStep, enc.menaceStep)
+  })
+
+  test("never reports 'breaking' moraleState when a wounded enemy holds its nerve and attacks", () => {
+    const steady = resolveMonsterTactics(
+      { combatantName: "Bandit", hp: 2, maxHp: 11, menacePoints: 25, creatureType: "humanoid", intelligence: 10 },
+      seq(0.25), // roll 26 + 25 = 51 -> holds nerve, attacks
+    )
+    assert.equal(steady.moraleState, "shaken")
+    assert.doesNotMatch(steady.action, /flee|surrender/i)
+  })
+
+  test("soloRules damageCapPercent applies after resistance in encounterAttack and only protects party side", () => {
+    const hero = new Character({
+      name: "SoloCapHero",
+      abilityScores: { str: 10, dex: 12, con: 14, int: 10, wis: 10, cha: 10 },
+      maxHP: 20,
+      hp: 20,
+      ac: 5,
+      traits: [{ name: "Fire Ward", resistances: ["fire"] }],
+    })
+    saveChar(hero)
+
+    // Out-of-combat / direct takeDamage: 30 fire -> halved to 15 by resistance -> capped to 10 (50% of 20)
+    hero.takeDamage(30, { damageType: "fire", damageCapPercent: 50 })
+    assert.equal(hero.hp, 10)
+    assert.equal(hero.lastDamageCappedFrom, 15)
+    hero.heal(10)
+    saveChar(hero)
+
+    // In-combat via applyEncounterDamage + Menace drops by 2x when a PC falls
+    const enc = startEncounter(null, [
+      { name: "SoloCapHero", team: "party" },
+      { name: "Goblin Scout", ac: 12, hp: 7, maxHp: 7, initiative: 10, xp: 50, team: "enemies" },
+    ])
+    enc.adjustMenace(40)
+    const hit = applyEncounterDamage(enc, "SoloCapHero", 30, { damageCapPercent: 50 })
+    assert.equal(hit.hp, 10)
+    assert.equal(hit.damageCappedFrom, 30)
+    // Next hit drops SoloCapHero to 0 -> drops Menace by 2x step
+    const beforeMenace = enc.menacePoints
+    applyEncounterDamage(enc, "SoloCapHero", 10, { damageCapPercent: 50 })
+    assert.equal(enc.combatantNamed("SoloCapHero").hp, 0)
+    assert.equal(enc.menacePoints, Math.max(0, beforeMenace - enc.menaceStep * 2))
+
+    // encounterAttack forwards damageCapPercent onto target and reports capped damage in line/playerLine/damageTotal
+    hero.heal(20)
+    saveChar(hero)
+    const enc2 = startEncounter(null, [
+      { name: "SoloCapHero", team: "party" },
+      { name: "Ogre", monster: "Ogre", team: "enemies" },
+    ], { partyMembers: ["SoloCapHero"] })
+    // Even if Ogre hits hard, single hit cannot take more than 50% (10 HP) of SoloCapHero's 20 maxHP
+    const res = encounterAttack(enc2, { attacker: "Ogre", target: "SoloCapHero", action: "Greatclub", damageCapPercent: 50, partyMembers: ["SoloCapHero"] })
+    assert.ok(res.target.hp >= 10)
+    if (res.damageCappedFrom !== undefined) {
+      assert.equal(res.damageTotal, 10)
+      assert.match(res.playerLine, /capped from \d+/)
+      assert.match(res.line, /capped from \d+/)
+    }
+
+    // Saved-sheet villain NOT in partyMembers is treated as enemy: takes uncapped damage and RAISES Menace
+    const villain = new Character({
+      name: "SavedVillainBoss",
+      abilityScores: { str: 14, dex: 12, con: 14, int: 14, wis: 10, cha: 14 },
+      maxHP: 30,
+      hp: 30,
+      ac: 14,
+    })
+    saveChar(villain)
+    const enc3 = startEncounter(null, [
+      { name: "SoloCapHero", team: "party" },
+      { name: "SavedVillainBoss", team: "enemies", xp: 450 },
+    ], { partyMembers: ["SoloCapHero"] })
+    const villainHit = applyEncounterDamage(enc3, "SavedVillainBoss", 25, { damageCapPercent: 50, partyMembers: ["SoloCapHero"] })
+    assert.equal(villainHit.hp, 5, "saved villain must NOT get soloRules party damage cap")
+    assert.equal(villainHit.damageCappedFrom, undefined)
+    assert.ok(enc3.menacePoints > 0, "hurting a saved-sheet villain must raise Menace")
+  })
+
+  test("infers brute role for giants and heavy melee foes with distinct frontline directive", () => {
+    const res = resolveMonsterTactics(
+      { combatantName: "Hill Giant", hp: 105, maxHp: 105, menacePoints: 0, creatureType: "giant", intelligence: 5 },
+      seq(0.05),
+    )
+    assert.equal(res.role, "brute")
+    assert.match(res.action, /Bull-rush|Shove prone/i)
   })
 })

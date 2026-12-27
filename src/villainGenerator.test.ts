@@ -32,7 +32,24 @@ describe("villainGenerator", () => {
     assert.equal(c.npcs[0].nameKnown, false)
     assert.equal(c.locations.length, 1)
     assert.equal(c.quests.length, 1)
+    // Spoiler quarantine: player-visible quest title must never leak the unlearned villain's proper name
+    assert.equal(c.quests[0].name.includes(res.name), false)
     assert.equal(c.quests[0].escalationStages?.length, 4)
     assert.equal(c.secrets.length, 1)
+
+    // Generating a second villain avoids echoing taken names and deduplicates duplicate quest titles cleanly
+    const res2 = generateVillainAndLair(
+      {
+        partyLevel: 8,
+        archetypeHint: "smuggler ledger bribe",
+        takenNames: [res.name, "Milo Corvus"],
+        existingQuestNames: c.quests.map(q => q.name),
+      },
+      () => 0.25,
+    )
+    assert.notEqual(res2.name, res.name)
+    assert.equal(res2.name.toLowerCase().includes("corvus"), false)
+    assert.doesNotThrow(() => c.addArc(res2.arcPreview))
+    assert.equal(c.quests.length, 2)
   })
 })

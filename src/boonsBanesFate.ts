@@ -11,6 +11,7 @@
  */
 
 import { rollDie, uniformPick, type Rng } from "./dice.js"
+import { partyTierForLevel, resolveTierFormulas } from "./locationStocking.js"
 import { getToolboxList, loadToolboxDefaults, readLocalToolboxFile } from "./toolboxStore.js"
 
 export type EffectDuration = "charges" | "short_rest" | "long_rest" | "quest" | "removable"
@@ -42,14 +43,18 @@ function isBoonBaneSpec(item: unknown): item is BoonBaneSpec {
   return typeof e.name === "string" && typeof e.effect === "string" && typeof e.duration === "string"
 }
 
-export function rollBoon(rng: Rng = Math.random, dataRoot?: string): BoonBaneSpec {
+export function rollBoon(rng: Rng = Math.random, dataRoot?: string, partyLevel = 1): BoonBaneSpec {
   const pool = getToolboxList<BoonBaneSpec>("boons", "boons.json", { root: dataRoot, validate: isBoonBaneSpec })
-  return uniformPick(pool, rng)
+  const picked = uniformPick(pool, rng)
+  const tier = partyTierForLevel(partyLevel)
+  return { ...picked, effect: resolveTierFormulas(picked.effect, tier) }
 }
 
-export function rollBane(rng: Rng = Math.random, dataRoot?: string): BoonBaneSpec {
+export function rollBane(rng: Rng = Math.random, dataRoot?: string, partyLevel = 1): BoonBaneSpec {
   const pool = getToolboxList<BoonBaneSpec>("banes", "banes.json", { root: dataRoot, validate: isBoonBaneSpec })
-  return uniformPick(pool, rng)
+  const picked = uniformPick(pool, rng)
+  const tier = partyTierForLevel(partyLevel)
+  return { ...picked, effect: resolveTierFormulas(picked.effect, tier) }
 }
 
 export function createCampaignEffect(
@@ -71,14 +76,29 @@ export function createCampaignEffect(
   }
 }
 
-/** Expires short_rest (and on long rest, both short_rest and long_rest) CampaignEffects. */
+/**
+ * Expires short_rest (and on long rest, both short_rest and long_rest) CampaignEffects.
+ * When `options.targets` is passed, only effects targeting one of those characters (plus "Party"
+ * unless `includeParty === false`) expire — preventing skipped/unrested characters from losing effects.
+ */
 export function expireCampaignEffectsOnRest(
   effects: CampaignEffect[] | undefined,
   rest: "short" | "long",
+  options?: { targets?: string[]; includeParty?: boolean },
 ): { remaining: CampaignEffect[]; expired: CampaignEffect[] } {
   if (!effects?.length) return { remaining: [], expired: [] }
+  const targetSet = options?.targets
+    ? new Set(options.targets.map(t => t.trim().toLowerCase()).filter(Boolean))
+    : null
+  const includeParty = options?.includeParty !== false
+  const matchesTarget = (e: CampaignEffect) => {
+    if (!targetSet) return true
+    const key = e.target.trim().toLowerCase()
+    return (includeParty && key === "party") || targetSet.has(key)
+  }
   const expires = (e: CampaignEffect) =>
-    rest === "long" ? e.duration === "short_rest" || e.duration === "long_rest" : e.duration === "short_rest"
+    (rest === "long" ? e.duration === "short_rest" || e.duration === "long_rest" : e.duration === "short_rest") &&
+    matchesTarget(e)
   return {
     remaining: effects.filter(e => !expires(e)),
     expired: effects.filter(expires),

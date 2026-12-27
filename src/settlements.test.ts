@@ -1,3 +1,4 @@
+import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
 import { generateMerchantStock, generateSettlement, generateTavern, rollDistrictEvent } from "./settlements.js"
@@ -24,6 +25,10 @@ describe("settlements", () => {
     const calm = rollDistrictEvent({ districtType: "noble", disturbanceDc: 17, disorderMod: -5 }, seq(0.5, 0)) // d20 11 - 5 = 6 < 17
     assert.equal(calm.disturbanceTriggered, false)
     assert.equal(calm.disturbance, undefined)
+
+    // Auto-defaults district DC by districtType when disturbanceDc is omitted
+    assert.equal(rollDistrictEvent({ districtType: "slums" }, seq(0.5, 0, 0)).disturbanceDc, 10)
+    assert.equal(rollDistrictEvent({ districtType: "noble" }, seq(0.5, 0)).disturbanceDc, 17)
   })
 
   test("generateTavern blends active campaign hooks with local rumors", () => {
@@ -42,5 +47,13 @@ describe("settlements", () => {
     assert.ok(cityMagic.stock.length >= 3)
     assert.ok(cityMagic.stock.some(i => i.rarity !== undefined))
     assert.doesNotThrow(() => validateShopStock(cityMagic.stock.map(s => ({ itemName: s.itemName, price: s.price }))))
+
+    // Specialty shops filter their magic slots to matching categories (alchemist gets potions/oils, not greatswords)
+    const cityAlchemist = generateMerchantStock({ settlementSize: "large_city", merchantType: "alchemist", quality: "wealthy" }, () => 0.2)
+    const magicItems = cityAlchemist.stock.filter(s => s.rarity !== undefined)
+    assert.ok(magicItems.length >= 1)
+    for (const m of magicItems) {
+      assert.match(m.itemName, /potion|oil|philter|elixir|dust|salve|sovereign|alchemy|poison|eversmoking|bead of/i)
+    }
   })
 })

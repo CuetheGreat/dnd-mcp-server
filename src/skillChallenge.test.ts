@@ -1,3 +1,4 @@
+import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
 import { recordSkillChallengeCheck, rollSkillChallenge, startExtendedSkillChallenge } from "./skillChallenge.js"
@@ -10,6 +11,12 @@ describe("skillChallenge", () => {
     assert.equal(t3.tier, 3)
     assert.equal(t3.checks[0].dc, t1.checks[0].dc + 2)
     assert.ok(["dungeon", "any"].includes(t1.environment))
+    // Embedded tier formulas in prose (DC X + tier, 1d6 per tier, 5 gp x tier) resolve to concrete numbers
+    assert.doesNotMatch(t3.situation, /\+\s*tier|per\s+tier|x\s+tier/i)
+    assert.doesNotMatch(t3.onSuccess, /\+\s*tier|per\s+tier|x\s+tier/i)
+    assert.doesNotMatch(t3.onFailure, /\+\s*tier|per\s+tier|x\s+tier/i)
+    assert.match(t3.onFailure, /3d6/)
+    assert.match(t3.onFailure, /DC 15/)
   })
 
   test("extended group skill challenge tracks successes, failures, repeat warnings, and completion", () => {

@@ -35,6 +35,18 @@ describe("downtime & renown", () => {
     assert.equal(crime.renownDelta, -1)
     assert.ok(crime.netGoldGp < 0)
     assert.ok(crime.complication)
+
+    // Multi-workweek downtime scales renown/lore rewards instead of flat-capping 10 days to 1-day output
+    const shortTemple = resolveDowntimeActivity(
+      { character: "Lassie", activity: "temple_service", days: 3, lifestyle: "modest", checkTotal: 16, faction: "Silver Order" },
+      seq(0.9),
+    )
+    const longTemple = resolveDowntimeActivity(
+      { character: "Lassie", activity: "temple_service", days: 10, lifestyle: "modest", checkTotal: 16, faction: "Silver Order" },
+      seq(0.9),
+    )
+    assert.equal(shortTemple.renownDelta, 2)
+    assert.equal(longTemple.renownDelta, 4)
   })
 
   test("Campaign upserts and serializes faction standings", () => {

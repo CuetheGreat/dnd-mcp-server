@@ -126,22 +126,24 @@ export function seedBattlefieldFeatures(
   for (let i = 0; i < targetCount && pool.length > 0; i++) {
     const specIdx = Math.floor(rng() * pool.length)
     const spec = pool.splice(specIdx, 1)[0]
+    let widthCells = spec.widthCells
+    let heightCells = spec.heightCells
     let placedPos: GridPosition | null = null
 
     for (let attempt = 0; attempt < 40; attempt++) {
       const cell = candidateCells[Math.floor(rng() * candidateCells.length)]
-      if (footprintFits(grid, cell.x, cell.y, spec.widthCells, spec.heightCells, blocked)) {
+      if (footprintFits(grid, cell.x, cell.y, widthCells, heightCells, blocked)) {
         placedPos = cell
         break
       }
     }
-    if (!placedPos && (spec.widthCells > 1 || spec.heightCells > 1)) {
+    if (!placedPos && (widthCells > 1 || heightCells > 1)) {
       for (let attempt = 0; attempt < 25; attempt++) {
         const cell = candidateCells[Math.floor(rng() * candidateCells.length)]
         if (footprintFits(grid, cell.x, cell.y, 1, 1, blocked)) {
           placedPos = cell
-          spec.widthCells = 1
-          spec.heightCells = 1
+          widthCells = 1
+          heightCells = 1
           break
         }
       }
@@ -153,10 +155,12 @@ export function seedBattlefieldFeatures(
       id,
       kind: spec.kind,
       label: spec.label,
+      effect: spec.effect,
+      ...(spec.kind === "trap" ? { hidden: true } : {}),
       x: placedPos.x,
       y: placedPos.y,
-      widthCells: spec.widthCells,
-      heightCells: spec.heightCells,
+      widthCells,
+      heightCells,
       ...(spec.color ? { color: spec.color } : {}),
     }
     objects.push(obj)
@@ -166,14 +170,14 @@ export function seedBattlefieldFeatures(
       kind: spec.kind,
       x: placedPos.x,
       y: placedPos.y,
-      widthCells: spec.widthCells,
-      heightCells: spec.heightCells,
+      widthCells,
+      heightCells,
       effect: spec.effect,
     })
 
     // Reserve feature footprint plus a 1-cell margin so features spread across the map.
-    for (let dy = -1; dy <= spec.heightCells; dy++) {
-      for (let dx = -1; dx <= spec.widthCells; dx++) {
+    for (let dy = -1; dy <= heightCells; dy++) {
+      for (let dx = -1; dx <= widthCells; dx++) {
         blocked.add(`${placedPos.x + dx},${placedPos.y + dy}`)
       }
     }

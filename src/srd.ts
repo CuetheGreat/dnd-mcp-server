@@ -233,7 +233,7 @@ export function resaleValueInGold(itemName: string): number {
 }
 
 /** Top of each rarity's value band in the 2014 DMG's Selling Treasure table; artifacts and "varies" have no price. */
-const RARITY_VALUE_GP: Record<string, number> = { common: 100, uncommon: 500, rare: 5000, "very rare": 50000, legendary: 200000 }
+export const RARITY_VALUE_GP: Record<string, number> = { common: 100, uncommon: 500, rare: 5000, "very rare": 50000, legendary: 200000 }
 
 type LootTableFile = { hoard: { valuables: Record<string, string[]> }; trinkets: string[] }
 let lootTable: LootTableFile | undefined
@@ -347,9 +347,14 @@ export function listMagicItems(): { name: string; rarity: string; homebrew?: tru
   return [...srdMagicItems, ...nameAndRarity(readHomebrew<RarityEntry>("magic-items"))].sort(byName)
 }
 
-/** 237 entries -- same call-time-computed approach as listMagicItems, for loot.ts's mundane-gear roll. */
+/** 237 entries -- same cached-SRD + live-homebrew approach as listMagicItems, for loot.ts and settlements.ts. */
+let srdEquipment: { name: string }[] | undefined
 export function listEquipment(): { name: string; homebrew?: true }[] {
-  return withHomebrew<{ name: string; homebrew?: boolean }>("equipment").map(d => ({ name: d.name, ...homebrewMark(d) })).sort(byName)
+  srdEquipment ??= readCategory<{ name: string }>(srdDir, "equipment").map(d => ({ name: d.name }))
+  return [
+    ...srdEquipment,
+    ...readHomebrew<{ name: string; homebrew?: boolean }>("equipment").map(d => ({ name: d.name, ...homebrewMark(d) })),
+  ].sort(byName)
 }
 
 /** Every cached monster's name and challenge rating (with local overrides applied and homebrew included), for srd_list. */

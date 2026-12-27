@@ -9,6 +9,8 @@ import { save as saveCampaign, deleteNamed as deleteCampaignNamed, existsNamed a
 import { Character } from "./character.js"
 import { save as saveCharacter, deleteCharacter, exists as characterExists } from "./characterStore.js"
 import { buildPartySheetPayload, listCharacterPortraits, loadCharacterPortrait, setCharacterPortrait, toKebabSlug } from "./partySheet.js"
+import { createCampaignEffect } from "./boonsBanesFate.js"
+import { startExtendedSkillChallenge } from "./skillChallenge.js"
 
 const TEST_CAMPAIGN = "The Fen's Test"
 const TEST_CHAR = "Lassie Test"
@@ -376,5 +378,29 @@ describe("partySheet service", () => {
       () => setCharacterPortrait({ characterName: TEST_CHAR, variant: "upper", uploadDataUri: "data:text/html;base64,PGh0bWw+" }),
       /Invalid image data URI/i,
     )
+  })
+
+  test("surfaces Phase 4 Toolbox state (cluePoints, discoveredClues, activeSkillChallenge, activeEffects, factions) cleanly", () => {
+    const camp = new Campaign({ name: TEST_CAMPAIGN, partyMembers: [TEST_CHAR] })
+    camp.awardClue("Wax seal stamped with a split crow", "The Fen's Bargain", 2)
+    camp.activeSkillChallenge = startExtendedSkillChallenge({
+      name: "Cross the Flooded Lock",
+      stakes: "Reach the dry embankment before the sluice opens",
+      baseDc: 13,
+      targetSuccesses: 3,
+      maxFailures: 2,
+    })
+    camp.addEffect(createCampaignEffect("boon", { name: "Silent Tread", duration: "short_rest", effect: "Adv Stealth" }, TEST_CHAR, 0))
+    camp.upsertFaction("River Guild", { delta: 5 })
+    saveCampaign(camp)
+    saveCharacter(new Character({ name: TEST_CHAR, abilityScores: { str: 10, dex: 12, con: 10, int: 10, wis: 10, cha: 10 }, maxHP: 10, ac: 12 }))
+
+    const payload = buildPartySheetPayload()
+    assert.equal(payload.campaign?.cluePoints, 2)
+    assert.equal(payload.campaign?.discoveredClues?.[0].text, "Wax seal stamped with a split crow")
+    assert.equal(payload.campaign?.activeSkillChallenge?.name, "Cross the Flooded Lock")
+    assert.equal(payload.campaign?.activeEffects?.[0].name, "Silent Tread")
+    assert.equal(payload.campaign?.factions?.[0].name, "River Guild")
+    assert.equal(payload.campaign?.factions?.[0].rank, "Known Ally")
   })
 })

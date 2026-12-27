@@ -73,6 +73,10 @@ export interface MapObject {
   id: string
   kind: MapObjectKind
   label?: string
+  /** Optional mechanical/tactical effect summary (cover, hazard DC/damage, terrain rule). */
+  effect?: string
+  /** When true (default for seeded traps), hidden from the player Battle Map until discovered or sprung. */
+  hidden?: boolean
   /** Top-left grid column. */
   x: number
   /** Top-left grid row. */

@@ -1,5 +1,7 @@
+import "./testDataDir.js";
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "url";
 import { Campaign } from "./campaign.js";
 import { askOracle, oracleCandidates, pickPrices, rollOracleEvent, rollStorySpark, rollWhatNoticed, ORACLE_EVENT_PREFIX, type OracleCandidates } from "./oracle.js";
 import { oracleLine } from "./summary.js";
@@ -120,7 +122,7 @@ describe("pickPrices", () => {
 });
 
 test("the spark word file holds 100 unique verbs and nouns with its license", () => {
-  const words = readJson<{ _license: string; verbs: string[]; nouns: string[] }>(new URL("../lore/oracle-words.json", import.meta.url).pathname);
+  const words = readJson<{ _license: string; verbs: string[]; nouns: string[] }>(fileURLToPath(new URL("../lore/oracle-words.json", import.meta.url)));
   assert.equal(new Set(words.verbs).size, 100);
   assert.equal(new Set(words.nouns).size, 100);
   assert.match(words._license, /Creative Commons Attribution 4.0/);

@@ -236,10 +236,28 @@ export function askOracle(
 
 const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0
 
+function dedupeCaseInsensitive(items: string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of items) {
+    const trimmed = item.trim()
+    const key = trimmed.toLowerCase()
+    if (trimmed && !seen.has(key)) {
+      seen.add(key)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
 /** Rolls an open-ended Action Verb + Keyword Story Interaction spark (using local packs when installed). */
 export function rollStorySpark(rng: Rng = Math.random, dataRoot?: string): { verb: string; keyword: string; guidance: string } {
-  const verbs = getToolboxList<string>("verbs", "verbs.json", { mode: "merge", root: dataRoot, validate: isNonEmptyString })
-  const keywords = getToolboxList<string>("keywords", "keywords.json", { mode: "merge", root: dataRoot, validate: isNonEmptyString })
+  const verbs = dedupeCaseInsensitive(
+    getToolboxList<string>("verbs", "verbs.json", { mode: "merge", root: dataRoot, validate: isNonEmptyString }),
+  )
+  const keywords = dedupeCaseInsensitive(
+    getToolboxList<string>("keywords", "keywords.json", { mode: "merge", root: dataRoot, validate: isNonEmptyString }),
+  )
   const base = sparkWords()
   const verb = uniformPick(verbs.length ? verbs : base.verbs, rng)
   const keyword = uniformPick(keywords.length ? keywords : base.nouns, rng)

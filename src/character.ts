@@ -194,7 +194,7 @@ export interface Resource {
   name: string
   current: number
   max: number
-  recharge: "shortRest" | "longRest" | "both"
+  recharge: "shortRest" | "longRest" | "both" | "session"
 }
 
 /**
@@ -713,6 +713,10 @@ export class Character {
   concentration?: string
   /** The last takeDamage call's concentration save, as a readable line; not saved. */
   concentrationCheck?: string
+  /** Set when soloRules.damageCapPercent capped the last takeDamage call (original pre-cap damage); not saved. */
+  lastDamageCappedFrom?: number
+  /** Set when soloRules.damageCapPercent capped the last takeDamage call (final capped damage); not saved. */
+  lastDamageCappedTo?: number
   /** Monotonic counter stamped onto InventoryItem.equippedAt on every equip transition -- not persisted itself, just re-seeded above any equippedAt already present in loaded inventory. */
   private equipCounter: number
 
@@ -1082,9 +1086,24 @@ export class Character {
    * instead (see the comments inside). A `damageType` the character resists (see resistances()) is
    * halved, rounding down, before anything else. Returns the resulting hp.
    */
-  takeDamage(amount: number, options?: { critical?: boolean; damageType?: string }): number {
+  takeDamage(amount: number, options?: { critical?: boolean; damageType?: string; damageCapPercent?: number }): number {
     if (amount < 0) throw new Error(`Damage can't be negative, got ${amount}.`)
+    this.lastDamageCappedFrom = undefined
+    this.lastDamageCappedTo = undefined
     if (options?.damageType && this.resistanceSource(options.damageType)) amount = Math.floor(amount / 2)
+    if (
+      options?.damageCapPercent !== undefined &&
+      options.damageCapPercent > 0 &&
+      options.damageCapPercent < 100 &&
+      amount > 0
+    ) {
+      const cap = Math.max(1, Math.floor((this.maxHP * options.damageCapPercent) / 100))
+      if (amount > cap) {
+        this.lastDamageCappedFrom = amount
+        this.lastDamageCappedTo = cap
+        amount = cap
+      }
+    }
     const spell = this.concentration
     const hp = this.loseHP(amount, options)
     this.concentrationCheck = undefined
@@ -1185,7 +1204,7 @@ export class Character {
    */
   levelUp(
     hitDieSize: number,
-    options?: { roll?: boolean },
+    options?: { roll?: boolean; maxHp?: boolean },
   ): {
     newLevel: number
     hpGained: number
@@ -1199,7 +1218,7 @@ export class Character {
       throw new Error(`${this.name} is already at the level cap (20).`)
     }
     const newLevel = currentLevel + 1
-    const hitDieResult = roll ? rollDie(hitDieSize) : Math.floor(hitDieSize / 2) + 1
+    const hitDieResult = options?.maxHp ? hitDieSize : roll ? rollDie(hitDieSize) : Math.floor(hitDieSize / 2) + 1
     // 5e: a level never grants less than 1 hp, even with a negative Constitution modifier.
     const hpGained = Math.max(1, hitDieResult + this.abilityModifier("con"))
 
@@ -1572,6 +1591,13 @@ export class Character {
   /** Looks up a named resource pool, or undefined if it doesn't exist. */
   getResource(name: string): Resource | undefined {
     return this.resources.find(r => r.name === name)
+  }
+
+  /** Removes a named resource pool if present. Returns true when removed. */
+  removeResource(name: string): boolean {
+    const before = this.resources.length
+    this.resources = this.resources.filter(r => r.name !== name)
+    return this.resources.length < before
   }
 
   /** Grants gold. Throws on a negative amount -- a negative grant is a caller bug, not gameplay state. */

@@ -1,7 +1,9 @@
+import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
-import { generateBattleMap, getMapCell } from "./map/mapGenerator.js"
+import { generateBattleMap, getMapCell, type MapGrid } from "./map/mapGenerator.js"
 import { seedBattlefieldFeatures } from "./terrainFeatures.js"
+import { loadToolboxDefaults } from "./toolboxStore.js"
 
 describe("seedBattlefieldFeatures", () => {
   test("places biome-matched deterministic features on walkable cells away from spawns", () => {
@@ -13,8 +15,10 @@ describe("seedBattlefieldFeatures", () => {
     assert.equal(first.objects.length, 3)
     assert.deepEqual(first.objects, second.objects)
     assert.equal(first.features.length, 3)
-    for (const f of first.features) {
+    for (let i = 0; i < first.features.length; i++) {
+      const f = first.features[i]
       assert.ok(f.effect.length > 10)
+      assert.equal(first.objects[i].effect, f.effect)
       for (let dy = 0; dy < f.heightCells; dy++) {
         for (let dx = 0; dx < f.widthCells; dx++) {
           assert.equal(getMapCell(gen.grid, f.x + dx, f.y + dy), 1)
@@ -27,6 +31,27 @@ describe("seedBattlefieldFeatures", () => {
         assert.equal(overlapsHalo, false)
       }
     }
+  })
+
+  test("falling back to 1x1 on tight maps never mutates cached toolbox defaults", () => {
+    const before = loadToolboxDefaults().terrainFeatures.cavern.map(f => ({ label: f.label, w: f.widthCells, h: f.heightCells }))
+    // Tiny 5x5 grid with only 1x1 isolated open pockets so any 2x2 / 3x1 feature must shrink to 1x1
+    const tightGrid: MapGrid = {
+      w: 5,
+      h: 5,
+      cells: new Uint8Array([
+        0, 0, 0, 0, 0,
+        0, 1, 0, 1, 0,
+        0, 0, 0, 0, 0,
+        0, 1, 0, 1, 0,
+        0, 0, 0, 0, 0,
+      ]),
+    }
+    const seeded = seedBattlefieldFeatures(tightGrid, [], "cavern", 4, "tight-1")
+    assert.ok(seeded.objects.length >= 1)
+    assert.ok(seeded.objects.every(o => o.widthCells === 1 && o.heightCells === 1))
+    const after = loadToolboxDefaults().terrainFeatures.cavern.map(f => ({ label: f.label, w: f.widthCells, h: f.heightCells }))
+    assert.deepEqual(after, before)
   })
 
   test("returns empty arrays when count is 0 and adapts to forest/cavern/crypt themes", () => {

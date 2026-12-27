@@ -1,5 +1,9 @@
+import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
+import fs from "fs"
+import os from "os"
+import path from "path"
 import { Campaign } from "./campaign.js"
 import { createCampaignEffect, expireCampaignEffectsOnRest, rollBane, rollBoon, rollDailyFate } from "./boonsBanesFate.js"
 
@@ -55,5 +59,37 @@ describe("boonsBanesFate & investigation", () => {
     const restored = Campaign.fromJSON(c.toJSON())
     assert.equal(restored.cluePoints, 1)
     assert.equal(restored.discoveredClues[0].quest, "Missing Barge")
+  })
+
+  test("expireCampaignEffectsOnRest respects target scoping so unrested characters keep their effects", () => {
+    const c = new Campaign({ name: "Scoped Rest Test" })
+    c.addEffect(createCampaignEffect("boon", { name: "Silent Tread", duration: "short_rest", effect: "Adv Stealth" }, "Lassie", 0))
+    c.addEffect(createCampaignEffect("boon", { name: "Clear Mind", duration: "long_rest", effect: "Adv Fear" }, "Kai", 1))
+    c.addEffect(createCampaignEffect("bane", { name: "Heavy Fatigue", duration: "long_rest", effect: "Disadv camp" }, "Party", 2))
+
+    // Only Milo rests on a single-character long rest in a multi-PC party (includeParty: false)
+    const miloExpired = c.expireEffectsOnRest("long", { targets: ["Milo"], includeParty: false })
+    assert.equal(miloExpired.length, 0)
+    assert.equal(c.activeEffects.length, 3)
+
+    // Party long rest where Lassie rests but Kai is skipped at 0 HP
+    const partyExpired = c.expireEffectsOnRest("long", { targets: ["Lassie"], includeParty: true })
+    assert.deepEqual(partyExpired.map(e => e.name).sort(), ["Heavy Fatigue", "Silent Tread"])
+    assert.deepEqual(c.activeEffects.map(e => e.name), ["Clear Mind"])
+  })
+
+  test("rollBane resolves embedded '+ tier' DCs using partyLevel", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-bane-tier-"))
+    try {
+      fs.mkdirSync(path.join(tmp, "toolbox"), { recursive: true })
+      fs.writeFileSync(
+        path.join(tmp, "toolbox", "banes.json"),
+        JSON.stringify([{ name: "Dark Foreboding", duration: "quest", effect: "Make a DC 15 + tier Wisdom save." }]),
+      )
+      const t2 = rollBane(() => 0, tmp, 7) // level 7 -> Tier 2 -> DC 17
+      assert.equal(t2.effect, "Make a DC 17 Wisdom save.")
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

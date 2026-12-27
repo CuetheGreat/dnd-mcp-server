@@ -1269,13 +1269,21 @@
 
   function renderToolboxStrip(camp) {
     const pills = []
-    if (camp.cluePoints && camp.cluePoints > 0) {
+    const cp = camp.cluePoints || 0
+    const clueCount = camp.discoveredClues ? camp.discoveredClues.length : 0
+    if (cp > 0 || clueCount > 0) {
+      const recentClues = clueCount
+        ? "\nRecent clues: " + camp.discoveredClues.slice(-4).map(c => `• ${c.text}`).join(" ")
+        : ""
       const tip = regTip({
-        title: `Clue Points (${camp.cluePoints} CP)`,
+        title: cp > 0 ? `Clue Points (${cp} CP)` : `Recorded Clues (${clueCount})`,
         subtitle: "Investigation Momentum",
-        body: "1 CP: Heroic Inspiration breakthrough · 2 CP: Confirmed Story Point lead · 3 CP: Deduce enemy or villain tell.",
+        body: "1 CP: Heroic Inspiration breakthrough · 2 CP: Confirmed Story Point lead · 3 CP: Deduce enemy or villain tell." + recentClues,
       })
-      pills.push(`<span class="badge primary has-tip" ${tip}>🔍 ${esc(camp.cluePoints)} Clue Pt${camp.cluePoints > 1 ? "s" : ""}</span>`)
+      const label = cp > 0
+        ? `🔍 ${esc(cp)} Clue Pt${cp > 1 ? "s" : ""}`
+        : `🔍 ${esc(clueCount)} Clue${clueCount > 1 ? "s" : ""} (0 CP)`
+      pills.push(`<span class="badge ${cp > 0 ? "primary " : ""}has-tip" ${tip}>${label}</span>`)
     }
     if (camp.activeSkillChallenge && camp.activeSkillChallenge.status === "active") {
       const sc = camp.activeSkillChallenge
@@ -1295,11 +1303,10 @@
           eff.chargesLeft ? `${eff.chargesLeft} charge${eff.chargesLeft > 1 ? "s" : ""} left` : eff.duration.replace("_", " "),
         ]
         const tip = regTip({ title: eff.name, subtitle: meta.join(" · "), body: eff.effect })
-        const style = isBoon
-          ? "border-color:rgba(120,200,140,0.45);color:#b9f0c8;"
-          : "border-color:rgba(220,100,100,0.5);color:#f5b4b4;"
+        const cls = isBoon ? "badge good has-tip" : "badge danger has-tip"
+        const targetTag = eff.target && eff.target.toLowerCase() !== "party" ? ` · ${eff.target}` : ""
         const chargeTag = eff.chargesLeft ? ` (${eff.chargesLeft})` : ""
-        pills.push(`<span class="badge has-tip" style="${style}" ${tip}>${isBoon ? "✦" : "☠"} ${esc(eff.name)}${chargeTag}</span>`)
+        pills.push(`<span class="${cls}" ${tip}>${isBoon ? "✦" : "☠"} ${esc(eff.name)}${esc(targetTag)}${chargeTag}</span>`)
       }
     }
     if (camp.factions && camp.factions.length) {
@@ -1853,7 +1860,7 @@
                 const pips = r.max <= 10
                   ? `<span class="slot-diamonds">${"◆".repeat(Math.max(0, r.current))}${"◇".repeat(Math.max(0, r.max - r.current))}</span>`
                   : `<span class="font-mono" style="color:var(--primary);font-weight:700;">${r.current}/${r.max}</span>`
-                const rech = r.recharge === "shortRest" ? "Recharges on Short Rest" : r.recharge === "longRest" ? "Recharges on Long Rest" : "Recharges on Short or Long Rest"
+                const rech = r.recharge === "shortRest" ? "Recharges on Short Rest" : r.recharge === "longRest" ? "Recharges on Long Rest" : r.recharge === "session" ? "Recharges per Session" : "Recharges on Short or Long Rest"
                 const rTip = regTip({ title: r.name, subtitle: `${r.current} / ${r.max} remaining`, body: rech })
                 return `<div class="dnd-inset slot-chip has-tip" ${rTip}><span style="color:var(--muted-foreground);">${esc(r.name)}</span>${pips}</div>`
               }).join("")}

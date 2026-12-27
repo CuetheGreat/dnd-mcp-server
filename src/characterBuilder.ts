@@ -968,6 +968,7 @@ export function resolveLevelUp(
   options: {
     hitDieSize?: number
     roll?: boolean
+    maxHp?: boolean
     subclass?: string
     featChoice?: string
     abilityScoreIncrease?: Partial<Record<Ability, number>>
@@ -980,13 +981,14 @@ export function resolveLevelUp(
     if (unusable.length) {
       throw new Error(`"${character.name}" has no characterClass set, so ${unusable.join(", ")} can't be applied -- level up without them.`)
     }
-    const summary = character.levelUp(hitDie, { roll: options.roll })
+    const summary = character.levelUp(hitDie, { roll: options.roll, maxHp: options.maxHp })
     return { ...summary, newLevelFeatures: [], classFeatureProgressions: {} }
   }
 
   const classData = findClass2024(character.characterClass) as Open5eClass
   const summary = character.levelUp(hitDie, {
     roll: options.roll,
+    maxHp: options.maxHp,
   })
   const conModBefore = character.abilityModifier("con")
   const scoresBefore = character.effectiveAbilityScores()

@@ -196,7 +196,11 @@ export function resolveCombatant(c: CombatantInput): Combatant {
 }
 
 /** Builds a new Encounter from raw inputs. Refuses to replace one that's still running -- that would silently drop its XP and campaign log entry. */
-export function startEncounter(current: Encounter | null, inputs: CombatantInput[]): Encounter {
+export function startEncounter(
+  current: Encounter | null,
+  inputs: CombatantInput[],
+  options?: { partyMembers?: string[] },
+): Encounter {
   if (current) {
     throw new Error("An encounter is already active. Call end_encounter (awards XP) or discard_encounter first.")
   }
@@ -208,7 +212,8 @@ export function startEncounter(current: Encounter | null, inputs: CombatantInput
     seen.add(slugify(c.name))
   }
   const encounter = new Encounter(combatants)
-  const isEnemy = encounter.enemyFilter()
+  const isParty = partyCombatantFilter(encounter, options?.partyMembers)
+  const isEnemy = encounter.enemyFilter(isParty)
   const totalEnemyCR = encounter.combatants
     .filter(isEnemy)
     .reduce((sum, c) => {
@@ -393,51 +398,46 @@ export function applyEncounterDamage(
   encounter: Encounter,
   name: string,
   amount: number,
-  options?: { critical?: boolean; damageType?: string; damageCapPercent?: number },
-): Combatant & { concentrationCheck?: string; damageCappedFrom?: number } {
+  options?: { critical?: boolean; damageType?: string; damageCapPercent?: number; partyMembers?: string[] },
+): Combatant & { concentrationCheck?: string; damageCappedFrom?: number; damageCappedTo?: number } {
   const target = encounter.combatantNamed(name)
   const prevHp = target.hp
-  const isEnemy = encounter.enemyFilter()(target)
+  const isParty = partyCombatantFilter(encounter, options?.partyMembers)
+  const isEnemy = encounter.enemyFilter(isParty)(target)
+  const updateMenaceForHpLoss = (afterHp: number) => {
+    if (prevHp <= 0 || afterHp >= prevHp) return
+    const swing = afterHp <= 0 ? encounter.menaceStep * 2 : encounter.menaceStep
+    encounter.adjustMenace(isEnemy ? swing : -swing)
+  }
   if (!target.isPersistedCharacter) {
     const own = options?.damageType ? defenseAgainst(target, options.damageType) : NO_DEFENSE
     if (options?.damageType && amount > 0) recordObservedDefense(target, options.damageType, own)
     const scaled = own.immune ? 0 : rollDamage(String(amount), false, own.vulnerable, own.resistant).total
     const updated = encounter.applyDamage(name, scaled)
-    if (isEnemy && scaled > 0 && prevHp > 0) {
-      encounter.adjustMenace(updated.hp <= 0 ? encounter.menaceStep * 2 : encounter.menaceStep)
-    }
+    updateMenaceForHpLoss(updated.hp)
     return updated
   }
   const character = loadOrThrow(name)
   const prevConc = character.concentration
-  let effectiveAmount = amount
-  let damageCappedFrom: number | undefined
-  if (
-    options?.damageCapPercent !== undefined &&
-    options.damageCapPercent > 0 &&
-    options.damageCapPercent < 100 &&
-    amount > 0
-  ) {
-    const cap = Math.max(1, Math.floor((character.maxHP * options.damageCapPercent) / 100))
-    if (amount > cap) {
-      damageCappedFrom = amount
-      effectiveAmount = cap
-    }
-  }
-  character.takeDamage(effectiveAmount, options)
+  character.takeDamage(amount, {
+    critical: options?.critical,
+    damageType: options?.damageType,
+    ...(!isEnemy && options?.damageCapPercent !== undefined ? { damageCapPercent: options.damageCapPercent } : {}),
+  })
+  const damageCappedFrom = character.lastDamageCappedFrom
+  const damageCappedTo = character.lastDamageCappedTo
   save(character)
   syncEncounterCombatant(encounter, character)
   if (prevConc && !character.concentration) {
     clearSustainedSpellEffect(character.name, prevConc, { encounter })
   }
   const combatant = encounter.combatantNamed(name)
-  if (!isEnemy && combatant.hp < prevHp) {
-    encounter.adjustMenace(-encounter.menaceStep)
-  }
+  updateMenaceForHpLoss(combatant.hp)
   return {
     ...combatant,
     ...(character.concentrationCheck ? { concentrationCheck: character.concentrationCheck } : {}),
     ...(damageCappedFrom !== undefined ? { damageCappedFrom } : {}),
+    ...(damageCappedTo !== undefined ? { damageCappedTo } : {}),
   }
 }
 
@@ -550,6 +550,10 @@ export interface EncounterAttackInput {
   withinFiveFeet?: boolean
   /** The target's cover: +2 (half) or +5 (three-quarters) to its AC and Dex saves. Total cover can't be targeted at all. */
   cover?: "half" | "three-quarters"
+  /** Optional opt-in soloRules single-hit damage cap (% of maxHP) applied to party members. */
+  damageCapPercent?: number
+  /** Optional campaign partyMembers roster so saved-sheet villains aren't misclassified as party. */
+  partyMembers?: string[]
 }
 
 const COVER_BONUS = { half: 2, "three-quarters": 5 } as const
@@ -1055,7 +1059,16 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
     }
   }
 
-  const updated: Combatant & { concentrationCheck?: string } = damageTotal > 0 ? applyEncounterDamage(encounter, target.name, damageTotal, { critical: attack?.damage?.critical }) : target
+  const updated: Combatant & { concentrationCheck?: string; damageCappedFrom?: number; damageCappedTo?: number } =
+    damageTotal > 0
+      ? applyEncounterDamage(encounter, target.name, damageTotal, {
+          critical: attack?.damage?.critical,
+          ...(input.damageCapPercent !== undefined ? { damageCapPercent: input.damageCapPercent } : {}),
+          ...(input.partyMembers ? { partyMembers: input.partyMembers } : {}),
+        })
+      : target
+  const appliedDamage = updated.damageCappedTo ?? damageTotal
+  const capSuffix = updated.damageCappedFrom !== undefined ? ` (capped from ${updated.damageCappedFrom})` : ""
 
   // Record tabletop-faithful observable combat intel (witnessed actions, deduced AC range, triggered resistances)
   let intelChanged = false
@@ -1089,17 +1102,17 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
   if (!input.spellAction) {
     const summary = attack
       ? attack.hit
-        ? `hit ${target.name} for ${damageTotal} (${updated.hp}/${updated.maxHp})`
+        ? `hit ${target.name} for ${appliedDamage}${capSuffix} (${updated.hp}/${updated.maxHp})`
         : `missed ${target.name}`
       : save
-        ? `${target.name} ${save.success ? "saved" : "failed"} vs ${input.action ?? "attack"}${damageTotal > 0 ? ` (${damageTotal} dmg → ${updated.hp}/${updated.maxHp})` : ""}`
+        ? `${target.name} ${save.success ? "saved" : "failed"} vs ${input.action ?? "attack"}${appliedDamage > 0 ? ` (${appliedDamage}${capSuffix} dmg → ${updated.hp}/${updated.maxHp})` : ""}`
         : `attacked ${target.name}`
     encounter.recordEvent({ actor: attacker.name, target: target.name, kind: "attack", summary })
   }
   const conditional = [...conditionalDefenses]
 
   // Build spoiler-free player-facing roll line (keeps party rolls & HP exact; masks enemy AC, exact HP, attack/save modifiers, and hidden monster traits)
-  const isParty = partyCombatantFilter(encounter)
+  const isParty = partyCombatantFilter(encounter, input.partyMembers)
   const attackerIsParty = isParty(attacker)
   const targetIsParty = isParty(target)
   const playerTargetStatus = targetIsParty
@@ -1113,9 +1126,9 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
         playerLine = `${attacker.name} attacks ${target.name}: ${d20Text(attack.roll)}${acPart} → miss`
       } else {
         const hitLabel = attack.roll.isCriticalHit || attack.damage?.critical ? "critical hit" : "hit"
-        const dmgPart = attack.damage && damageTotal === attack.damage.total
+        const dmgPart = attack.damage && appliedDamage === attack.damage.total && !capSuffix
           ? `, ${damageText(attack.damage)} damage`
-          : `, ${damageTotal} damage`
+          : `, ${appliedDamage} damage${capSuffix}`
         playerLine = `${attacker.name} attacks ${target.name}: ${d20Text(attack.roll)}${acPart} → ${hitLabel}${dmgPart} → ${playerTargetStatus}`
       }
     } else {
@@ -1123,13 +1136,13 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
         playerLine = `${attacker.name} attacks ${target.name} → miss`
       } else {
         const hitLabel = attack.roll.isCriticalHit || attack.damage?.critical ? "critical hit" : "hit"
-        playerLine = `${attacker.name} attacks ${target.name} → ${hitLabel}, ${damageTotal} damage → ${playerTargetStatus}`
+        playerLine = `${attacker.name} attacks ${target.name} → ${hitLabel}, ${appliedDamage} damage${capSuffix} → ${playerTargetStatus}`
       }
     }
   } else if (save) {
     const abil = save.ability.toUpperCase()
     const actName = input.spellAction?.name ?? input.action ?? "attack"
-    const dmgSuffix = damageTotal > 0 ? `, takes ${damageTotal}${save.success && save.onSave === "half" ? " (half)" : ""} → ${playerTargetStatus}` : ""
+    const dmgSuffix = appliedDamage > 0 ? `, takes ${appliedDamage}${save.success && save.onSave === "half" ? " (half)" : ""}${capSuffix} → ${playerTargetStatus}` : ""
     if (targetIsParty) {
       const dcPart = attackerIsParty ? ` vs DC ${save.dc}` : ""
       playerLine = `${target.name} ${abil} save vs ${attacker.name}'s ${actName}: ${d20Text(save.roll)}${dcPart} → ${save.success ? "success" : "failure"}${dmgSuffix}`
@@ -1143,7 +1156,7 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
   const tacticalSuffix = tacticalTags.length ? ` [${tacticalTags.join(" · ")}]` : ""
 
   return {
-    line: `${line}${tacticalSuffix} → ${hpText(updated.name, updated.hp, updated.maxHp)}` + concentrationText(updated) + conditional.map(c => ` (not applied, DM's call: ${target.name} has "${c}")`).join(""),
+    line: `${line}${capSuffix}${tacticalSuffix} → ${hpText(updated.name, updated.hp, updated.maxHp)}` + concentrationText(updated) + conditional.map(c => ` (not applied, DM's call: ${target.name} has "${c}")`).join(""),
     playerLine: `${playerLine}${tacticalSuffix}`,
     ...(conditional.length ? { conditionalDefenses: conditional } : {}),
     ...(attack ? { attack } : {}),
@@ -1152,7 +1165,8 @@ export function encounterAttack(encounter: Encounter, input: EncounterAttackInpu
     ...(skippedExtras ? { skippedExtras } : {}),
     ...(mastery ? { mastery } : {}),
     ...(tactical ? { tactical } : {}),
-    damageTotal,
+    damageTotal: appliedDamage,
+    ...(updated.damageCappedFrom !== undefined ? { damageCappedFrom: updated.damageCappedFrom } : {}),
     target: updated,
     combatOver: encounter.isCombatOver(),
     version: encounter.version,
@@ -1318,6 +1332,10 @@ export interface CastSpellInput {
   dmOverride?: string
   /** Spend the spell's free-cast resource (a species or feat grant) instead of a slot; cast at the spell's own level. */
   freeCast?: boolean
+  /** Optional opt-in soloRules single-hit damage cap (% of maxHP) applied to party members. */
+  damageCapPercent?: number
+  /** Optional campaign partyMembers roster so saved-sheet villains aren't misclassified as party. */
+  partyMembers?: string[]
 }
 
 /**
@@ -1520,18 +1538,25 @@ export function castSpell(
           target,
           spellAction: spell.action,
           ...(aoeCoverByTarget.has(target) ? { cover: aoeCoverByTarget.get(target) } : {}),
+          ...(input.damageCapPercent !== undefined ? { damageCapPercent: input.damageCapPercent } : {}),
+          ...(input.partyMembers ? { partyMembers: input.partyMembers } : {}),
         })
         lines.push(res.line)
         playerLines.push(res.playerLine)
       } else if (spell.action.damage.length) {
         const [dice, ...type] = spell.action.damage[0].split(" ")
         const rolled = rollDamage(dice)
-        const after = applyEncounterDamage(encounter!, target, rolled.total, { damageType: type.join(" ") })
-        lines.push(`${target} takes ${damageText(rolled)} ${type.join(" ")} → ${hpText(after.name, after.hp, after.maxHp)}${concentrationText(after)}`)
+        const after = applyEncounterDamage(encounter!, target, rolled.total, {
+          damageType: type.join(" "),
+          ...(input.damageCapPercent !== undefined ? { damageCapPercent: input.damageCapPercent } : {}),
+          ...(input.partyMembers ? { partyMembers: input.partyMembers } : {}),
+        })
+        const capNote = after.damageCappedFrom !== undefined ? ` (capped to ${after.damageCappedTo} from ${after.damageCappedFrom})` : ""
+        lines.push(`${target} takes ${damageText(rolled)} ${type.join(" ")}${capNote} → ${hpText(after.name, after.hp, after.maxHp)}${concentrationText(after)}`)
         const targetIsParty = isParty(after)
         playerLines.push(
           targetIsParty
-            ? `${target} takes ${damageText(rolled)} ${type.join(" ")} → ${hpText(after.name, after.hp, after.maxHp)}${concentrationText(after)}`
+            ? `${target} takes ${damageText(rolled)} ${type.join(" ")}${capNote} → ${hpText(after.name, after.hp, after.maxHp)}${concentrationText(after)}`
             : `${target} takes ${damageText(rolled)} ${type.join(" ")} → ${after.name} (${combatantWoundState(after)})`,
         )
       }
@@ -2003,7 +2028,7 @@ export function applyDamage(
   encounter: Encounter | null,
   name: string,
   amount: number,
-  options: { critical?: boolean; damageType?: string; damageCapPercent?: number } = {},
+  options: { critical?: boolean; damageType?: string; damageCapPercent?: number; partyMembers?: string[] } = {},
 ): RoutedResult {
   if (inFight(encounter, name)) {
     const targetBefore = encounter.combatantNamed(name)
@@ -2012,15 +2037,16 @@ export function applyDamage(
     const conditional = own.conditional
     const updated = applyEncounterDamage(encounter, name, amount, options)
     const note = conditional ? ` (not applied, DM's call: ${updated.name} has "${conditional}")` : ""
-    const isParty = partyCombatantFilter(encounter)
+    const capNote = updated.damageCappedFrom !== undefined ? ` (capped from ${updated.damageCappedFrom})` : ""
+    const isParty = partyCombatantFilter(encounter, options.partyMembers)
     const dealt = Math.max(0, beforeHp - updated.hp)
     const dmgTypeTag = options.damageType ? ` ${options.damageType}` : ""
     const scalingTag = own.immune ? " (immune)" : own.resistant ? " (resisted)" : own.vulnerable ? " (vulnerable)" : ""
     const playerLine = isParty(updated)
-      ? hpText(updated.name, updated.hp, updated.maxHp) + concentrationText(updated)
+      ? hpText(updated.name, updated.hp, updated.maxHp) + capNote + concentrationText(updated)
       : `${updated.name} takes ${dealt}${dmgTypeTag} damage${scalingTag} → ${updated.name} (${combatantWoundState(updated)})`
     return {
-      line: hpText(updated.name, updated.hp, updated.maxHp) + note + concentrationText(updated),
+      line: hpText(updated.name, updated.hp, updated.maxHp) + capNote + note + concentrationText(updated),
       playerLine,
       data: { ...(conditional ? { conditionalDefense: conditional } : {}), ...updated, combatOver: encounter.isCombatOver(), version: encounter.version },
     }
@@ -2029,16 +2055,22 @@ export function applyDamage(
   const prevConc = character.concentration
   const resistedBy = options.damageType ? character.resistanceSource(options.damageType) : undefined
   const newHP = character.takeDamage(amount, options)
+  const damageCappedFrom = character.lastDamageCappedFrom
   save(character)
   syncEncounterCombatant(encounter, character)
   if (prevConc && !character.concentration) {
     clearSustainedSpellEffect(character.name, prevConc, { encounter })
   }
   return {
-    line: hpText(character.name, newHP, character.maxHP) + (resistedBy ? ` (${options.damageType} resisted: ${resistedBy})` : "") + concentrationText(character),
+    line:
+      hpText(character.name, newHP, character.maxHP) +
+      (resistedBy ? ` (${options.damageType} resisted: ${resistedBy})` : "") +
+      (damageCappedFrom !== undefined ? ` (capped from ${damageCappedFrom})` : "") +
+      concentrationText(character),
     data: {
       name: character.name,
       ...(resistedBy ? { resistedBy } : {}),
+      ...(damageCappedFrom !== undefined ? { damageCappedFrom } : {}),
       hp: newHP,
       maxHP: character.maxHP,
       tempHP: character.tempHP,
@@ -2261,11 +2293,6 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
     }
   }
 
-  if (state.fog.enabled) {
-    const radiusFt = options.revealPartyRadiusFt ?? 30
-    revealFogAroundParty(encounter, radiusFt)
-  }
-
   const featureCount = options.terrainFeatures ?? 0
   const occupied = encounter.combatants.map(c => c.position).filter((p): p is { x: number; y: number } => Boolean(p))
   const seeded = featureCount > 0
@@ -2273,6 +2300,12 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
     : { objects: [], features: [] }
   for (const obj of seeded.objects) {
     encounter.upsertMapObject(obj)
+  }
+
+  // Reveal initial LOS fog AFTER terrain features are inserted so blocking walls/doors clip vision immediately.
+  if (state.fog.enabled) {
+    const radiusFt = options.revealPartyRadiusFt ?? 30
+    revealFogAroundParty(encounter, radiusFt)
   }
 
   const line =
@@ -2533,6 +2566,8 @@ export interface MapObjectInput {
   remove?: boolean
   kind?: MapObjectKind
   label?: string
+  effect?: string
+  hidden?: boolean
   x?: number
   y?: number
   widthCells?: number
@@ -2550,23 +2585,34 @@ export function updateEncounterMapObject(encounter: Encounter, input: MapObjectI
     if (!removed) throw new Error(`Map object "${input.id}" not found.`)
     return { line: `Removed map object ${input.id}.`, removed: input.id, objects: map.objects, version: encounter.version }
   }
-  if (!input.kind || input.x === undefined || input.y === undefined) {
-    throw new Error("Placing a map object requires `kind`, `x`, and `y`.")
+  const existing = input.id?.trim() ? map.objects.find(o => o.id === input.id!.trim()) : undefined
+  const kind = input.kind ?? existing?.kind
+  const rawX = input.x ?? existing?.x
+  const rawY = input.y ?? existing?.y
+  if (!kind || rawX === undefined || rawY === undefined) {
+    throw new Error("Placing a map object requires `kind`, `x`, and `y` (or an existing `id` to update).")
   }
-  const ox = Math.max(0, Math.min(map.config.widthCells - 1, Math.round(input.x)))
-  const oy = Math.max(0, Math.min(map.config.heightCells - 1, Math.round(input.y)))
+  const ox = Math.max(0, Math.min(map.config.widthCells - 1, Math.round(rawX)))
+  const oy = Math.max(0, Math.min(map.config.heightCells - 1, Math.round(rawY)))
+  const hidden = input.hidden !== undefined ? input.hidden : existing?.hidden
+  const label = input.label !== undefined ? input.label : existing?.label
+  const effect = input.effect !== undefined ? input.effect : existing?.effect
+  const color = input.color !== undefined ? input.color : existing?.color
   const obj: MapObject = {
-    id: input.id?.trim() || shortId("obj"),
-    kind: input.kind,
-    ...(input.label ? { label: input.label } : {}),
+    id: existing?.id ?? input.id?.trim() ?? shortId("obj"),
+    kind,
+    ...(label ? { label } : {}),
+    ...(effect ? { effect } : {}),
+    ...(hidden !== undefined ? { hidden } : {}),
     x: ox,
     y: oy,
-    widthCells: Math.max(1, Math.min(map.config.widthCells - ox, Math.round(input.widthCells ?? 1))),
-    heightCells: Math.max(1, Math.min(map.config.heightCells - oy, Math.round(input.heightCells ?? 1))),
-    ...(input.color ? { color: input.color } : {}),
+    widthCells: Math.max(1, Math.min(map.config.widthCells - ox, Math.round(input.widthCells ?? existing?.widthCells ?? 1))),
+    heightCells: Math.max(1, Math.min(map.config.heightCells - oy, Math.round(input.heightCells ?? existing?.heightCells ?? 1))),
+    ...(color ? { color } : {}),
   }
   encounter.upsertMapObject(obj)
-  const line = `Placed ${obj.label ? `${obj.label} (${obj.kind})` : obj.kind} at (${obj.x}, ${obj.y}) [${obj.widthCells}×${obj.heightCells}]`
+  const verb = existing ? (input.hidden === false && existing.hidden ? "Revealed" : "Updated") : "Placed"
+  const line = `${verb} ${obj.label ? `${obj.label} (${obj.kind})` : obj.kind} at (${obj.x}, ${obj.y}) [${obj.widthCells}×${obj.heightCells}]`
   return { line, object: obj, objects: map.objects, version: encounter.version }
 }
 
@@ -2898,7 +2944,7 @@ export interface PlayerCombatantIntel {
 /** Build the full UI payload for the MCP App (immersive tabletop enemy masking, observable gear & discovered intel, deterministic SVG, AoE hit lists, and fog-filtered trails & recent combat events). */
 export function buildBattleMapAppPayload(
   encounter: Encounter,
-  options: { recap?: Omit<EndedEncounterRecap, "snapshot"> } = {},
+  options: { recap?: Omit<EndedEncounterRecap, "snapshot">; partyMembers?: string[] } = {},
 ) {
   const map = encounter.battleMap
   const mapSvg = map ? renderBattleMapSvg(map.config) : null
@@ -2908,7 +2954,7 @@ export function buildBattleMapAppPayload(
       aoeHits[aoe.id] = combatantsInAoe(encounter.combatants, aoe, map.config.gridScale).map(c => c.name)
     }
   }
-  const isParty = partyCombatantFilter(encounter)
+  const isParty = partyCombatantFilter(encounter, options.partyMembers)
   const fogActive = Boolean(map?.fog.enabled)
   const computedFog = fogActive && map ? computePartyFogVisibility(encounter) : null
   const isCellRevealed = (x: number, y: number): boolean => {
@@ -3062,6 +3108,16 @@ export function buildBattleMapAppPayload(
   }
 
   const baseView = encounterView(encounter)
+  const { menacePoints: _mp, menaceStep: _ms, battleMap: rawBattleMap, ...safeBaseView } = baseView
+  // Scrub hidden map objects (e.g. undiscovered traps) server-side so they never reach the player UI payload.
+  const safeBattleMap = rawBattleMap
+    ? {
+        ...rawBattleMap,
+        objects: rawBattleMap.objects
+          .filter(o => !o.hidden)
+          .map(o => (o.kind === "trap" && o.hidden !== false ? { ...o, effect: undefined } : o)),
+      }
+    : undefined
   const sanitizedCurrent = playerByName.get(baseView.currentTurn.name) ?? playerCombatants[encounter.turnIndex]
   const sanitizedUpcoming = baseView.upcoming.map(u => ({
     ...u,
@@ -3080,7 +3136,8 @@ export function buildBattleMapAppPayload(
 
   return {
     encounter: {
-      ...baseView,
+      ...safeBaseView,
+      ...(safeBattleMap ? { battleMap: safeBattleMap } : {}),
       combatants: playerCombatants,
       currentTurn: sanitizedCurrent,
       upcoming: sanitizedUpcoming,

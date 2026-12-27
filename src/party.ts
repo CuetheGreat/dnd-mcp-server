@@ -92,7 +92,10 @@ export function partyShortRest(campaign: Campaign, encounter: Encounter | null =
   if (rested.length > 0) {
     expireTemporaryEffects({ maxDurationMinutes: 60, partyMembers: campaign.partyMembers })
   }
-  const expiredCampaignEffects = rested.length > 0 ? campaign.expireEffectsOnRest("short") : []
+  const expiredCampaignEffects =
+    rested.length > 0
+      ? campaign.expireEffectsOnRest("short", { targets: rested.map(r => r.name), includeParty: true })
+      : []
   const clockUpdate = rested.length > 0 ? advanceRestClock(campaign, 1) : {}
   return {
     rested,
@@ -130,7 +133,10 @@ export function partyLongRest(campaign: Campaign, encounter: Encounter | null = 
   if (results.length > 0) {
     expireTemporaryEffects({ maxDurationMinutes: 480, partyMembers: campaign.partyMembers })
   }
-  const expiredCampaignEffects = results.length > 0 ? campaign.expireEffectsOnRest("long") : []
+  const expiredCampaignEffects =
+    results.length > 0
+      ? campaign.expireEffectsOnRest("long", { targets: results.map(r => r.name), includeParty: true })
+      : []
   const clockUpdate = results.length > 0 ? advanceRestClock(campaign, 8) : {}
   const fateHint =
     results.length > 0 && campaign.fateRollsEnabled
@@ -143,6 +149,45 @@ export function partyLongRest(campaign: Campaign, encounter: Encounter | null = 
     ...(fateHint ? { fateHint } : {}),
     ...clockUpdate,
   }
+}
+
+export const HEROIC_BENNIES_RESOURCE = "Heroic Bennies"
+
+/**
+ * Syncs per-session Heroic Bennies resource pools onto living party members when
+ * `campaign.soloRules.benniesPerSession` is enabled (and removes the pool when disabled).
+ * Uses `recharge: "session"` so long rests never refill per-session Bennies; only
+ * `set_campaign` and `close_session` refresh them. Players spend them via `character_resource`.
+ */
+export function syncPartyBennies(campaign: Campaign, options: { resetToFull?: boolean } = {}): string[] {
+  const bennies = campaign.soloRules?.benniesPerSession ?? 0
+  const updated: string[] = []
+  const { resolved } = resolvePartyCharacters(campaign.partyMembers)
+  if (bennies < 1) {
+    for (const { character } of resolved) {
+      if (character.removeResource(HEROIC_BENNIES_RESOURCE)) {
+        save(character)
+        updated.push(character.name)
+      }
+    }
+    return updated
+  }
+  for (const { character } of resolved) {
+    if (character.isDead()) continue
+    const existing = character.getResource(HEROIC_BENNIES_RESOURCE)
+    if (!existing) {
+      character.addResource(HEROIC_BENNIES_RESOURCE, bennies, "session")
+    } else {
+      character.addResource(HEROIC_BENNIES_RESOURCE, bennies, "session")
+      if (options.resetToFull) {
+        const res = character.getResource(HEROIC_BENNIES_RESOURCE)
+        if (res) res.current = bennies
+      }
+    }
+    save(character)
+    updated.push(character.name)
+  }
+  return updated
 }
 
 /** start_encounter's includeParty: appends every living party member not already listed (compared by slug). */
@@ -363,6 +408,10 @@ export function generateCompanion(
       campaign.addPartyMember(character.name)
       if (source) campaign.removeNPC(source.name)
       saveCampaign(campaign)
+      if ((campaign.soloRules?.benniesPerSession ?? 0) >= 1) {
+        character.addResource(HEROIC_BENNIES_RESOURCE, campaign.soloRules!.benniesPerSession!, "session")
+        save(character)
+      }
     } catch (err) {
       deleteCharacter(character.name)
       // The save failed, so the NPC stays: put it back on the caller's copy too.

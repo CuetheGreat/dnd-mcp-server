@@ -1011,6 +1011,7 @@
     const expRects = fogOn ? exploredFogRects(bm) : null
     const objectsG = svgEl("g", { class: "objects-layer" })
     for (const obj of bm.objects || []) {
+      if (obj.hidden) continue
       const owCells = obj.widthCells || 1
       const ohCells = obj.heightCells || 1
       if (fogOn) {
@@ -1024,6 +1025,7 @@
         title: obj.label || obj.kind.replace(/_/g, " "),
         subtitle: `Map Feature · ${obj.kind.replace(/_/g, " ")}`,
         meta: [`(${obj.x}, ${obj.y})`],
+        ...(obj.effect && (obj.kind !== "trap" || obj.hidden === false) ? { body: obj.effect } : {}),
       })
       const g = svgEl("g", tipId ? { "data-tip-id": tipId } : {})
       g.append(svgEl("rect", {

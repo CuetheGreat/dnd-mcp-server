@@ -56,14 +56,33 @@ export function toolboxDir(root = dataDir): string {
   return path.join(root, "toolbox")
 }
 
-/** Safely reads an optional local JSON file under `<dataDir>/toolbox/`; returns undefined if absent or invalid. */
+interface CachedLocalFile {
+  token: string
+  data: unknown
+}
+
+const localFileCache = new Map<string, CachedLocalFile>()
+
+/** Safely reads an optional local JSON file under `<dataDir>/toolbox/` with mtime+size caching; returns undefined if absent or invalid. */
 export function readLocalToolboxFile<T = unknown>(filename: string, root = dataDir): T | undefined {
   const safeName = path.basename(filename)
   const filePath = path.join(toolboxDir(root), safeName)
-  if (!fs.existsSync(filePath)) return undefined
+  let st: fs.Stats
   try {
-    return readJson<T>(filePath)
+    st = fs.statSync(filePath)
   } catch {
+    localFileCache.delete(filePath)
+    return undefined
+  }
+  const token = `${st.mtimeMs}:${st.size}`
+  const hit = localFileCache.get(filePath)
+  if (hit && hit.token === token) return hit.data as T
+  try {
+    const data = readJson<T>(filePath)
+    localFileCache.set(filePath, { token, data })
+    return data
+  } catch {
+    localFileCache.delete(filePath)
     return undefined
   }
 }

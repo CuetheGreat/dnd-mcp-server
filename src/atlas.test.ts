@@ -15,6 +15,7 @@ import {
 } from "./atlas.js"
 import { buildAtlasPayload, loadMapBackgroundImage, travelPartyTo } from "./atlasService.js"
 import { Campaign, campaignBrief } from "./campaign.js"
+import { generateSettlement } from "./settlements.js"
 import { deleteNamed as deleteCampaignNamed, existsNamed as campaignExistsNamed, save as saveCampaign } from "./campaignStore.js"
 
 const TEST_CAMPAIGN = "Atlas Test Campaign"
@@ -244,5 +245,23 @@ describe("pointcrawl exploration atlas", () => {
     // Stale mapId after campaign switch falls back cleanly when fallbackToActive is true
     const fallback = buildAtlasPayload({ mapId: "deleted-old-campaign-map", fallbackToActive: true })
     assert.equal(fallback.activeMap!.id, "region")
+  })
+
+  test("surfaces linked settlement profile including notableFeature on Atlas pins", () => {
+    const settled = generateSettlement({ name: "Mirewatch", size: "small_town", lawStrictness: "strict" }, () => 0.3)
+    const camp = new Campaign({
+      name: TEST_CAMPAIGN,
+      locations: [{ name: "Mirewatch", description: "Fortified fen crossing.", settlement: settled.profile }],
+    })
+    camp.atlas = upsertAtlasMap(camp.atlas, { name: "Fen", scope: "region" }).atlas
+    camp.atlas = upsertAtlasPin(camp.atlas, { mapId: "fen", name: "Mirewatch", x: 40, y: 50, status: "visited", locationName: "Mirewatch" }).atlas
+    saveCampaign(camp)
+
+    const payload = buildAtlasPayload()
+    const pin = payload.activeMap!.pins[0]
+    assert.equal(pin.settlement?.size, "small town")
+    assert.equal(pin.settlement?.lawStrictness, "strict")
+    assert.ok(pin.settlement?.notableFeature && pin.settlement.notableFeature.length > 5)
+    assert.ok((pin.settlement?.districts.length ?? 0) >= 3)
   })
 })

@@ -752,4 +752,31 @@ describe("encounter battle-map service integration", () => {
     assert.deepEqual(enc.battleMap?.fog.revealed, [])
     assert.deepEqual(enc.battleMap?.fog.explored, [])
   })
+
+  test("buildBattleMapAppPayload scrubs DM-only menacePoints/menaceStep and hidden traps until revealed", () => {
+    const enc = new Encounter([
+      { name: "Hero", hp: 20, maxHp: 20, ac: 15, initiative: 20, isPersistedCharacter: false, xp: 0, team: "party" },
+      { name: "Goblin", hp: 7, maxHp: 7, ac: 13, initiative: 10, isPersistedCharacter: false, xp: 50, team: "enemies", monsterName: "Goblin" },
+    ])
+    enc.adjustMenace(28)
+    generateEncounterMap(enc, { kind: "dungeon", size: "small", seed: "scrub-1", terrainFeatures: 4 })
+    updateEncounterMapObject(enc, { id: "secret_trap", kind: "trap", label: "Poison Pit", effect: "DC 14 DEX or 2d10", x: 3, y: 3, hidden: true })
+    updateEncounterMapObject(enc, { id: "visible_brazier", kind: "fire", label: "Brazier", effect: "1d6 fire", x: 5, y: 5 })
+
+    const hiddenPayload = buildBattleMapAppPayload(enc) as any
+    assert.equal(hiddenPayload.encounter.menacePoints, undefined)
+    assert.equal(hiddenPayload.encounter.menaceStep, undefined)
+    const objIds = (hiddenPayload.encounter.battleMap?.objects ?? []).map((o: any) => o.id)
+    assert.ok(objIds.includes("visible_brazier"))
+    assert.equal(objIds.includes("secret_trap"), false, "hidden trap must be scrubbed from player payload")
+    assert.ok((hiddenPayload.encounter.battleMap?.objects ?? []).every((o: any) => !o.hidden))
+
+    // Partial update reveals the trap cleanly without re-specifying kind/x/y
+    const reveal = updateEncounterMapObject(enc, { id: "secret_trap", hidden: false })
+    assert.match(reveal.line, /^Revealed Poison Pit/)
+    const revealedPayload = buildBattleMapAppPayload(enc) as any
+    const revealedTrap = (revealedPayload.encounter.battleMap?.objects ?? []).find((o: any) => o.id === "secret_trap")
+    assert.ok(revealedTrap)
+    assert.equal(revealedTrap.effect, "DC 14 DEX or 2d10")
+  })
 })
