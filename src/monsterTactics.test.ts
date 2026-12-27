@@ -192,4 +192,49 @@ describe("monsterTactics", () => {
     assert.equal(res.role, "brute")
     assert.match(res.action, /Bull-rush|Shove prone/i)
   })
+
+  test("unhurt Round-1 enemies at 0 Menace never go shaken or retreat even on high d100 rolls", () => {
+    for (const r of [0.69, 0.84, 0.90, 0.99]) {
+      const res = resolveMonsterTactics(
+        { combatantName: "Fresh Bandit", hp: 11, maxHp: 11, menacePoints: 0, creatureType: "humanoid", intelligence: 10 },
+        seq(r),
+      )
+      assert.equal(res.moraleState, "pressing")
+      assert.doesNotMatch(res.action, /retreat|flee|surrender/i)
+    }
+  })
+
+  test("higher-WIS allies are easier for a commander to rally than low-WIS allies", () => {
+    const wise = resolveMonsterTactics(
+      {
+        combatantName: "Veteran Guard",
+        hp: 4,
+        maxHp: 11,
+        menacePoints: 35,
+        creatureType: "humanoid",
+        intelligence: 10,
+        alliesStanding: 3,
+        leaderCharismaMod: 2,
+        allyWisdomScore: 16,
+      },
+      seq(0.60, 0.35), // rally d20 8 + 2 = 10 vs DC 9 (12 - 3) -> rallied!
+    )
+    const panicky = resolveMonsterTactics(
+      {
+        combatantName: "Goblin Grunt",
+        hp: 2,
+        maxHp: 7,
+        menacePoints: 35,
+        creatureType: "humanoid",
+        intelligence: 10,
+        alliesStanding: 3,
+        leaderCharismaMod: 2,
+        allyWisdomScore: 6,
+      },
+      seq(0.60, 0.35), // rally d20 8 + 2 = 10 vs DC 14 (12 - (-2)) -> fails!
+    )
+    assert.ok((wise.rallyCheck?.dc ?? 99) < (panicky.rallyCheck?.dc ?? 0))
+    assert.equal(wise.rallyCheck?.rallied, true)
+    assert.equal(panicky.rallyCheck?.rallied, false)
+  })
 })

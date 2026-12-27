@@ -216,7 +216,7 @@ export function generateVillainAndLair(input: GenerateVillainInput = {}, rng: Rn
   if (clueCorpus.trim()) {
     let bestScore = 0
     for (const arch of ARCHETYPES) {
-      const hits = arch.keywords.filter(kw => clueCorpus.includes(kw))
+      const hits = arch.keywords.filter(kw => new RegExp(`\\b${kw}(?:s|es)?\\b`, "i").test(clueCorpus))
       if (hits.length > bestScore) {
         bestScore = hits.length
         chosen = arch
@@ -274,7 +274,8 @@ export function generateVillainAndLair(input: GenerateVillainInput = {}, rng: Rn
     locations: [
       {
         name: lairSpec.label,
-        description: `Stronghold of ${name}: defended by ${chosen.minions}. Notable terrain: ${terrainFeatures.map(t => t.label).join(", ")}.`,
+        description: `Hidden stronghold defended by ${chosen.minions}. Notable terrain: ${terrainFeatures.map(t => t.label).join(", ")}.`,
+        notes: `DM only: stronghold of ${name} (${chosen.archetype}).`,
       },
     ],
     quest: {

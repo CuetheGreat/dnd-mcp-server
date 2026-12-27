@@ -84,10 +84,22 @@ describe("boonsBanesFate & investigation", () => {
       fs.mkdirSync(path.join(tmp, "toolbox"), { recursive: true })
       fs.writeFileSync(
         path.join(tmp, "toolbox", "banes.json"),
-        JSON.stringify([{ name: "Dark Foreboding", duration: "quest", effect: "Make a DC 15 + tier Wisdom save." }]),
+        JSON.stringify([
+          { name: "Invalid Duration", duration: "forever_invalid", effect: "Should be ignored" },
+          { name: "Dark Foreboding", duration: "quest", effect: "Make a DC 15 + tier Wisdom save or deduct (tier x d4) damage." },
+        ]),
       )
-      const t2 = rollBane(() => 0, tmp, 7) // level 7 -> Tier 2 -> DC 17
-      assert.equal(t2.effect, "Make a DC 17 Wisdom save.")
+      fs.writeFileSync(
+        path.join(tmp, "toolbox", "boons.json"),
+        JSON.stringify([
+          { name: "Vital Surge", duration: "quest", effect: "Your hit point maximum increases by tier x 10." },
+        ]),
+      )
+      const t2 = rollBane(() => 0, tmp, 7) // level 7 -> Tier 2 -> DC 17, 2d4
+      assert.equal(t2.name, "Dark Foreboding")
+      assert.equal(t2.effect, "Make a DC 17 Wisdom save or deduct 2d4 damage.")
+      const b3 = rollBoon(() => 0, tmp, 12) // level 12 -> Tier 3 -> 30
+      assert.equal(b3.effect, "Your hit point maximum increases by 30.")
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

@@ -50,14 +50,24 @@ export function partyTierForLevel(level: number): PartyTier {
 }
 
 /**
- * Resolves embedded tier scaling formulas in toolbox prose (e.g. "DC 12 + tier", "1d6 bludgeoning
- * damage per tier", "5 gp x tier", "(tier) hd") into concrete numbers for the given party tier.
+ * Resolves embedded tier scaling formulas in toolbox prose (e.g. "DC 12 + tier", "DC 13 Wisdom + tier",
+ * "(tier x 2) d8", "(tier x d4)", "(tier) d6", "tier x 10", "1d6 damage per tier", "5 gp x tier",
+ * "(tier) hd") into concrete numbers for the given party tier.
  */
 export function resolveTierFormulas(text: string, tier: PartyTier): string {
   return text
     .replace(/\bDC\s*(\d+)\s*\+\s*tier\b/gi, (_, base) => `DC ${Number(base) + tier}`)
+    .replace(
+      /\bDC\s*(\d+)\s+(Strength|Dexterity|Constitution|Intelligence|Wisdom|Charisma)\s*\+\s*tier\b/gi,
+      (_, base, ability) => `DC ${Number(base) + tier} ${ability}`,
+    )
+    .replace(/\(\s*tier\s*[x×]\s*(\d+)\s*\)\s*d(\d+)\b/gi, (_, mult, sides) => `${tier * Number(mult)}d${sides}`)
+    .replace(/\(\s*tier\s*[x×]\s*d(\d+)\s*\)/gi, (_, sides) => `${tier}d${sides}`)
+    .replace(/\(\s*tier\s*\)\s*d(\d+)\b/gi, (_, sides) => `${tier}d${sides}`)
     .replace(/\b(\d+)d(\d+)(\s+[a-z]+\s+damage|\s+damage)?\s+per\s+tier\b/gi, (_, count, sides, mid) => `${Number(count) * tier}d${sides}${mid ?? ""}`)
     .replace(/\b(\d+)d(\d+)\s*[x×]\s*tier\b/gi, (_, count, sides) => `${Number(count) * tier}d${sides}`)
+    .replace(/\(\s*tier\s*[x×]\s*(\d+)\s*\)/gi, (_, mult) => String(tier * Number(mult)))
+    .replace(/\btier\s*[x×]\s*(\d+)\b/gi, (_, mult) => String(tier * Number(mult)))
     .replace(/\b(\d+)\s*(gp|sp|cp|pp)\s*[x×]\s*tier\b/gi, (_, amt, unit) => `${Number(amt) * tier} ${unit}`)
     .replace(/\b(\d+)\s*[x×]\s*tier\b/gi, (_, amt) => String(Number(amt) * tier))
     .replace(/\(tier\)\s*(hd|hit\s+dice|rounds?|minutes?|hours?|days?|gp|sp)\b/gi, (_, unit) => `${tier} ${unit}`)
@@ -451,7 +461,7 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
         : ["Investigation", "Perception", "Arcana"]
     clue = {
       present: true,
-      text: uniformPick(cluePool, rng),
+      text: resolveTierDc(uniformPick(cluePool, rng)),
       discoverySkill: uniformPick(skills, rng),
       dc: 11 + tier + (rollDie(4, rng) - 1),
       awardsCluePoint: true,
@@ -514,7 +524,7 @@ export function stockLocation(input: StockLocationInput, rng: Rng = Math.random)
       const encKey = isWild ? "encountersWilderness" : isUrban ? "encountersUrban" : "encountersDungeon"
       const encFile = isWild ? "encounters-wilderness.json" : isUrban ? "encounters-urban.json" : "encounters-dungeon.json"
       const pool = getToolboxList<string>(encKey, encFile, { root: input.dataRoot, validate: isNonEmptyString })
-      event = { kind: "random_encounter", prompt: uniformPick(pool, rng) }
+      event = { kind: "random_encounter", prompt: resolveTierDc(uniformPick(pool, rng)) }
     }
   }
 

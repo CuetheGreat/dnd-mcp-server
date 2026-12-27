@@ -17,7 +17,9 @@ import { Character, characterSummary } from "./character.js";
 import { save, loadOrThrow, exists, slugify } from "./characterStore.js";
 import { Campaign } from "./campaign.js";
 import {
+  HEALING_SURGE_RESOURCE,
   HEROIC_BENNIES_RESOURCE,
+  clearPartyHealingSurges,
   expandCombatantsWithParty,
   partyLongRest,
   partyShortRest,
@@ -415,5 +417,12 @@ describe("party rests and worldClock auto-advance", () => {
     // maxHp: true takes full hit die + CON mod on level-up
     const lv = loadOrThrow("RestedSolo").levelUp(10, { roll: true, maxHp: true });
     assert.equal(lv.hpGained, 10); // CON 10 (+0) + full d10
+
+    // clearPartyHealingSurges removes orphaned Healing Surge pools when healingSurges is toggled off
+    const withSurge = loadOrThrow("RestedSolo");
+    withSurge.addResource(HEALING_SURGE_RESOURCE, 1, "both");
+    save(withSurge);
+    assert.deepEqual(clearPartyHealingSurges(campaign), ["RestedSolo"]);
+    assert.equal(loadOrThrow("RestedSolo").getResource(HEALING_SURGE_RESOURCE), undefined);
   });
 });

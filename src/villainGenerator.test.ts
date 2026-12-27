@@ -32,8 +32,10 @@ describe("villainGenerator", () => {
     assert.equal(c.npcs[0].nameKnown, false)
     assert.equal(c.locations.length, 1)
     assert.equal(c.quests.length, 1)
-    // Spoiler quarantine: player-visible quest title must never leak the unlearned villain's proper name
+    // Spoiler quarantine: player-visible quest title and Atlas location description must never leak the unlearned villain's proper name
     assert.equal(c.quests[0].name.includes(res.name), false)
+    assert.equal(c.locations[0].description.includes(res.name), false)
+    assert.ok(c.locations[0].notes?.includes(res.name))
     assert.equal(c.quests[0].escalationStages?.length, 4)
     assert.equal(c.secrets.length, 1)
 
@@ -51,5 +53,17 @@ describe("villainGenerator", () => {
     assert.equal(res2.name.toLowerCase().includes("corvus"), false)
     assert.doesNotThrow(() => c.addArc(res2.arcPreview))
     assert.equal(c.quests.length, 2)
+  })
+
+  test("uses whole-word clue matching so common words like showing/started/defending/fortune do not trigger false archetypes", () => {
+    const res = generateVillainAndLair(
+      {
+        partyLevel: 3,
+        clues: ["Witnesses were showing fear, started defending their fortune, and washed the beggar's coat"],
+      },
+      () => 0.1,
+    )
+    assert.equal(res.deducedFromClues, false)
+    assert.deepEqual(res.matchedClueKeywords, [])
   })
 })

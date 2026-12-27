@@ -161,6 +161,9 @@ describe("item pricing", () => {
   test("prices 2024-only names from the 2024 SRD: equipment by cost, magic items by rarity", () => {
     assert.equal(itemValueInGold("Light Crossbow"), 25);
     assert.equal(itemValueInGold("Holy Avenger (Longsword)"), 200000);
+    // Potion of Healing has a 2014 "Varies" base entry and must fall through to the 2024 50 gp equipment cost.
+    assert.equal(itemValueInGold("Potion of Healing"), 50);
+    assert.equal(salePrice("Potion of Healing"), 25);
   });
 
   test("looted scrolls and trinkets have a value, so a sale can't be hand-priced up to the unpriced cap", () => {

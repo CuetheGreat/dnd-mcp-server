@@ -1146,7 +1146,12 @@ export function levelUpTo(
  * level (+2 to the class's best primary ability with room, else +1 to two abilities, preferring
  * primaries, then Con). Returns each level's result.
  */
-export function rollLevelUps(character: Character, targetLevel: number, rng: Rng = Math.random): LevelUpResult[] {
+export function rollLevelUps(
+  character: Character,
+  targetLevel: number,
+  rng: Rng = Math.random,
+  options: { maxHp?: boolean } = {},
+): LevelUpResult[] {
   if (!character.characterClass) throw new Error(`"${character.name}" has no class to level in.`)
   const classData = findClass2024(character.characterClass) as Open5eClass
   const primaries = (coreTraitsTable(classData)["Primary Ability"] ?? "")
@@ -1167,6 +1172,7 @@ export function rollLevelUps(character: Character, targetLevel: number, rng: Rng
     }
     results.push(resolveLevelUp(character, {
       roll: true,
+      maxHp: options.maxHp,
       subclass: next === subclassGrantLevel(classData) && !character.subclass && subclasses.length ? uniformPick(subclasses, rng) : undefined,
       ...(abilityScoreIncrease ? { featChoice: "Ability Score Improvement", abilityScoreIncrease } : {}),
     }))

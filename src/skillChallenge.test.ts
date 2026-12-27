@@ -48,4 +48,20 @@ describe("skillChallenge", () => {
     assert.equal(r4.suggestedXpDifficulty, "easy")
     assert.throws(() => recordSkillChallengeCheck(state, { character: "Kai", skill: "Perception", total: 20 }), /already succeeded/)
   })
+
+  test("warns when a check uses a skill outside allowedSkills and rejects blank character/skill", () => {
+    const state = startExtendedSkillChallenge({
+      name: "Navigate the Bog",
+      stakes: "Avoid sinking gear",
+      baseDc: 13,
+      allowedSkills: ["Survival", "Nature"],
+    })
+    assert.throws(() => recordSkillChallengeCheck(state, { character: "   ", skill: "Survival", total: 15 }), /non-empty `character`/)
+    assert.throws(() => recordSkillChallengeCheck(state, { character: "Kai", skill: "  ", total: 15 }), /non-empty `skill`/)
+    const unlisted = recordSkillChallengeCheck(state, { character: "Kai", skill: "Athletics", total: 15 })
+    assert.ok(unlisted.unlistedSkillWarning)
+    assert.match(unlisted.unlistedSkillWarning!, /outside the suggested skills/i)
+    const listed = recordSkillChallengeCheck(unlisted.state, { character: "Milo", skill: "Survival", total: 15 })
+    assert.equal(listed.unlistedSkillWarning, undefined)
+  })
 })

@@ -397,6 +397,7 @@ describe("partySheet service", () => {
 
     const payload = buildPartySheetPayload()
     assert.equal(payload.campaign?.cluePoints, 2)
+    assert.equal(payload.campaign?.discoveredCluesCount, 1)
     assert.equal(payload.campaign?.discoveredClues?.[0].text, "Wax seal stamped with a split crow")
     assert.equal(payload.campaign?.activeSkillChallenge?.name, "Cross the Flooded Lock")
     assert.equal(payload.campaign?.activeEffects?.[0].name, "Silent Tread")

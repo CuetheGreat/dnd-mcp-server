@@ -170,7 +170,9 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
       if (input.leaderCharismaMod !== undefined && (input.alliesStanding ?? 0) > 1 && role !== "leader") {
         const rRoll = rollDie(20, rng)
         const rTotal = rRoll + input.leaderCharismaMod
-        const dc = input.allyWisdomScore ?? 10
+        // Higher-WIS allies keep cooler heads and are easier to rally; panicking low-WIS allies are harder to steady.
+        const allyWisMod = Math.floor(((input.allyWisdomScore ?? 10) - 10) / 2)
+        const dc = Math.max(8, Math.min(18, 12 - allyWisMod))
         rallyCheck = { roll: rRoll, chaMod: input.leaderCharismaMod, total: rTotal, dc, rallied: rTotal >= dc }
         if (rallyCheck.rallied) {
           return {
@@ -225,11 +227,16 @@ export function resolveMonsterTactics(input: MonsterTacticsInput, rng: Rng = Mat
     }
   }
 
-  // Remap high rolls for mindless foes into relentless aggression
-  const effectiveTotal = mindless ? ((roll - 1) % 65) + 1 : total
-  // Never report "breaking" when the creature held its nerve and chose an aggressive or steady action.
+  // Unhurt enemies at low Menace (<15) should fight decisively instead of retreating on Round 1.
+  const underPressure = !mindless && (menacePoints >= 15 || hpPercent <= 75)
+  const effectiveTotal = mindless
+    ? ((roll - 1) % 65) + 1
+    : !underPressure && total > 68
+      ? ((roll - 1) % 68) + 1
+      : total
+  // Never report "breaking" (or unpressured "shaken") when the creature held its nerve and acted aggressively.
   const moraleState: MoraleState =
-    !mindless && effectiveTotal > 84 ? "shaken" : baseMoraleState
+    !mindless && underPressure && effectiveTotal > 84 ? "shaken" : baseMoraleState
 
   let action: string
   let targetPriority: string

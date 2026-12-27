@@ -152,6 +152,20 @@ export function partyLongRest(campaign: Campaign, encounter: Encounter | null = 
 }
 
 export const HEROIC_BENNIES_RESOURCE = "Heroic Bennies"
+export const HEALING_SURGE_RESOURCE = "Healing Surge"
+
+/** Removes orphaned Healing Surge pools from party sheets when soloRules.healingSurges is disabled. */
+export function clearPartyHealingSurges(campaign: Campaign): string[] {
+  const cleared: string[] = []
+  const { resolved } = resolvePartyCharacters(campaign.partyMembers)
+  for (const { character } of resolved) {
+    if (character.removeResource(HEALING_SURGE_RESOURCE)) {
+      save(character)
+      cleared.push(character.name)
+    }
+  }
+  return cleared
+}
 
 /**
  * Syncs per-session Heroic Bennies resource pools onto living party members when
@@ -396,7 +410,7 @@ export function generateCompanion(
     motivation: source?.motive ?? `${npc.wants} (${npc.drive})`,
   })
   const partyLevel = Math.max(1, ...party.map(c => c.level ?? 1))
-  rollLevelUps(character, level ?? partyLevel, rng)
+  rollLevelUps(character, level ?? partyLevel, rng, { maxHp: Boolean(campaign?.soloRules?.maxHpPerLevel) })
   syncSpellSlots(character)
   for (const spell of rollSpells(character, rng)) addSheetSpell(character, { spell, source: "class" })
   const masteries = rollWeaponMasteries(character, rng)

@@ -116,6 +116,62 @@ const UNDERDARK_BANDS: WeatherBand[] = [
   { max: 99, label: "Subterranean tremor and rolling rubble", severity: "severe", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Unstable ceilings; watch for shifted passages and loose shale." },
 ]
 
+const ARCTIC_BANDS: Record<HarptosSeason, WeatherBand[]> = {
+  Winter: SEASONAL_BANDS.Winter,
+  Spring: [
+    { max: 2, label: "Howling polar gale and whiteout drift", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; DC 12 CON save per hour without cold-weather gear or gain Exhaustion.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 6, label: "Driving sleet and biting tundra wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Crusty snowpack and wet chill; open flames struggle to stay lit." },
+    { max: 10, label: "Low freezing mist and grey ice-clouds", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Slick ice patches along trails; muffled distant sounds." },
+    { max: 15, label: "Crisp sub-zero sun under pale blue sky", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Firm frozen footing; bright snow glare across open flats." },
+    { max: 99, label: "Brief arctic thaw with icy meltwater gusts", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Slushy low ground and cold dripping overhangs." },
+  ],
+  Summer: [
+    { max: 2, label: "Sudden polar squall with sleet and razor wind", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Seek shelter from open ridges; chilling spray imposes DC 11 CON save if soaked.", battleMapHint: "fogEnabled: true (20 ft vision)" },
+    { max: 6, label: "Cold coastal sleet and low glacial fog", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Damp cold cuts through cloaks quickly; limited sightlines." },
+    { max: 10, label: "Chilly overcast with biting northern breeze", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Cool marching weather; permafrost softens into boggy turf." },
+    { max: 15, label: "Bright cool tundra sun and crisp air", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Clear long sightlines and long daylight hours." },
+    { max: 99, label: "Still pale sun and swarming tundra midges", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Surprisingly mild day over thawed moss; insects cluster near water." },
+  ],
+  Autumn: [
+    { max: 2, label: "Early blizzard and freezing gale", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; DC 12 CON save per hour without cold-weather gear or gain Exhaustion.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 6, label: "Heavy early snowfall and bitter wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Tracks fill quickly; campfires require sheltered windbreaks." },
+    { max: 10, label: "Iron-grey sky with sharp frost squalls", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Streams skim with ice; fingers numb quickly without gloves." },
+    { max: 15, label: "Hard dry frost and low amber horizon", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Crisp frozen ground; twilight arrives swiftly." },
+    { max: 99, label: "Calm cold twilight under shimmering northern sky", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Clear visibility and quiet air; deep chill after dusk." },
+  ],
+}
+
+const ARID_BANDS: Record<HarptosSeason, WeatherBand[]> = {
+  Winter: [
+    { max: 4, label: "Freezing desert windstorm and stinging grit", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -3, travelNote: "Cold sand blasts exposed skin; shelter behind dunes or rock faces." },
+    { max: 9, label: "Sharp dry chill under pale winter sky", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Crisp marching by day, near-freezing cold once the sun drops." },
+    { max: 15, label: "Cool bright sun and dry breeze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Ideal desert travel weather with clear long sightlines." },
+    { max: 20, label: "Warm dry afternoon with distant dust haze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Comfortable pace; keep waterskins topped off." },
+    { max: 99, label: "Unseasonably hot dry sirocco wind", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Parched wind dries throats quickly; increase water consumption." },
+  ],
+  Spring: [
+    { max: 5, label: "Brief violent flash-squall and churning sand", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Dry wadis can flood without warning; blowing grit cuts visibility.", battleMapHint: "fogEnabled: true (20 ft vision)" },
+    { max: 9, label: "Gusty dry wind kicking up alkali dust", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Fine dust clogs gear and obscures distant tracks." },
+    { max: 15, label: "Clear warm sun and light desert breeze", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Good dry footing and clear horizons." },
+    { max: 20, label: "Hot cloudless sky and shimmering flats", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Heat rises fast past midday; shade is scarce." },
+    { max: 99, label: "Scorching dry gale under brass-bright sky", severity: "severe", visibility: "clear", campSurvivalMod: -2, travelNote: "Extreme heat: double water intake or DC 10 CON save per watch to avoid Exhaustion." },
+  ],
+  Summer: [
+    { max: 6, label: "Rolling haboob sandstorm and choking dust", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Half travel pace; unprotected eyes/lungs risk Exhaustion without shelter.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 10, label: "Dry scorching wind and hazy copper sky", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Heat haze blurs distant figures past 100 ft." },
+    { max: 16, label: "Relentless desert sun and parched stillness", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Double water intake during daylight travel; travel at dawn or dusk if possible." },
+    { max: 18, label: "Dry sun and high bright skies", severity: "mild", visibility: "clear", campSurvivalMod: -1, travelNote: "Dust kicks up on roads; double water intake during forced marches." },
+    { max: 99, label: "Blistering heat wave under cloudless sky", severity: "severe", visibility: "clear", campSurvivalMod: -2, travelNote: "Extreme heat: require double water or DC 10 CON save per travel watch to avoid Exhaustion." },
+  ],
+  Autumn: [
+    { max: 5, label: "Howling sandstorm and lashing dry gusts", severity: "severe", visibility: "heavily_obscured", campSurvivalMod: -4, travelNote: "Tracks erase in minutes; seek leeward rock shelter.", battleMapHint: "fogEnabled: true (15-20 ft vision)" },
+    { max: 10, label: "Dusty wind and low ochre haze", severity: "inclement", visibility: "lightly_obscured", campSurvivalMod: -2, travelNote: "Stinging grit and cool gusts after sundown." },
+    { max: 16, label: "Warm dry sun and crisp desert evening", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Prime caravan weather; sharp horizons." },
+    { max: 20, label: "Hot dry afternoon with clear starry night", severity: "mild", visibility: "clear", campSurvivalMod: 0, travelNote: "Steady water needs; cool relief once night falls." },
+    { max: 99, label: "Late-season heat wave and parching glare", severity: "severe", visibility: "clear", campSurvivalMod: -2, travelNote: "Extreme heat: require double water or DC 10 CON save per watch." },
+  ],
+}
+
 /** Rolls Harptos seasonal weather adjusted by local climate. */
 export function rollSeasonalWeather(
   season: HarptosSeason,
@@ -125,7 +181,14 @@ export function rollSeasonalWeather(
   const roll = rollDie(20, rng)
   const climateMod = CLIMATE_MOD[climate]
   const total = roll + climateMod
-  const table = climate === "underdark" ? UNDERDARK_BANDS : SEASONAL_BANDS[season]
+  const table =
+    climate === "underdark"
+      ? UNDERDARK_BANDS
+      : climate === "arctic"
+        ? ARCTIC_BANDS[season]
+        : climate === "arid"
+          ? ARID_BANDS[season]
+          : SEASONAL_BANDS[season]
   const band = table.find(b => total <= b.max) ?? table[table.length - 1]
   return {
     roll,
@@ -247,7 +310,7 @@ export function resolveCampProcedure(input: CampProcedureInput, rng: Rng = Math.
   const shelter: ShelterKind = input.shelter ?? (input.terrain === "inn" ? "inn" : "tent")
   const density: PopulationDensity = input.populationDensity ?? "sparse"
   const weatherPenalty = Math.max(0, -(input.weatherSurvivalMod ?? 0))
-  const campDc = input.terrain === "inn" ? 0 : Math.max(5, TERRAIN_CAMP_DC[input.terrain] + SHELTER_DC_MOD[shelter] + weatherPenalty)
+  const campDc = input.terrain === "inn" || shelter === "inn" ? 0 : Math.max(5, TERRAIN_CAMP_DC[input.terrain] + SHELTER_DC_MOD[shelter] + weatherPenalty)
 
   let campQuality: CampProcedureResult["campQuality"]
   let qualityDisturbanceMod = 0

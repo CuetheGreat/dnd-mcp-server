@@ -1270,9 +1270,9 @@
   function renderToolboxStrip(camp) {
     const pills = []
     const cp = camp.cluePoints || 0
-    const clueCount = camp.discoveredClues ? camp.discoveredClues.length : 0
+    const clueCount = camp.discoveredCluesCount || (camp.discoveredClues ? camp.discoveredClues.length : 0)
     if (cp > 0 || clueCount > 0) {
-      const recentClues = clueCount
+      const recentClues = camp.discoveredClues && camp.discoveredClues.length
         ? "\nRecent clues: " + camp.discoveredClues.slice(-4).map(c => `• ${c.text}`).join(" ")
         : ""
       const tip = regTip({

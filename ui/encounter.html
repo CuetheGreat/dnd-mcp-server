@@ -519,18 +519,8 @@
         if (dot) dot.classList.remove("pulse")
       }, 550)
     } catch (error) {
-      try {
-        const res = await callTool("get_encounter")
-        const text = res.content && res.content[res.content.length - 1] && res.content[res.content.length - 1].text
-        state = res.isError ? null : JSON.parse(text)
-        mapSvg = null
-        aoeHits = {}
-        fogView = null
-        lastVersion = state ? state.version : -1
-        render(res.isError ? text : null)
-      } catch (e2) {
-        render(e2.message || error.message)
-      }
+      // Never fall back to DM-only get_encounter (which exposes raw enemy HP/AC and Menace Points).
+      render(error.message || "Failed to load battle map")
     } finally {
       inFlight = false
     }
@@ -616,6 +606,8 @@
         return { label: "Bloodied", cls: "bloodied", pct: 45, color: "#e0a83b" }
       case "Wounded":
         return { label: "Wounded", cls: "wounded", pct: 72, color: "#9ab96a" }
+      case "Unseen":
+        return { label: "Unseen", cls: "unknown", pct: 0, color: "#6e7688" }
       default:
         return { label: "Healthy", cls: "healthy", pct: 100, color: "#66bb88" }
     }
@@ -651,6 +643,7 @@
 
   function isCombatantVisible(c, bm) {
     if (!c) return false
+    if (c.hiddenInFog) return false
     if (!bm || !bm.fog || !bm.fog.enabled) return true
     if (isPartyCombatant(c)) return true
     return isTokenRevealed(c, bm)
@@ -1887,7 +1880,7 @@
       const dist = !isRecap && vis && activeVis && state.currentTurn && c.name !== current ? edgeDistanceFt(state.currentTurn, c, gridScale) : null
       const tags = [
         c.isDead ? "dead" : down ? (c.isPersistedCharacter ? "dying" : "down") : "",
-        !vis && c.position ? "hidden" : (c.position ? `(${c.position.x},${c.position.y})` : (c.zone || "")),
+        c.hiddenInFog || (!vis && c.position) ? "hidden" : (c.position ? `(${c.position.x},${c.position.y})` : (c.zone || "")),
         dist !== null ? `${dist}ft` : "",
       ].filter(Boolean).join(" · ")
 

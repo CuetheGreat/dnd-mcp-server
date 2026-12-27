@@ -270,7 +270,10 @@ export function itemValueInGold(itemName: string): number | undefined {
   }
   try {
     const item = findMagicItem(itemName) as { name: string; rarity?: { name: string } }
-    if (srdSlugify(item.name) === srdSlugify(itemName)) return RARITY_VALUE_GP[item.rarity?.name.toLowerCase() ?? ""]
+    if (srdSlugify(item.name) === srdSlugify(itemName)) {
+      const value = RARITY_VALUE_GP[item.rarity?.name.toLowerCase() ?? ""]
+      if (value !== undefined) return value
+    }
   } catch {
     // not a 2014 magic item either: try the 2024 SRD
   }

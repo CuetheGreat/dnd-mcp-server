@@ -127,7 +127,13 @@ describe("encounter battle-map service integration", () => {
 
     const payload = buildBattleMapAppPayload(enc)
     assert.ok(payload.mapSvg?.startsWith("<svg "))
-    assert.deepEqual(payload.aoeHits["fireball-1"]?.sort(), ["Goblin 1", "Ogre"])
+    // Goblin 1 (10,8) and Ogre (12,7) are outside revealed (0,0,6,6) fog -> hidden foes must not leak in aoeHits
+    assert.deepEqual(payload.aoeHits["fireball-1"], [])
+
+    // Once the cavern chamber is revealed, visible AoE targets appear cleanly
+    updateEncounterFog(enc, { reveal: { id: "chamber", x: 8, y: 6, w: 8, h: 5 } })
+    const revealedPayload = buildBattleMapAppPayload(enc)
+    assert.deepEqual(revealedPayload.aoeHits["fireball-1"]?.sort(), ["Goblin 1", "Ogre"])
 
     updateEncounterAoe(enc, { remove: true, id: "fireball-1" })
     assert.equal(enc.battleMap?.aoes.length, 0)
@@ -778,5 +784,74 @@ describe("encounter battle-map service integration", () => {
     const revealedTrap = (revealedPayload.encounter.battleMap?.objects ?? []).find((o: any) => o.id === "secret_trap")
     assert.ok(revealedTrap)
     assert.equal(revealedTrap.effect, "DC 14 DEX or 2d10")
+  })
+
+  test("saved-sheet villain does not project party Fog LOS, stays scrubbed under fog, and hides exact HP in castSpell playerLine", () => {
+    const heroName = "FogPartyHero"
+    const villainName = "FogSavedVillain"
+    saveCharacter(new Character({
+      name: heroName,
+      characterClass: "Wizard",
+      level: 3,
+      abilityScores: { str: 8, dex: 14, con: 12, int: 16, wis: 10, cha: 10 },
+      maxHP: 18,
+      ac: 12,
+      spells: [{ name: "Magic Missile", source: "class" }],
+    }))
+    saveCharacter(new Character({
+      name: villainName,
+      characterClass: "Fighter",
+      level: 3,
+      abilityScores: { str: 16, dex: 12, con: 14, int: 12, wis: 10, cha: 12 },
+      maxHP: 32,
+      ac: 16,
+    }))
+    try {
+      const partyMembers = [heroName]
+      const enc = startEncounter(null, [
+        { name: heroName, modifier: 2, team: "party" },
+        { name: villainName, modifier: 1, team: "enemies", xp: 450 },
+      ], { partyMembers })
+      generateEncounterMap(enc, {
+        kind: "wilderness",
+        size: "medium",
+        complexity: 0,
+        seed: "villain-fog-1",
+        fogEnabled: true,
+        revealPartyRadiusFt: 20,
+        partyMembers,
+      })
+      // Put a solid wall dividing the hero at (2, 2) from the saved-sheet villain at (20, 12)
+      updateEncounterMapObject(enc, { id: "sep-wall", kind: "wall", label: "Stone Wall", x: 10, y: 0, widthCells: 1, heightCells: 22 })
+      updateEncounterMapObject(enc, { id: "far-brazier", kind: "fire", label: "Far Brazier", effect: "1d6 fire", x: 22, y: 12 })
+      moveTokenInEncounter(enc, heroName, 2, 2, { partyMembers })
+      moveTokenInEncounter(enc, villainName, 20, 12, { partyMembers })
+      updateEncounterAoe(enc, { id: "far-aoe", shape: "circle", x: 20.5, y: 12.5, sizeFt: 10 })
+
+      const payload = buildBattleMapAppPayload(enc, { partyMembers }) as any
+      const inRects = (x: number, y: number, rects: { x: number; y: number; w: number; h: number }[]) =>
+        rects.some(r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+
+      // Villain's room must NOT be illuminated by party fog vision
+      assert.equal(inRects(20, 12, payload.fogView.active), false)
+      assert.equal(inRects(20, 12, payload.fogView.explored), false)
+      // Hidden villain's position, zone, AoE hit, and far unexplored map object are scrubbed server-side
+      const v = payload.encounter.combatants.find((c: any) => c.name === villainName)
+      assert.equal(v.isParty, false)
+      assert.equal(v.hiddenInFog, true)
+      assert.equal(v.position, undefined)
+      assert.equal(v.woundState, "Unseen")
+      assert.deepEqual(payload.aoeHits["far-aoe"], [])
+      assert.equal((payload.encounter.battleMap?.objects ?? []).some((o: any) => o.id === "far-brazier"), false)
+
+      // Auto-hit Magic Missile against saved-sheet villain must mask exact HP in playerLine
+      while (enc.getCurrentTurn().name !== heroName) enc.nextTurn()
+      const mm = castSpell(enc, { caster: heroName, spell: "Magic Missile", targets: [villainName], partyMembers })
+      assert.doesNotMatch(mm.playerLine, /\/32/)
+      assert.match(mm.playerLine, /FogSavedVillain \((Healthy|Wounded|Bloodied|Critical|Down)\)/)
+    } finally {
+      if (characterExists(heroName)) deleteCharacter(heroName)
+      if (characterExists(villainName)) deleteCharacter(villainName)
+    }
   })
 })

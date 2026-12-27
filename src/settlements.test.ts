@@ -1,7 +1,15 @@
 import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
-import { generateMerchantStock, generateSettlement, generateTavern, rollDistrictEvent } from "./settlements.js"
+import {
+  MERCHANT_QUALITIES,
+  MERCHANT_TYPES,
+  SETTLEMENT_SIZES,
+  generateMerchantStock,
+  generateSettlement,
+  generateTavern,
+  rollDistrictEvent,
+} from "./settlements.js"
 import { validateShopStock } from "./srd.js"
 
 const seq = (...xs: number[]) => () => xs.shift() ?? 0
@@ -55,5 +63,26 @@ describe("settlements", () => {
     for (const m of magicItems) {
       assert.match(m.itemName, /potion|oil|philter|elixir|dust|salve|sovereign|alchemy|poison|eversmoking|bead of/i)
     }
+  })
+
+  test("generateMerchantStock succeeds across every settlement size, merchant type, and quality (including Potion of Healing)", () => {
+    let sawPotionOfHealing = false
+    let step = 0
+    const detRng = () => ((step = (step * 1103515245 + 12345) & 0x7fffffff) / 0x80000000)
+    for (const size of SETTLEMENT_SIZES) {
+      for (const merchantType of MERCHANT_TYPES) {
+        for (const quality of MERCHANT_QUALITIES) {
+          const res = generateMerchantStock({ settlementSize: size, merchantType, quality }, detRng)
+          assert.ok(res.stock.length >= 2)
+          assert.doesNotThrow(() => validateShopStock(res.stock.map(s => ({ itemName: s.itemName, price: s.price }))))
+          const poh = res.stock.find(s => s.itemName === "Potion of Healing")
+          if (poh) {
+            sawPotionOfHealing = true
+            assert.equal(poh.catalogGp, 50)
+          }
+        }
+      }
+    }
+    assert.equal(sawPotionOfHealing, true, "expected Potion of Healing to stock cleanly at 50 gp catalog value")
   })
 })

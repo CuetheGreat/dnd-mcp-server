@@ -1,7 +1,7 @@
 import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
-import { partyTierForLevel, rollProceduralTrap, STOCK_CONTEXTS, stockLocation } from "./locationStocking.js"
+import { partyTierForLevel, resolveTierFormulas, rollProceduralTrap, STOCK_CONTEXTS, stockLocation } from "./locationStocking.js"
 
 const seq = (...xs: number[]) => () => xs.shift() ?? 0
 
@@ -63,5 +63,12 @@ describe("locationStocking", () => {
     assert.ok(doors.some(d => d.includes("Secret masonry door") && d.includes("DC 16")))
     assert.ok(doors.some(d => d.includes("Locked wooden door") && d.includes("DC 14")))
     assert.ok(doors.every(d => !d.includes("+ tier") && !/\+\s*\d+\s*\(DC/i.test(d)))
+  })
+
+  test("resolveTierFormulas resolves tier-first multiplication, dice expressions, and ability-split DCs", () => {
+    assert.equal(resolveTierFormulas("Your HP max increases by tier x 10.", 3), "Your HP max increases by 30.")
+    assert.equal(resolveTierFormulas("Deduct (tier x d4) damage and roll (tier x d4) hit dice.", 2), "Deduct 2d4 damage and roll 2d4 hit dice.")
+    assert.equal(resolveTierFormulas("Take (tier x 2) d8 poison damage or (tier) d6 lightning damage.", 3), "Take 6d8 poison damage or 3d6 lightning damage.")
+    assert.equal(resolveTierFormulas("Encounter (tier x 1) thugs and pass a DC 13 Wisdom + tier (Animal Handling) check.", 2), "Encounter 2 thugs and pass a DC 15 Wisdom (Animal Handling) check.")
   })
 })

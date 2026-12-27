@@ -1,6 +1,9 @@
 import "./testDataDir.js"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
+import fs from "fs"
+import os from "os"
+import path from "path"
 import { generateBattleMap, getMapCell, type MapGrid } from "./map/mapGenerator.js"
 import { seedBattlefieldFeatures } from "./terrainFeatures.js"
 import { loadToolboxDefaults } from "./toolboxStore.js"
@@ -59,5 +62,45 @@ describe("seedBattlefieldFeatures", () => {
     assert.deepEqual(seedBattlefieldFeatures(cave.grid, cave.rooms, "cavern", 0, "cave-1"), { objects: [], features: [] })
     const seeded = seedBattlefieldFeatures(cave.grid, cave.rooms, "cavern", 2, "cave-1")
     assert.ok(seeded.features.length >= 1)
+  })
+
+  test("protects full multi-cell Huge/Gargantuan footprints and ignores malformed local terrain-features.json entries", () => {
+    const openGrid: MapGrid = { w: 12, h: 12, cells: new Uint8Array(144).fill(1) }
+    for (let x = 0; x < 12; x++) {
+      openGrid.cells[x] = 0
+      openGrid.cells[11 * 12 + x] = 0
+      openGrid.cells[x * 12] = 0
+      openGrid.cells[x * 12 + 11] = 0
+    }
+    const hugePos = { x: 4, y: 4, sizeCategory: "Huge" } // occupies (4..6, 4..6), halo (3..7, 3..7)
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dnd-terrain-bad-"))
+    try {
+      fs.mkdirSync(path.join(tmp, "toolbox"), { recursive: true })
+      fs.writeFileSync(
+        path.join(tmp, "toolbox", "stone-bad.json"),
+        "{}",
+      )
+      fs.writeFileSync(
+        path.join(tmp, "toolbox", "terrain-features.json"),
+        JSON.stringify({
+          stone: [
+            { label: "Broken Zero", kind: "fire", widthCells: 0, heightCells: 1, effect: "bad" },
+            { label: "Invalid Kind", kind: "bogus", widthCells: 1, heightCells: 1, effect: "bad" },
+          ],
+        }),
+      )
+      // All local entries invalid -> cleanly falls back to defaults and respects Huge 3x3 halo
+      const seeded = seedBattlefieldFeatures(openGrid, [], "stone", 3, "huge-1", [hugePos], tmp)
+      assert.ok(seeded.objects.length >= 1)
+      for (const f of seeded.features) {
+        assert.ok(f.widthCells >= 1 && f.heightCells >= 1)
+        const overlapsHalo =
+          f.x <= hugePos.x + 3 && f.x + f.widthCells - 1 >= hugePos.x - 1 &&
+          f.y <= hugePos.y + 3 && f.y + f.heightCells - 1 >= hugePos.y - 1
+        assert.equal(overlapsHalo, false, `feature ${f.label} overlapped Huge spawn halo`)
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

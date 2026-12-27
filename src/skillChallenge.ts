@@ -21,7 +21,7 @@ export interface VignetteChallengeSpec {
   title: string
   environment: ChallengeEnvironment
   situation: string
-  checks: { skill: string; baseDc: number }[]
+  checks: { skill: string; baseDc: number; scalesWithTier?: boolean }[]
   onSuccess: string
   onFailure: string
   rewardTag?: string
@@ -88,7 +88,10 @@ export function rollSkillChallenge(
   })
   const matching = env === "any" ? pool : pool.filter(c => c.environment === env || c.environment === "any")
   const chosen = uniformPick(matching.length ? matching : pool, rng)
-  const checks = chosen.checks.map(c => ({ skill: c.skill, dc: c.baseDc + tier }))
+  const checks = chosen.checks.map(c => ({
+    skill: c.skill,
+    dc: c.scalesWithTier === false ? c.baseDc : c.baseDc + tier,
+  }))
   const checkSummary = checks.map(c => `${c.skill} DC ${c.dc}`).join(" or ")
   return {
     title: chosen.title,
@@ -143,20 +146,30 @@ export function recordSkillChallengeCheck(
   state: SkillChallengeState
   attempt: SkillChallengeAttempt
   repeatedSkillWarning?: string
+  unlistedSkillWarning?: string
   suggestedXpDifficulty?: "easy" | "medium" | "hard"
   summaryLine: string
 } {
   if (state.status !== "active") {
     throw new Error(`Skill challenge "${state.name}" has already ${state.status}.`)
   }
+  const character = input.character.trim()
+  const skill = input.skill.trim()
+  if (!character) throw new Error("Skill challenge check requires a non-empty `character`.")
+  if (!skill) throw new Error("Skill challenge check requires a non-empty `skill`.")
+  if (!Number.isFinite(input.total)) throw new Error(`Skill challenge check total must be a finite number, got ${input.total}.`)
   const dc = input.dc !== undefined ? Math.max(5, Math.min(35, Math.round(input.dc))) : state.baseDc
   const success = input.total >= dc
   const repeated = state.attempts.some(
-    a => a.character.toLowerCase() === input.character.trim().toLowerCase() && a.skill.toLowerCase() === input.skill.trim().toLowerCase(),
+    a => a.character.toLowerCase() === character.toLowerCase() && a.skill.toLowerCase() === skill.toLowerCase(),
   )
+  const unlistedSkillWarning =
+    state.allowedSkills?.length && !state.allowedSkills.some(s => s.trim().toLowerCase() === skill.toLowerCase())
+      ? `${skill} is outside the suggested skills (${state.allowedSkills.join(", ")}); keep it if the narrative justifies a creative approach, or raise DC by +2.`
+      : undefined
   const attempt: SkillChallengeAttempt = {
-    character: input.character.trim(),
-    skill: input.skill.trim(),
+    character,
+    skill,
     total: input.total,
     dc,
     success,
@@ -195,6 +208,7 @@ export function recordSkillChallengeCheck(
     state: next,
     attempt,
     ...(repeatedSkillWarning ? { repeatedSkillWarning } : {}),
+    ...(unlistedSkillWarning ? { unlistedSkillWarning } : {}),
     ...(suggestedXpDifficulty ? { suggestedXpDifficulty } : {}),
     summaryLine: `Skill Challenge "${next.name}" · ${attempt.character} ${attempt.skill} ${attempt.total} vs DC ${dc} -> ${success ? "success" : "failure"}${outcomeTag}`,
   }

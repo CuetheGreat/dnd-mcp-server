@@ -422,24 +422,35 @@ export function generateMerchantStock(
 
   if (magicSlots > 0) {
     const allowedRarities = new Set(spec.magicRarity)
+    const seenMagic = new Set<string>()
     // Derive magic item value directly from RARITY_VALUE_GP (O(1), zero disk lookups across 360+ items).
     const allMagicPool = listMagicItems()
       .filter(m => allowedRarities.has(m.rarity.toLowerCase()))
+      .filter(m => {
+        const key = m.name.toLowerCase()
+        if (seenMagic.has(key)) return false
+        seenMagic.add(key)
+        return true
+      })
       .map(m => ({ name: m.name, rarity: m.rarity, value: RARITY_VALUE_GP[m.rarity.toLowerCase()] }))
       .filter((m): m is { name: string; rarity: string; value: number } => m.value !== undefined && m.value <= spec.maxGp * 2)
     const magicRe = MAGIC_MERCHANT_FILTERS[merchantType]
     const typedMagicPool = magicRe ? allMagicPool.filter(m => magicRe.test(m.name)) : allMagicPool
     const magicPool = typedMagicPool.length > 0 ? typedMagicPool : allMagicPool
-    const magicPicked = pickDistinct(magicPool, magicSlots, rng)
-    for (const m of magicPicked) {
-      if (!stock.some(s => s.itemName === m.name)) {
-        stock.push({
-          itemName: m.name,
-          price: toShopPrice(m.name, m.value),
-          catalogGp: m.value,
-          rarity: m.rarity,
-        })
-      }
+    const magicCandidates = pickDistinct(magicPool, Math.min(magicPool.length, magicSlots + 3), rng)
+    let addedMagic = 0
+    for (const m of magicCandidates) {
+      if (addedMagic >= magicSlots) break
+      if (stock.some(s => s.itemName === m.name)) continue
+      const catalogGp = itemValueInGold(m.name)
+      if (catalogGp === undefined || catalogGp <= 0 || catalogGp > spec.maxGp * 2) continue
+      stock.push({
+        itemName: m.name,
+        price: toShopPrice(m.name, catalogGp),
+        catalogGp,
+        rarity: m.rarity,
+      })
+      addedMagic++
     }
   }
 

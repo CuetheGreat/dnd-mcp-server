@@ -135,6 +135,8 @@ import {
 } from "./encounterService.js"
 import { campaignView, characterView, encounterView, partyView } from "./views.js"
 import {
+  HEALING_SURGE_RESOURCE,
+  clearPartyHealingSurges,
   expandCombatantsWithParty,
   assertCanRest,
   partyLongRest,
@@ -154,7 +156,6 @@ import { loadRecentPicks, rememberPicks, saveRecentPicks, section, withSection }
 import { CAMPAIGN_TONES } from "./campaignTone.js"
 import {
   findCondition,
-  findMonster,
   findMonsterExact,
   validateShopStock,
 } from "./srd.js"
@@ -1658,17 +1659,17 @@ server.registerTool(
           `Healing Surge allows spending at most half your hit dice (${maxSurgeDice} at level ${character.level ?? 1}); requested ${count}.`,
         )
       }
-      const existingSurge = character.getResource("Healing Surge")
+      const existingSurge = character.getResource(HEALING_SURGE_RESOURCE)
       if (existingSurge && existingSurge.current < 1) {
         throw new Error(`${character.name} has already used Healing Surge since their last short or long rest.`)
       }
     }
     const result = character.spendHitDice(count, resolveHitDieSize(character, hitDieSize), { roll })
     if (healingSurgesOn) {
-      if (!character.getResource("Healing Surge")) {
-        character.addResource("Healing Surge", 1, "both")
+      if (!character.getResource(HEALING_SURGE_RESOURCE)) {
+        character.addResource(HEALING_SURGE_RESOURCE, 1, "both")
       }
-      character.useResource("Healing Surge", 1)
+      character.useResource(HEALING_SURGE_RESOURCE, 1)
       commitAction?.()
     }
     saveAndSync(character)
@@ -1705,7 +1706,9 @@ server.registerTool(
       const campaign = loadCampaign()
       expiredCampaignEffects = campaign.expireEffectsOnRest("short", {
         targets: [character.name],
-        includeParty: campaign.partyMembers.length <= 1,
+        includeParty:
+          campaign.partyMembers.length === 0 ||
+          (campaign.partyMembers.length === 1 && campaign.hasPartyMember(character.name)),
       })
       if (expiredCampaignEffects.length > 0) saveCampaign(campaign, false)
     }
@@ -1740,7 +1743,9 @@ server.registerTool(
       const campaign = loadCampaign()
       expiredCampaignEffects = campaign.expireEffectsOnRest("long", {
         targets: [character.name],
-        includeParty: campaign.partyMembers.length <= 1,
+        includeParty:
+          campaign.partyMembers.length === 0 ||
+          (campaign.partyMembers.length === 1 && campaign.hasPartyMember(character.name)),
       })
       if (expiredCampaignEffects.length > 0) saveCampaign(campaign, false)
     }
@@ -2140,7 +2145,11 @@ server.registerTool(
   },
   async ({ name, hitDieSize, roll, subclass, featChoice, abilityScoreIncrease, featAbilityChoice }) => {
     const character = loadOrThrow(name)
-    const maxHp = Boolean(campaignExists() && loadCampaign().soloRules?.maxHpPerLevel)
+    const activeCamp = campaignExists() ? loadCampaign() : null
+    const maxHp = Boolean(
+      activeCamp?.soloRules?.maxHpPerLevel &&
+      (activeCamp.partyMembers.length === 0 || activeCamp.hasPartyMember(character.name)),
+    )
     const result = resolveLevelUp(character, {
       hitDieSize,
       roll,
@@ -2535,7 +2544,7 @@ server.registerTool(
   },
   async ({ name, delta }) => {
     assertEncounterActive(currentEncounter)
-    const combatant = adjustHpInEncounter(currentEncounter, name, delta)
+    const combatant = adjustHpInEncounter(currentEncounter, name, delta, { partyMembers: activePartyMembers() })
     return reply(hpText(combatant.name, combatant.hp, combatant.maxHp), combatant)
   },
 )
@@ -2633,7 +2642,7 @@ server.registerTool(
   },
   async input => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = generateEncounterMap(currentEncounter, input)
+    const { line, ...result } = generateEncounterMap(currentEncounter, { ...input, partyMembers: activePartyMembers() })
     return reply(line, result)
   },
 )
@@ -2655,7 +2664,7 @@ server.registerTool(
       nearbyCover: z.boolean().optional().describe("Override whether cover is reachable this turn"),
       nearbyTerrainFeature: z.string().max(160).optional().describe("Optional nearby interactive terrain feature description"),
       leaderCharismaMod: z.number().int().min(-5).max(10).optional().describe("Optional allied commander CHA modifier for morale rally checks"),
-      allyWisdomScore: z.number().int().min(1).max(30).optional().describe("Optional Wisdom score DC for rally checks (default 10)"),
+      allyWisdomScore: z.number().int().min(1).max(30).optional().describe("Optional ally Wisdom score for rally checks (higher WIS = cooler head / lower DC; default 10 -> DC 12)"),
     }).strict(),
   },
   async ({ combatantName, role, hasRanged, hasSpecial, nearbyCover, nearbyTerrainFeature, leaderCharismaMod, allyWisdomScore }) => {
@@ -2675,7 +2684,7 @@ server.registerTool(
     let inferredSpecial = false
     if (combatant.monsterName) {
       try {
-        const m = findMonster(combatant.monsterName) as {
+        const m = findMonsterExact(combatant.monsterName) as {
           type?: string
           intelligence?: number
           actions?: { name?: string; desc?: string }[]
@@ -2691,21 +2700,38 @@ server.registerTool(
       } catch {
         // ad-hoc or non-SRD monster
       }
+    } else if (combatant.isPersistedCharacter) {
+      try {
+        const villainSheet = loadOrThrow(combatant.name)
+        creatureType = "humanoid"
+        intelligence = villainSheet.abilityScores.int
+        inferredRanged = villainSheet.inventory.some(
+          i => i.equipped && /\bbow\b|\bcrossbow\b|\bsling\b|\bdart\b|\bjavelin\b/i.test(i.name),
+        )
+        inferredSpecial = villainSheet.spells.length > 0 || villainSheet.resources.some(r => r.current > 0)
+      } catch {
+        // ignore
+      }
     }
     const alliesStanding = currentEncounter.combatants.filter(c => isEnemy(c) && c.hp > 0 && !c.isDead).length
     const enemyCasterConcentrating = currentEncounter.combatants.some(
       c => !isEnemy(c) && c.hp > 0 && Boolean(c.concentratingOn),
     )
     const mapObjects = currentEncounter.battleMap?.objects ?? []
-    const detectedCover = nearbyCover ?? mapObjects.some(o => o.kind === "pillar" || o.kind === "wall" || o.kind === "prop")
-    const tacticalFeatures = mapObjects.filter(o => o.label && (o.kind !== "marker" || Boolean(o.effect)))
+    const gridScale = currentEncounter.battleMap?.config.gridScale ?? 5
+    const reachCells = Math.max(4, Math.ceil(((combatant.speed ?? 30) + 5) / gridScale))
+    const objDistCells = (o: (typeof mapObjects)[number]) =>
+      combatant.position
+        ? Math.hypot(o.x + o.widthCells / 2 - (combatant.position.x + 0.5), o.y + o.heightCells / 2 - (combatant.position.y + 0.5))
+        : 0
+    const reachableObjects = combatant.position
+      ? mapObjects.filter(o => objDistCells(o) <= reachCells)
+      : mapObjects
+    const detectedCover = nearbyCover ?? reachableObjects.some(o => o.kind === "pillar" || o.kind === "wall" || o.kind === "prop")
+    const tacticalFeatures = reachableObjects.filter(o => o.label && (o.kind !== "marker" || Boolean(o.effect)))
     const nearestFeature =
       combatant.position && tacticalFeatures.length > 1
-        ? tacticalFeatures.reduce((best, cur) => {
-            const dist = (o: typeof cur) =>
-              Math.hypot(o.x + o.widthCells / 2 - (combatant.position!.x + 0.5), o.y + o.heightCells / 2 - (combatant.position!.y + 0.5))
-            return dist(cur) < dist(best) ? cur : best
-          })
+        ? tacticalFeatures.reduce((best, cur) => (objDistCells(cur) < objDistCells(best) ? cur : best))
         : tacticalFeatures[0]
     const detectedTerrain =
       nearbyTerrainFeature ??
@@ -2749,7 +2775,7 @@ server.registerTool(
   },
   async ({ combatantName, x, y }) => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = moveTokenInEncounter(currentEncounter, combatantName, x, y)
+    const { line, ...result } = moveTokenInEncounter(currentEncounter, combatantName, x, y, { partyMembers: activePartyMembers() })
     return reply(line, result)
   },
 )
@@ -2806,7 +2832,7 @@ server.registerTool(
   },
   async input => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = updateEncounterFog(currentEncounter, input)
+    const { line, ...result } = updateEncounterFog(currentEncounter, { ...input, partyMembers: activePartyMembers() })
     return reply(line, result)
   },
 )
@@ -2884,7 +2910,7 @@ server.registerTool(
   },
   async input => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = generateEncounterMap(currentEncounter, { ...input, autoPlace: true })
+    const { line, ...result } = generateEncounterMap(currentEncounter, { ...input, autoPlace: true, partyMembers: activePartyMembers() })
     return reply(line, result)
   },
 )
@@ -2903,7 +2929,7 @@ server.registerTool(
   },
   async ({ name, x, y }) => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = moveTokenInEncounter(currentEncounter, name, x, y)
+    const { line, ...result } = moveTokenInEncounter(currentEncounter, name, x, y, { partyMembers: activePartyMembers() })
     return reply(line, result)
   },
 )
@@ -2933,7 +2959,7 @@ server.registerTool(
   },
   async input => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = updateEncounterFog(currentEncounter, input)
+    const { line, ...result } = updateEncounterFog(currentEncounter, { ...input, partyMembers: activePartyMembers() })
     return reply(line, result)
   },
 )
@@ -3187,12 +3213,20 @@ server.registerTool(
     if (chaos !== undefined) campaign.setChaos(chaos)
     if (mcguffinChance !== undefined) campaign.setMcGuffinChance(mcguffinChance)
     if (setting !== undefined) campaign.setSetting(setting)
+    const prevBennies = campaign.soloRules?.benniesPerSession ?? 0
+    const prevHealingSurges = Boolean(campaign.soloRules?.healingSurges)
     if (fateRollsEnabled !== undefined) campaign.setFateRollsEnabled(fateRollsEnabled)
     if (soloRules !== undefined) campaign.setSoloRules(soloRules)
     saveCampaign(campaign, false)
-    const benniesSynced = soloRules?.benniesPerSession !== undefined
-      ? syncPartyBennies(campaign, { resetToFull: true })
-      : []
+    const nextBennies = campaign.soloRules?.benniesPerSession ?? 0
+    const benniesSynced =
+      soloRules?.benniesPerSession !== undefined && nextBennies !== prevBennies
+        ? syncPartyBennies(campaign, { resetToFull: true })
+        : []
+    const healingSurgesCleared =
+      prevHealingSurges && !campaign.soloRules?.healingSurges
+        ? clearPartyHealingSurges(campaign)
+        : []
     return json({
       ...(campaign.setting ? { setting: campaign.setting } : {}),
       stakes: campaign.stakes,
@@ -3203,6 +3237,7 @@ server.registerTool(
       fateRollsEnabled: Boolean(campaign.fateRollsEnabled),
       ...(campaign.soloRules ? { soloRules: campaign.soloRules } : {}),
       ...(benniesSynced.length ? { benniesSynced } : {}),
+      ...(healingSurgesCleared.length ? { healingSurgesCleared } : {}),
     })
   },
 )
@@ -4102,17 +4137,23 @@ server.registerTool(
       const res = rollSkillChallenge({ environment: input.environment, partyLevel: resolvedLevel ?? 1 })
       return reply(res.summaryLine, res)
     }
+    if (input.action === "status") {
+      const campaign = loadCampaign()
+      return json({ activeSkillChallenge: campaign.activeSkillChallenge ?? null })
+    }
     return withCampaign(campaign => {
-      if (input.action === "status") {
-        return json({ activeSkillChallenge: campaign.activeSkillChallenge ?? null })
-      }
       if (input.action === "end") {
         const prev = campaign.activeSkillChallenge ?? null
         campaign.activeSkillChallenge = undefined
         return json({ cleared: Boolean(prev), previous: prev })
       }
       if (input.action === "start") {
-        if (!input.name || !input.stakes) {
+        if (campaign.activeSkillChallenge?.status === "active") {
+          throw new Error(
+            `An extended skill challenge "${campaign.activeSkillChallenge.name}" is already active (${campaign.activeSkillChallenge.successes}/${campaign.activeSkillChallenge.targetSuccesses} successes, ${campaign.activeSkillChallenge.failures}/${campaign.activeSkillChallenge.maxFailures} failures). Finish it or clear it with action: "end" first.`,
+          )
+        }
+        if (!input.name?.trim() || !input.stakes?.trim()) {
           throw new Error('skill_challenge action "start" requires both `name` and `stakes`.')
         }
         const state = startExtendedSkillChallenge({
@@ -4132,8 +4173,8 @@ server.registerTool(
       if (!campaign.activeSkillChallenge) {
         throw new Error('No active extended skill challenge. Start one with skill_challenge action: "start" first.')
       }
-      if (!input.character || !input.skill || input.total === undefined) {
-        throw new Error('skill_challenge action "record" requires `character`, `skill`, and `total`.')
+      if (!input.character?.trim() || !input.skill?.trim() || input.total === undefined) {
+        throw new Error('skill_challenge action "record" requires non-empty `character`, `skill`, and `total`.')
       }
       const recorded = recordSkillChallengeCheck(campaign.activeSkillChallenge, {
         character: input.character,
@@ -4170,13 +4211,14 @@ server.registerTool(
     }).strict(),
   },
   async ({ action, clue, quest, points, spendKind, reason }) => {
+    if (action === "status") {
+      const campaign = loadCampaign()
+      const filtered = quest
+        ? campaign.discoveredClues.filter(c => c.quest?.toLowerCase() === quest.trim().toLowerCase())
+        : campaign.discoveredClues
+      return json({ cluePoints: campaign.cluePoints, clues: filtered })
+    }
     return withCampaign(campaign => {
-      if (action === "status") {
-        const filtered = quest
-          ? campaign.discoveredClues.filter(c => c.quest?.toLowerCase() === quest.trim().toLowerCase())
-          : campaign.discoveredClues
-        return json({ cluePoints: campaign.cluePoints, clues: filtered })
-      }
       if (action === "award") {
         if (!clue?.trim()) throw new Error('clue_points action "award" requires `clue`.')
         const pts = points ?? 1
@@ -4253,7 +4295,12 @@ server.registerTool(
         })
       }
       const targetChar = character?.trim() || campaign?.partyMembers[0] || "Party"
-      const result = rollDailyFate(targetChar, { ...(forceKind ? { forceKind } : {}) })
+      let fateLevel = partyLevel
+      if (fateLevel === undefined && campaign) {
+        const party = campaignParty(campaign)
+        if (party.length > 0) fateLevel = averagePartyLevel(party)
+      }
+      const result = rollDailyFate(targetChar, { ...(forceKind ? { forceKind } : {}), partyLevel: fateLevel ?? 1 })
       return reply(result.summaryLine, result)
     }
     const activeCamp = campaignExists() ? loadCampaign() : null
@@ -4316,18 +4363,23 @@ server.registerTool(
     const campaign = campaignExists() ? loadCampaign() : null
     if (input.action === "settlement") {
       const res = generateSettlement({ name: input.name, size: input.size, lawStrictness: input.lawStrictness })
-      if (input.saveLocation && campaign) {
-        const desc = `${res.profile.size.replace("_", " ")} (pop ~${res.profile.population}, law: ${res.profile.lawStrictness}). ${res.profile.notableFeature ?? ""}`.trim()
-        const existing = campaign.locations.find(
-          l => l.name.trim().toLowerCase() === res.name.trim().toLowerCase(),
-        )
-        campaign.upsertLocation(res.name, {
-          ...(existing?.description ? {} : { description: desc }),
-          settlement: res.profile,
-        })
-        saveCampaign(campaign, false)
+      let warning: string | undefined
+      if (input.saveLocation) {
+        if (campaign) {
+          const desc = `${res.profile.size.replace("_", " ")} (pop ~${res.profile.population}, law: ${res.profile.lawStrictness}). ${res.profile.notableFeature ?? ""}`.trim()
+          const existing = campaign.locations.find(
+            l => l.name.trim().toLowerCase() === res.name.trim().toLowerCase(),
+          )
+          campaign.upsertLocation(res.name, {
+            ...(existing?.description ? {} : { description: desc }),
+            settlement: res.profile,
+          })
+          saveCampaign(campaign, false)
+        } else {
+          warning = `No active campaign found; settlement "${res.name}" was generated but not saved.`
+        }
       }
-      return reply(res.summaryLine, res)
+      return reply(res.summaryLine, { ...res, ...(warning ? { warning } : {}) })
     }
     if (input.action === "district_event") {
       const loc = input.name && campaign
@@ -4363,7 +4415,10 @@ server.registerTool(
       itemCount: input.itemCount,
     })
     let attachedNpc: string | undefined
-    if (input.attachToNpc?.trim() && campaign) {
+    if (input.attachToNpc?.trim()) {
+      if (!campaign) {
+        throw new Error(`Cannot attach merchant stock to "${input.attachToNpc.trim()}" because no campaign is active.`)
+      }
       const shopEntries = res.stock.map(s => ({ itemName: s.itemName, price: s.price }))
       const wanted = input.attachToNpc.trim().toLowerCase()
       const npcMatch = campaign.npcs.find(n => n.name.trim().toLowerCase() === wanted)
@@ -4396,7 +4451,7 @@ server.registerTool(
       activity: z.enum(DOWNTIME_ACTIVITIES).optional().describe('For action "activity": downtime activity type'),
       days: z.number().int().min(1).max(365).optional().describe('For action "activity": number of days spent'),
       lifestyle: z.enum(LIFESTYLES).default("modest").describe('Living expenses tier (squalid..aristocratic)'),
-      checkTotal: z.number().int().min(-10).max(50).optional().describe("Optional skill/tool check total (rolls d20+2 if omitted)"),
+      checkTotal: z.number().int().min(-10).max(50).optional().describe("Optional skill/tool check total (derives modifier from saved character sheet if omitted, else +2)"),
       itemOrTopic: z.string().max(160).optional().describe("Optional item crafted, research topic, language/tool trained, etc."),
       advanceClock: z.boolean().default(true).describe("Advance campaign worldClock by `days` when initialized (pass false for 2nd/3rd party members during parallel party downtime so the clock advances only once)"),
       applyGold: z.boolean().default(true).describe("Adjust character gold on their saved sheet by netGoldGp"),
@@ -4407,10 +4462,11 @@ server.registerTool(
     }).strict(),
   },
   async input => {
+    if (input.action === "faction_status") {
+      const campaign = loadCampaign()
+      return json({ factions: campaign.factions })
+    }
     return withCampaign(campaign => {
-      if (input.action === "faction_status") {
-        return json({ factions: campaign.factions })
-      }
       if (input.action === "adjust_renown") {
         if (!input.faction?.trim()) throw new Error('run_downtime action "adjust_renown" requires `faction`.')
         const standing = campaign.upsertFaction(input.faction, {
@@ -4426,6 +4482,9 @@ server.registerTool(
       assertCanRest(currentEncounter)
       const trimmedChar = input.character.trim()
       const loadedChar = exists(trimmedChar) ? loadOrThrow(trimmedChar) : null
+      if (input.activity === "recuperate" && loadedChar && (loadedChar.isDead() || loadedChar.hp <= 0)) {
+        throw new Error(`"${loadedChar.name}" is dead or at 0 HP and cannot recuperate until healed to at least 1 HP.`)
+      }
       const res = resolveDowntimeActivity({
         character: trimmedChar,
         activity: input.activity,
@@ -4455,7 +4514,8 @@ server.registerTool(
           goldAfter = char.gold
           charChanged = true
         }
-        if (res.activity === "recuperate" && !char.isDead() && char.hp > 0) {
+        if (res.activity === "recuperate") {
+          const prevConc = char.concentration
           char.longRest()
           // Multi-day recuperation clears up to `days` levels of Exhaustion (longRest already removed 1).
           if (res.days > 1 && char.exhaustionLevel() > 0) {
@@ -4468,6 +4528,9 @@ server.registerTool(
             exhaustionLevel: char.exhaustionLevel(),
           }
           charChanged = true
+          if (prevConc) {
+            clearSustainedSpellEffect(char.name, prevConc, { partyMembers: campaign.partyMembers })
+          }
         }
         if (charChanged) saveAndSync(char)
       } else if (input.applyGold || res.activity === "recuperate") {
@@ -4477,25 +4540,31 @@ server.registerTool(
       let timeView: ReturnType<typeof worldClockView> | undefined
       let crossedFestivals: string[] | undefined
       let expiredEffects: string[] = []
-      let expiredCampaignEffects: ReturnType<Campaign["expireEffectsOnRest"]> = []
       let fateHint: string | undefined
-      if (input.advanceClock && campaign.worldClock) {
-        const adv = campaign.advanceWorldClock({ days: res.days })
-        timeView = adv.view
-        if (adv.crossedFestivals.length) crossedFestivals = adv.crossedFestivals
+      if (input.advanceClock) {
+        if (campaign.worldClock) {
+          const adv = campaign.advanceWorldClock({ days: res.days })
+          timeView = adv.view
+          if (adv.crossedFestivals.length) crossedFestivals = adv.crossedFestivals
+          if (campaign.fateRollsEnabled) {
+            fateHint = `${res.days} day(s) passed with fateRollsEnabled: consider rolling daily Fate checks (roll_boon_bane action: fate).`
+          }
+        }
         expiredEffects = expireTemporaryEffects({
           maxDurationMinutes: res.days * 24 * 60,
           partyMembers: campaign.partyMembers,
           encounter: currentEncounter,
         })
-        expiredCampaignEffects = campaign.expireEffectsOnRest("long", {
-          targets: [res.character],
-          includeParty: true,
-        })
-        if (campaign.fateRollsEnabled) {
-          fateHint = `${res.days} day(s) passed with fateRollsEnabled: consider rolling daily Fate checks (roll_boon_bane action: fate).`
-        }
       }
+      // Always expire this character's short/long-rest campaign effects across multi-day downtime
+      // (even during parallel party downtime with advanceClock: false or when worldClock is unset).
+      const expiredCampaignEffects = campaign.expireEffectsOnRest("long", {
+        targets: [res.character],
+        includeParty:
+          input.advanceClock ||
+          campaign.partyMembers.length === 0 ||
+          (campaign.partyMembers.length === 1 && campaign.hasPartyMember(res.character)),
+      })
 
       let factionUpdated: ReturnType<typeof campaign.upsertFaction> | undefined
       if (input.faction?.trim() && res.renownDelta !== 0) {

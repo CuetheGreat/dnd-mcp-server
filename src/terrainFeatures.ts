@@ -8,9 +8,47 @@
  * Pure module: no MCP or transport imports.
  */
 
+import { normalizeTokenSize, tokenOccupiedSpan } from "./map/geometry.js"
 import { getMapCell, type MapGrid } from "./map/mapGenerator.js"
 import type { GridPosition, MapObject, MapObjectKind, MapTheme, RoomRect } from "./map/types.js"
 import { loadToolboxDefaults, readLocalToolboxFile, type TerrainFeatureSpec } from "./toolboxStore.js"
+
+const VALID_OBJECT_KINDS = new Set<MapObjectKind>([
+  "wall",
+  "door",
+  "pillar",
+  "difficult_terrain",
+  "water",
+  "fire",
+  "trap",
+  "prop",
+  "marker",
+])
+
+function isTerrainFeatureSpec(item: unknown): item is TerrainFeatureSpec {
+  if (!item || typeof item !== "object") return false
+  const f = item as Record<string, unknown>
+  return (
+    typeof f.label === "string" &&
+    f.label.trim().length > 0 &&
+    typeof f.kind === "string" &&
+    VALID_OBJECT_KINDS.has(f.kind as MapObjectKind) &&
+    typeof f.widthCells === "number" &&
+    Number.isInteger(f.widthCells) &&
+    f.widthCells >= 1 &&
+    f.widthCells <= 10 &&
+    typeof f.heightCells === "number" &&
+    Number.isInteger(f.heightCells) &&
+    f.heightCells >= 1 &&
+    f.heightCells <= 10 &&
+    typeof f.effect === "string" &&
+    f.effect.trim().length > 0
+  )
+}
+
+export interface OccupiedFootprint extends GridPosition {
+  sizeCategory?: string
+}
 
 export interface PlacedTerrainFeature {
   id: string
@@ -43,10 +81,13 @@ function mulberry32(seedNum: number): () => number {
   }
 }
 
-function featuresForTheme(theme: MapTheme): TerrainFeatureSpec[] {
-  const local = readLocalToolboxFile<Record<string, TerrainFeatureSpec[]>>("terrain-features.json")
+function featuresForTheme(theme: MapTheme, dataRoot?: string): TerrainFeatureSpec[] {
+  const local = readLocalToolboxFile<Record<string, unknown>>("terrain-features.json", dataRoot)
   const localTheme = local?.[theme]
-  if (Array.isArray(localTheme) && localTheme.length > 0) return localTheme
+  if (Array.isArray(localTheme)) {
+    const valid = localTheme.filter(isTerrainFeatureSpec)
+    if (valid.length > 0) return valid
+  }
   const defaults = loadToolboxDefaults().terrainFeatures
   return defaults[theme] ?? defaults.stone
 }
@@ -59,7 +100,7 @@ function footprintFits(
   h: number,
   blocked: Set<string>,
 ): boolean {
-  if (x < 1 || y < 1 || x + w > grid.w - 1 || y + h > grid.h - 1) return false
+  if (w < 1 || h < 1 || x < 1 || y < 1 || x + w > grid.w - 1 || y + h > grid.h - 1) return false
   for (let dy = 0; dy < h; dy++) {
     for (let dx = 0; dx < w; dx++) {
       if (getMapCell(grid, x + dx, y + dy) !== 1) return false
@@ -71,7 +112,8 @@ function footprintFits(
 
 /**
  * Places up to `count` biome-matched interactive MapObjects on walkable floor cells,
- * keeping clear of occupied token footprints and spacing features apart cleanly.
+ * keeping clear of occupied token footprints (including Large/Huge/Gargantuan spans)
+ * and spacing features apart cleanly.
  */
 export function seedBattlefieldFeatures(
   grid: MapGrid,
@@ -79,21 +121,23 @@ export function seedBattlefieldFeatures(
   theme: MapTheme,
   count: number,
   seed: string,
-  occupiedPositions: GridPosition[] = [],
+  occupiedPositions: OccupiedFootprint[] = [],
+  dataRoot?: string,
 ): { objects: MapObject[]; features: PlacedTerrainFeature[] } {
   const targetCount = Math.max(0, Math.min(6, Math.round(count)))
   if (targetCount === 0) return { objects: [], features: [] }
 
   const rng = mulberry32(hashSeed(`${seed}:terrain:${theme}`))
-  const pool = [...featuresForTheme(theme)]
+  const pool = [...featuresForTheme(theme, dataRoot)]
   const objects: MapObject[] = []
   const features: PlacedTerrainFeature[] = []
 
-  // Keep a 1-cell halo around placed combatants so hazards never drop right on top of a spawn.
+  // Keep a 1-cell halo around every cell of each placed combatant's footprint so hazards never drop on a spawn.
   const blocked = new Set<string>()
   for (const pos of occupiedPositions) {
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
+    const span = tokenOccupiedSpan(normalizeTokenSize(pos.sizeCategory))
+    for (let dy = -1; dy <= span; dy++) {
+      for (let dx = -1; dx <= span; dx++) {
         blocked.add(`${pos.x + dx},${pos.y + dy}`)
       }
     }

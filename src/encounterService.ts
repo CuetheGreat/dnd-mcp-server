@@ -1503,7 +1503,7 @@ export function castSpell(
   const knownSpellEffect = !spell.healing && spell.action.toHit === undefined && !spell.action.dc && spell.action.damage.length === 0
     ? KNOWN_COMBAT_EFFECTS.find(e => e.name.toLowerCase() === spell.name.toLowerCase())
     : undefined
-  const isParty = inFight && encounter ? partyCombatantFilter(encounter) : () => true
+  const isParty = inFight && encounter ? partyCombatantFilter(encounter, input.partyMembers) : () => true
 
   if (knownSpellEffect) {
     const effectTargets = targets.length > 0 ? targets : (knownSpellEffect.selfDefault ? [caster.name] : [])
@@ -1749,12 +1749,17 @@ async function runWithSavedEncounter<T>(
  * character goes through their sheet's rules (temp HP, death saves) like any other damage. A change,
  * not a target value, so two quick clicks count twice.
  */
-export function adjustHpInEncounter(encounter: Encounter, name: string, delta: number): Combatant {
+export function adjustHpInEncounter(
+  encounter: Encounter,
+  name: string,
+  delta: number,
+  options?: { partyMembers?: string[] },
+): Combatant {
   const { maxHp } = encounter.combatantNamed(name)
   if (!Number.isInteger(delta) || Math.abs(delta) > maxHp) {
     throw new Error(`An HP adjustment for ${name} must be a whole number of at most ${maxHp} either way, got ${delta}.`)
   }
-  if (delta < 0) return applyEncounterDamage(encounter, name, -delta)
+  if (delta < 0) return applyEncounterDamage(encounter, name, -delta, options)
   if (delta > 0) return healInEncounter(encounter, name, delta)
   return encounter.combatantNamed(name)
 }
@@ -2242,6 +2247,8 @@ export interface GenerateEncounterMapOptions extends GenerateMapInput {
   revealPartyRadiusFt?: number
   /** Optional count (0-6) of biome-matched interactive tactical terrain features to place as MapObjects. */
   terrainFeatures?: number
+  /** Optional campaign partyMembers roster so saved-sheet villains aren't placed with the party or given party LOS. */
+  partyMembers?: string[]
 }
 
 /** Generate and attach a procedural battle map to the active encounter, optionally auto-placing tokens and initial fog. */
@@ -2272,7 +2279,12 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
   const autoPlace = options.autoPlace ?? true
   const placed: Record<string, { x: number; y: number }> = {}
   if (autoPlace) {
-    const isParty = (c: Combatant) => c.isPersistedCharacter || c.team?.toLowerCase() === "party"
+    const hasPersisted = encounter.combatants.some(c => c.isPersistedCharacter)
+    const partyFilter = partyCombatantFilter(encounter, options.partyMembers)
+    const isParty = (c: Combatant) =>
+      hasPersisted
+        ? partyFilter(c) || (!c.isPersistedCharacter && c.team?.toLowerCase() === "party")
+        : c.team?.toLowerCase() === "party"
     const placements = autoPlaceCombatants(
       generated.grid,
       generated.rooms,
@@ -2294,7 +2306,9 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
   }
 
   const featureCount = options.terrainFeatures ?? 0
-  const occupied = encounter.combatants.map(c => c.position).filter((p): p is { x: number; y: number } => Boolean(p))
+  const occupied = encounter.combatants
+    .filter((c): c is Combatant & { position: { x: number; y: number } } => Boolean(c.position))
+    .map(c => ({ x: c.position.x, y: c.position.y, sizeCategory: c.sizeCategory }))
   const seeded = featureCount > 0
     ? seedBattlefieldFeatures(generated.grid, generated.rooms, generated.config.theme, featureCount, seed, occupied)
     : { objects: [], features: [] }
@@ -2305,7 +2319,7 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
   // Reveal initial LOS fog AFTER terrain features are inserted so blocking walls/doors clip vision immediately.
   if (state.fog.enabled) {
     const radiusFt = options.revealPartyRadiusFt ?? 30
-    revealFogAroundParty(encounter, radiusFt)
+    revealFogAroundParty(encounter, radiusFt, options.partyMembers)
   }
 
   const line =
@@ -2330,7 +2344,7 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
  * explored terrain memory (`exploredCells` / `exploredRects`), respecting map walls and placed
  * `wall`/`door` objects while honoring explicit DM manual `fog.revealed` regions.
  */
-function computePartyFogVisibility(encounter: Encounter, radiusOverrideFt?: number) {
+function computePartyFogVisibility(encounter: Encounter, radiusOverrideFt?: number, partyMembers?: string[]) {
   const map = encounter.battleMap
   if (!map) throw new Error("No battle map is active for this encounter. Call encounter_generate_map first.")
   const grid = generateBattleMap(map.config).grid
@@ -2338,7 +2352,7 @@ function computePartyFogVisibility(encounter: Encounter, radiusOverrideFt?: numb
   const h = map.config.heightCells
   const radiusFt = radiusOverrideFt ?? map.fog.visionRadiusFt ?? 30
   const radiusCells = Math.max(1, Math.ceil(radiusFt / map.config.gridScale))
-  const isParty = partyCombatantFilter(encounter)
+  const isParty = partyCombatantFilter(encounter, partyMembers)
 
   const placedParty = encounter.combatants.filter(c => c.position && isParty(c))
   const consciousParty = placedParty.filter(c => c.hp > 0)
@@ -2385,18 +2399,24 @@ function computePartyFogVisibility(encounter: Encounter, radiusOverrideFt?: numb
 }
 
 /** Reveal LOS-clipped fog regions around every placed party member (default 30 ft radius), persisting them in explored terrain memory. */
-export function revealFogAroundParty(encounter: Encounter, radiusFt = 30): FogRect[] {
+export function revealFogAroundParty(encounter: Encounter, radiusFt = 30, partyMembers?: string[]): FogRect[] {
   const map = encounter.battleMap
   if (!map) throw new Error("No battle map is active for this encounter. Call encounter_generate_map first.")
   map.fog.visionRadiusFt = radiusFt
-  const { losCells, exploredCells } = computePartyFogVisibility(encounter, radiusFt)
+  const { losCells, exploredCells } = computePartyFogVisibility(encounter, radiusFt, partyMembers)
   map.fog.explored = packCellsToRects(exploredCells, map.config.widthCells, map.config.heightCells, "exp")
   encounter.version++
   return packCellsToRects(losCells, map.config.widthCells, map.config.heightCells, "fog")
 }
 
 /** Place or move a combatant on the active battle map, reporting feet moved, Difficult Terrain cost, Opportunity Attack triggers, distances, overlapping AoEs, and non-blocking terrain/overlap warnings. */
-export function moveTokenInEncounter(encounter: Encounter, name: string, x: number, y: number) {
+export function moveTokenInEncounter(
+  encounter: Encounter,
+  name: string,
+  x: number,
+  y: number,
+  options?: { partyMembers?: string[] },
+) {
   const map = encounter.battleMap
   if (!map) throw new Error("No battle map is active for this encounter. Call encounter_generate_map first.")
   const before = encounter.combatantNamed(name).position
@@ -2426,9 +2446,9 @@ export function moveTokenInEncounter(encounter: Encounter, name: string, x: numb
 
   // Auto-update party Line-of-Sight fog memory whenever a party token moves or is placed.
   if (map.fog.enabled) {
-    const isParty = partyCombatantFilter(encounter)
+    const isParty = partyCombatantFilter(encounter, options?.partyMembers)
     if (isParty(combatant) || !encounter.combatants.some(c => isParty(c))) {
-      revealFogAroundParty(encounter, map.fog.visionRadiusFt ?? 30)
+      revealFogAroundParty(encounter, map.fog.visionRadiusFt ?? 30, options?.partyMembers)
     }
   }
 
@@ -2622,6 +2642,7 @@ export interface FogUpdateInput {
   revealPartyRadiusFt?: number
   removeId?: string
   clear?: boolean
+  partyMembers?: string[]
 }
 
 /** Update fog-of-war state on the active battle map. */
@@ -2654,7 +2675,7 @@ export function updateEncounterFog(encounter: Encounter, input: FogUpdateInput) 
     actions.push(`revealed (${rect.x},${rect.y}) ${rect.w}×${rect.h}`)
   }
   if (input.revealPartyRadiusFt !== undefined) {
-    const rects = revealFogAroundParty(encounter, input.revealPartyRadiusFt)
+    const rects = revealFogAroundParty(encounter, input.revealPartyRadiusFt, input.partyMembers)
     actions.push(`revealed ${input.revealPartyRadiusFt} ft around ${rects.length} party token(s)`)
   }
   const line = `Fog of war: ${actions.length ? actions.join("; ") : map.fog.enabled ? "enabled" : "disabled"}`
@@ -2948,18 +2969,16 @@ export function buildBattleMapAppPayload(
 ) {
   const map = encounter.battleMap
   const mapSvg = map ? renderBattleMapSvg(map.config) : null
-  const aoeHits: Record<string, string[]> = {}
-  if (map) {
-    for (const aoe of map.aoes) {
-      aoeHits[aoe.id] = combatantsInAoe(encounter.combatants, aoe, map.config.gridScale).map(c => c.name)
-    }
-  }
   const isParty = partyCombatantFilter(encounter, options.partyMembers)
   const fogActive = Boolean(map?.fog.enabled)
-  const computedFog = fogActive && map ? computePartyFogVisibility(encounter) : null
+  const computedFog = fogActive && map ? computePartyFogVisibility(encounter, undefined, options.partyMembers) : null
   const isCellRevealed = (x: number, y: number): boolean => {
     if (!fogActive || !computedFog) return true
     return computedFog.activeCells.has(`${x},${y}`)
+  }
+  const isCellExplored = (x: number, y: number): boolean => {
+    if (!fogActive || !computedFog) return true
+    return computedFog.exploredCells.has(`${x},${y}`)
   }
   const isVisible = (c: Combatant | undefined): boolean => {
     if (!c) return false
@@ -2974,6 +2993,14 @@ export function buildBattleMapAppPayload(
   }
   const visibleByName = new Map(encounter.combatants.map(c => [c.name, isVisible(c)]))
   const partyByName = new Map(encounter.combatants.map(c => [c.name, isParty(c)]))
+  const aoeHits: Record<string, string[]> = {}
+  if (map) {
+    for (const aoe of map.aoes) {
+      aoeHits[aoe.id] = combatantsInAoe(encounter.combatants, aoe, map.config.gridScale)
+        .filter(c => visibleByName.get(c.name) ?? true)
+        .map(c => c.name)
+    }
+  }
 
   // Build tabletop-faithful player-facing combatant objects:
   // - Party members retain exact HP, AC, speed, and full turn economy.
@@ -3049,21 +3076,22 @@ export function buildBattleMapAppPayload(
       isPersistedCharacter: false,
       isParty: false,
       team: c.team,
-      conditions: c.conditions,
-      zone: c.zone,
+      ...(vis ? { conditions: c.conditions } : { conditions: [] }),
+      ...(vis ? { zone: c.zone } : {}),
       sizeCategory: vis ? c.sizeCategory : undefined,
       isDead: c.isDead,
       isDown: c.hp <= 0,
-      woundState,
+      woundState: vis ? woundState : (c.isDead ? "Dead" : "Unseen"),
       acDisplay,
       exactAcKnown,
       ...(exactAcKnown ? { ac: c.ac } : {}),
       ...(intel.exactSpeedKnown && c.speed !== undefined ? { speed: c.speed } : {}),
-      ...(c.tempHp ? { tempHp: c.tempHp, ...(c.tempHpSource ? { tempHpSource: c.tempHpSource } : {}) } : {}),
-      ...(c.concentratingOn ? { concentratingOn: c.concentratingOn } : {}),
+      ...(vis && c.tempHp ? { tempHp: c.tempHp, ...(c.tempHpSource ? { tempHpSource: c.tempHpSource } : {}) } : {}),
+      ...(vis && c.concentratingOn ? { concentratingOn: c.concentratingOn } : {}),
       ...(c.looted ? { looted: true } : {}),
-      ...(safeTurnState ? { turnState: safeTurnState } : {}),
-      ...(c.position ? { position: c.position } : {}),
+      ...(vis && safeTurnState ? { turnState: safeTurnState } : {}),
+      ...(vis && c.position ? { position: c.position } : {}),
+      ...(!vis && fogActive ? { hiddenInFog: true } : {}),
       playerIntel,
     }
   })
@@ -3109,12 +3137,24 @@ export function buildBattleMapAppPayload(
 
   const baseView = encounterView(encounter)
   const { menacePoints: _mp, menaceStep: _ms, battleMap: rawBattleMap, ...safeBaseView } = baseView
-  // Scrub hidden map objects (e.g. undiscovered traps) server-side so they never reach the player UI payload.
+  const isObjectFogVisible = (o: MapObject): boolean => {
+    if (!fogActive || !computedFog) return true
+    const w = o.widthCells || 1
+    const h = o.heightCells || 1
+    const check = o.kind === "trap" ? isCellRevealed : isCellExplored
+    for (let dy = 0; dy < h; dy++) {
+      for (let dx = 0; dx < w; dx++) {
+        if (check(o.x + dx, o.y + dy)) return true
+      }
+    }
+    return false
+  }
+  // Scrub hidden map objects (e.g. undiscovered traps) and unexplored fog features server-side so they never reach the player UI payload.
   const safeBattleMap = rawBattleMap
     ? {
         ...rawBattleMap,
         objects: rawBattleMap.objects
-          .filter(o => !o.hidden)
+          .filter(o => !o.hidden && isObjectFogVisible(o))
           .map(o => (o.kind === "trap" && o.hidden !== false ? { ...o, effect: undefined } : o)),
       }
     : undefined

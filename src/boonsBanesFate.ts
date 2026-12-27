@@ -37,10 +37,19 @@ export interface CampaignEffect {
   addedAt: string
 }
 
+const VALID_DURATIONS = new Set<EffectDuration>(["charges", "short_rest", "long_rest", "quest", "removable"])
+
 function isBoonBaneSpec(item: unknown): item is BoonBaneSpec {
   if (!item || typeof item !== "object") return false
   const e = item as Record<string, unknown>
-  return typeof e.name === "string" && typeof e.effect === "string" && typeof e.duration === "string"
+  return (
+    typeof e.name === "string" &&
+    e.name.trim().length > 0 &&
+    typeof e.effect === "string" &&
+    e.effect.trim().length > 0 &&
+    typeof e.duration === "string" &&
+    VALID_DURATIONS.has(e.duration as EffectDuration)
+  )
 }
 
 export function rollBoon(rng: Rng = Math.random, dataRoot?: string, partyLevel = 1): BoonBaneSpec {
@@ -160,13 +169,19 @@ const DELIVERY_METHODS = [
   "Tavern gossip or a freshly posted broadsheet in town",
 ]
 
+const nonEmptyStrings = (arr: unknown): string[] =>
+  Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : []
+
 function loadFateTables(dataRoot?: string): FateTablePack {
   const local = readLocalToolboxFile<Partial<FateTablePack>>("fate-events.json", dataRoot)
   const defaults = loadToolboxDefaults().fateEvents as FateTablePack
+  const localCat = nonEmptyStrings(local?.cataclysm)
+  const localNeu = nonEmptyStrings(local?.neutral)
+  const localMir = nonEmptyStrings(local?.miracle)
   return {
-    cataclysm: Array.isArray(local?.cataclysm) && local.cataclysm.length ? local.cataclysm : defaults.cataclysm,
-    neutral: Array.isArray(local?.neutral) && local.neutral.length ? local.neutral : defaults.neutral,
-    miracle: Array.isArray(local?.miracle) && local.miracle.length ? local.miracle : defaults.miracle,
+    cataclysm: localCat.length ? localCat : defaults.cataclysm,
+    neutral: localNeu.length ? localNeu : defaults.neutral,
+    miracle: localMir.length ? localMir : defaults.miracle,
   }
 }
 
@@ -186,7 +201,7 @@ export interface FateRollResult {
  */
 export function rollDailyFate(
   character: string,
-  options: { forceKind?: Exclude<FateKind, "nothing">; dataRoot?: string } = {},
+  options: { forceKind?: Exclude<FateKind, "nothing">; dataRoot?: string; partyLevel?: number } = {},
   rng: Rng = Math.random,
 ): FateRollResult {
   const roll = rollDie(100, rng)
@@ -203,7 +218,8 @@ export function rollDailyFate(
   }
 
   const tables = loadFateTables(options.dataRoot)
-  const event = uniformPick(tables[kind], rng)
+  const tier = partyTierForLevel(options.partyLevel ?? 1)
+  const event = resolveTierFormulas(uniformPick(tables[kind], rng), tier)
   const lagRoll = rollDie(20, rng)
   const occurredWhen = NEWS_LAG.find(([max]) => lagRoll <= max)![1]
   const deliveryMethod = uniformPick(DELIVERY_METHODS, rng)

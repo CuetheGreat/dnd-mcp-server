@@ -25,6 +25,13 @@ describe("rollSeasonalWeather", () => {
     assert.equal(ud.climate, "underdark")
     assert.match(ud.label, /subterranean/i)
   })
+
+  test("uses climate-appropriate bands for arctic summer and arid spring", () => {
+    const arcticSummer = rollSeasonalWeather("Summer", "arctic", seq(0.45)) // d20 10 - 5 = 5
+    assert.doesNotMatch(arcticSummer.label, /warm downpour|humid|muggy/i)
+    const aridSpring = rollSeasonalWeather("Spring", "arid", seq(0.15)) // d20 4 + 5 = 9
+    assert.doesNotMatch(aridSpring.label, /cold rain|mud|drizzle/i)
+  })
 })
 
 describe("resolveCampProcedure", () => {
@@ -61,5 +68,15 @@ describe("resolveCampProcedure", () => {
     assert.ok(bad.disturbance?.text)
     assert.equal(bad.foraging?.success, true)
     assert.equal(bad.foraging?.poundsFood, 6)
+  })
+
+  test("shelter: inn in town sets campDc to 0 and skips Survival testing in summary", () => {
+    const innCamp = resolveCampProcedure(
+      { terrain: "town", shelter: "inn", survivalTotal: 14 },
+      seq(0.95),
+    )
+    assert.equal(innCamp.campDc, 0)
+    assert.equal(innCamp.campQuality, "secure_shelter")
+    assert.doesNotMatch(innCamp.summaryLine, /vs DC/i)
   })
 })
