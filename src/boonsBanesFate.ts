@@ -1,0 +1,199 @@
+/**
+ * Boons, Banes & Opt-In Daily Fate Rolls (Life Events + News Delivery Lag).
+ *
+ * - Boons & Banes give shrines, wild magic, curses, and heroic moments real mechanical
+ *   persistence on the campaign (auto-expiring on short/long rests or when charges finish).
+ * - Daily Fate Rolls (opt-in via Campaign.fateRollsEnabled) roll a quiet d100 pulse
+ *   (2% Cataclysm, 3% Neutral Life Event, 2% Miracle) with realistic news delivery lag
+ *   so characters' homelands, relatives, and pasts stay alive off-screen.
+ *
+ * Pure module: no MCP or transport imports.
+ */
+
+import { rollDie, uniformPick, type Rng } from "./dice.js"
+import { getToolboxList, loadToolboxDefaults, readLocalToolboxFile } from "./toolboxStore.js"
+
+export type EffectDuration = "charges" | "short_rest" | "long_rest" | "quest" | "removable"
+
+export interface BoonBaneSpec {
+  name: string
+  duration: EffectDuration
+  charges?: number
+  effect: string
+  removal?: string
+}
+
+export interface CampaignEffect {
+  id: string
+  kind: "boon" | "bane"
+  name: string
+  effect: string
+  /** Target character name or "Party". */
+  target: string
+  duration: EffectDuration
+  chargesLeft?: number
+  removal?: string
+  addedAt: string
+}
+
+function isBoonBaneSpec(item: unknown): item is BoonBaneSpec {
+  if (!item || typeof item !== "object") return false
+  const e = item as Record<string, unknown>
+  return typeof e.name === "string" && typeof e.effect === "string" && typeof e.duration === "string"
+}
+
+export function rollBoon(rng: Rng = Math.random, dataRoot?: string): BoonBaneSpec {
+  const pool = getToolboxList<BoonBaneSpec>("boons", "boons.json", { root: dataRoot, validate: isBoonBaneSpec })
+  return uniformPick(pool, rng)
+}
+
+export function rollBane(rng: Rng = Math.random, dataRoot?: string): BoonBaneSpec {
+  const pool = getToolboxList<BoonBaneSpec>("banes", "banes.json", { root: dataRoot, validate: isBoonBaneSpec })
+  return uniformPick(pool, rng)
+}
+
+export function createCampaignEffect(
+  kind: "boon" | "bane",
+  spec: BoonBaneSpec,
+  target: string,
+  existingCount = 0,
+): CampaignEffect {
+  return {
+    id: `${kind}_${Date.now().toString(36)}_${existingCount + 1}`,
+    kind,
+    name: spec.name,
+    effect: spec.effect,
+    target: target.trim() || "Party",
+    duration: spec.duration,
+    ...(spec.duration === "charges" ? { chargesLeft: Math.max(1, spec.charges ?? 1) } : {}),
+    ...(spec.removal ? { removal: spec.removal } : {}),
+    addedAt: new Date().toISOString(),
+  }
+}
+
+/** Expires short_rest (and on long rest, both short_rest and long_rest) CampaignEffects. */
+export function expireCampaignEffectsOnRest(
+  effects: CampaignEffect[] | undefined,
+  rest: "short" | "long",
+): { remaining: CampaignEffect[]; expired: CampaignEffect[] } {
+  if (!effects?.length) return { remaining: [], expired: [] }
+  const expires = (e: CampaignEffect) =>
+    rest === "long" ? e.duration === "short_rest" || e.duration === "long_rest" : e.duration === "short_rest"
+  return {
+    remaining: effects.filter(e => !expires(e)),
+    expired: effects.filter(expires),
+  }
+}
+
+export function normalizeCampaignEffects(raw: unknown): CampaignEffect[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: CampaignEffect[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue
+    const e = item as Record<string, unknown>
+    if ((e.kind !== "boon" && e.kind !== "bane") || typeof e.name !== "string" || typeof e.effect !== "string") continue
+    const duration = (["charges", "short_rest", "long_rest", "quest", "removable"].includes(String(e.duration))
+      ? e.duration
+      : "quest") as EffectDuration
+    out.push({
+      id: typeof e.id === "string" && e.id.trim() ? e.id.trim() : `${e.kind}_${out.length + 1}`,
+      kind: e.kind,
+      name: e.name.trim(),
+      effect: e.effect.trim(),
+      target: typeof e.target === "string" && e.target.trim() ? e.target.trim() : "Party",
+      duration,
+      ...(typeof e.chargesLeft === "number" && e.chargesLeft >= 1 ? { chargesLeft: Math.round(e.chargesLeft) } : {}),
+      ...(typeof e.removal === "string" && e.removal.trim() ? { removal: e.removal.trim() } : {}),
+      addedAt: typeof e.addedAt === "string" ? e.addedAt : new Date().toISOString(),
+    })
+  }
+  return out.length ? out : undefined
+}
+
+// ---------- Daily Fate Rolls & Life Events ----------
+
+export type FateKind = "nothing" | "cataclysm" | "neutral" | "miracle"
+
+interface FateTablePack {
+  cataclysm: string[]
+  neutral: string[]
+  miracle: string[]
+}
+
+const NEWS_LAG: [max: number, label: string][] = [
+  [2, "Today"],
+  [4, "Yesterday"],
+  [8, "3-7 days ago"],
+  [12, "1-2 weeks ago"],
+  [14, "3-4 weeks ago"],
+  [16, "1-2 months ago"],
+  [18, "3-5 months ago"],
+  [20, "6-12 months ago"],
+]
+
+const DELIVERY_METHODS = [
+  "Sealed letter carried by a road courier",
+  "Overheard from a traveling merchant or caravan",
+  "A vivid dream, prayer omen, or sudden intuition",
+  "A panting runner or familiar face catching up on the road",
+  "A Sending spell, raven message, or temple relay",
+  "Tavern gossip or a freshly posted broadsheet in town",
+]
+
+function loadFateTables(dataRoot?: string): FateTablePack {
+  const local = readLocalToolboxFile<Partial<FateTablePack>>("fate-events.json", dataRoot)
+  const defaults = loadToolboxDefaults().fateEvents as FateTablePack
+  return {
+    cataclysm: Array.isArray(local?.cataclysm) && local.cataclysm.length ? local.cataclysm : defaults.cataclysm,
+    neutral: Array.isArray(local?.neutral) && local.neutral.length ? local.neutral : defaults.neutral,
+    miracle: Array.isArray(local?.miracle) && local.miracle.length ? local.miracle : defaults.miracle,
+  }
+}
+
+export interface FateRollResult {
+  character: string
+  roll: number
+  kind: FateKind
+  event?: string
+  occurredWhen?: string
+  deliveryMethod?: string
+  summaryLine: string
+}
+
+/**
+ * Rolls a daily d100 Fate check for a character (01-02 Cataclysm, 50-52 Neutral Life Event,
+ * 99-100 Miracle, otherwise quiet) plus optional forced kind, news lag, and delivery method.
+ */
+export function rollDailyFate(
+  character: string,
+  options: { forceKind?: Exclude<FateKind, "nothing">; dataRoot?: string } = {},
+  rng: Rng = Math.random,
+): FateRollResult {
+  const roll = rollDie(100, rng)
+  const kind: FateKind = options.forceKind
+    ?? (roll <= 2 ? "cataclysm" : roll >= 50 && roll <= 52 ? "neutral" : roll >= 99 ? "miracle" : "nothing")
+
+  if (kind === "nothing") {
+    return {
+      character,
+      roll,
+      kind,
+      summaryLine: `Daily Fate (${character}): d100 ${roll} -> quiet morning`,
+    }
+  }
+
+  const tables = loadFateTables(options.dataRoot)
+  const event = uniformPick(tables[kind], rng)
+  const lagRoll = rollDie(20, rng)
+  const occurredWhen = NEWS_LAG.find(([max]) => lagRoll <= max)![1]
+  const deliveryMethod = uniformPick(DELIVERY_METHODS, rng)
+  return {
+    character,
+    roll,
+    kind,
+    event,
+    occurredWhen,
+    deliveryMethod,
+    summaryLine: `Daily Fate (${character}): d100 ${roll} -> ${kind.toUpperCase()} (${occurredWhen}, via ${deliveryMethod.toLowerCase()})`,
+  }
+}

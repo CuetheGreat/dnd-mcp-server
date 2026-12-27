@@ -13,8 +13,11 @@ import {
   type WorldClock,
 } from "./calendar.js"
 import { normalizeAtlas, type CampaignAtlas } from "./atlas.js"
+import { expireCampaignEffectsOnRest, normalizeCampaignEffects, type CampaignEffect } from "./boonsBanesFate.js"
 import { type EncounterClock, type Tempo, encounterClockView, newClock, normalizeClock } from "./encounterClock.js"
 import { fuzzyMatch } from "./fuzzyMatch.js"
+import { normalizeDiscoveredClues, type DiscoveredClue } from "./investigation.js"
+import { normalizeSkillChallenge, type SkillChallengeState } from "./skillChallenge.js"
 import { slugifyName } from "./slug.js"
 import { splitTopics } from "./topics.js"
 
@@ -183,6 +186,14 @@ export interface CampaignOptions {
   fateRollsEnabled?: boolean
   /** Opt-in solo / small-party survival house rules (off by default). */
   soloRules?: SoloRules
+  /** Investigation Clue Points earned from real discoveries and spent on leads or enemy tells. */
+  cluePoints?: number
+  /** Recorded investigation clues linked to active mysteries/quests. */
+  discoveredClues?: DiscoveredClue[]
+  /** Active or recently completed extended group skill challenge. */
+  activeSkillChallenge?: SkillChallengeState
+  /** Active temporary/charged/quest-long Boons and Banes affecting the party or a hero. */
+  activeEffects?: CampaignEffect[]
 }
 
 /** A threat's pieces as they join a campaign: its villain and allies, places, quest (with escalation stages) and secrets. */
@@ -232,6 +243,10 @@ export class Campaign {
   atlas?: CampaignAtlas
   fateRollsEnabled?: boolean
   soloRules?: SoloRules
+  cluePoints: number
+  discoveredClues: DiscoveredClue[]
+  activeSkillChallenge?: SkillChallengeState
+  activeEffects: CampaignEffect[]
 
   constructor(options: CampaignOptions) {
     if (options.name.trim() === "") {
@@ -263,6 +278,68 @@ export class Campaign {
     this.atlas = normalizeAtlas(options.atlas)
     if (options.fateRollsEnabled === true) this.fateRollsEnabled = true
     this.soloRules = normalizeSoloRules(options.soloRules)
+    this.cluePoints =
+      typeof options.cluePoints === "number" && Number.isFinite(options.cluePoints) && options.cluePoints > 0
+        ? Math.round(options.cluePoints)
+        : 0
+    this.discoveredClues = normalizeDiscoveredClues(options.discoveredClues) ?? []
+    this.activeSkillChallenge = normalizeSkillChallenge(options.activeSkillChallenge)
+    this.activeEffects = normalizeCampaignEffects(options.activeEffects) ?? []
+  }
+
+  /** Records a discovered clue and awards Clue Points (default +1). */
+  awardClue(text: string, quest?: string, points = 1): DiscoveredClue {
+    const clean = text.trim()
+    if (!clean) throw new Error("Clue text can't be empty.")
+    const delta = Math.max(0, Math.round(points))
+    this.cluePoints += delta
+    const clue: DiscoveredClue = {
+      id: `clue_${this.discoveredClues.length + 1}`,
+      text: clean,
+      ...(quest?.trim() ? { quest: quest.trim() } : {}),
+      addedAt: new Date().toISOString(),
+    }
+    this.discoveredClues.push(clue)
+    return clue
+  }
+
+  /** Spends Clue Points (throws if insufficient). */
+  spendCluePoints(cost: number): number {
+    const spend = Math.max(1, Math.round(cost))
+    if (this.cluePoints < spend) {
+      throw new Error(`Not enough Clue Points: need ${spend}, have ${this.cluePoints}.`)
+    }
+    this.cluePoints -= spend
+    return this.cluePoints
+  }
+
+  /** Attaches an active Boon or Bane to the campaign. */
+  addEffect(effect: CampaignEffect): CampaignEffect {
+    this.activeEffects.push(effect)
+    return effect
+  }
+
+  /** Spends one charge (removing when 0) or removes a tracked Boon/Bane by id or name. */
+  clearOrSpendEffect(idOrName: string, spendCharge = false): { removed: boolean; effect: CampaignEffect } {
+    const key = idOrName.trim().toLowerCase()
+    const idx = this.activeEffects.findIndex(e => e.id.toLowerCase() === key || e.name.toLowerCase() === key)
+    if (idx === -1) {
+      throw new Error(`Active Boon/Bane "${idOrName}" not found.`)
+    }
+    const target = this.activeEffects[idx]
+    if (spendCharge && target.duration === "charges" && (target.chargesLeft ?? 1) > 1) {
+      target.chargesLeft = (target.chargesLeft ?? 1) - 1
+      return { removed: false, effect: target }
+    }
+    this.activeEffects.splice(idx, 1)
+    return { removed: true, effect: target }
+  }
+
+  /** Expires short_rest / long_rest Boons & Banes when the party rests. */
+  expireEffectsOnRest(rest: "short" | "long"): CampaignEffect[] {
+    const { remaining, expired } = expireCampaignEffectsOnRest(this.activeEffects, rest)
+    this.activeEffects = remaining
+    return expired
   }
 
   /** Enables or disables opt-in daily Fate Rolls & Life Events. */
@@ -677,6 +754,10 @@ export class Campaign {
       ...(this.atlas ? { atlas: this.atlas } : {}),
       ...(this.fateRollsEnabled ? { fateRollsEnabled: true } : {}),
       ...(this.soloRules ? { soloRules: this.soloRules } : {}),
+      ...(this.cluePoints > 0 ? { cluePoints: this.cluePoints } : {}),
+      ...(this.discoveredClues.length > 0 ? { discoveredClues: this.discoveredClues } : {}),
+      ...(this.activeSkillChallenge ? { activeSkillChallenge: this.activeSkillChallenge } : {}),
+      ...(this.activeEffects.length > 0 ? { activeEffects: this.activeEffects } : {}),
     }
   }
 }
@@ -840,6 +921,32 @@ export function campaignBrief<R>(campaign: Campaign, partyRoster: R[], recentLog
     chaos: campaign.chaos ?? DEFAULT_CHAOS,
     ...(campaign.fateRollsEnabled ? { fateRollsEnabled: true } : {}),
     ...(campaign.soloRules ? { soloRules: campaign.soloRules } : {}),
+    ...(campaign.cluePoints > 0 || campaign.discoveredClues.length > 0
+      ? { cluePoints: campaign.cluePoints, discoveredCluesCount: campaign.discoveredClues.length }
+      : {}),
+    ...(campaign.activeSkillChallenge?.status === "active"
+      ? {
+          activeSkillChallenge: {
+            name: campaign.activeSkillChallenge.name,
+            successes: campaign.activeSkillChallenge.successes,
+            targetSuccesses: campaign.activeSkillChallenge.targetSuccesses,
+            failures: campaign.activeSkillChallenge.failures,
+            maxFailures: campaign.activeSkillChallenge.maxFailures,
+          },
+        }
+      : {}),
+    ...(campaign.activeEffects.length > 0
+      ? {
+          activeEffects: campaign.activeEffects.map(e => ({
+            id: e.id,
+            kind: e.kind,
+            name: e.name,
+            target: e.target,
+            duration: e.duration,
+            ...(e.chargesLeft !== undefined ? { chargesLeft: e.chargesLeft } : {}),
+          })),
+        }
+      : {}),
     encounterClock: encounterClockView(campaign.encounterClock ?? newClock(), questPull(campaign)),
     currentSummary: campaign.currentSummary,
     lastSessionRecap: campaign.lastSessionRecap ?? null,

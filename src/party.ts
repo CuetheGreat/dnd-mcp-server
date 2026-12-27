@@ -92,8 +92,14 @@ export function partyShortRest(campaign: Campaign, encounter: Encounter | null =
   if (rested.length > 0) {
     expireTemporaryEffects({ maxDurationMinutes: 60, partyMembers: campaign.partyMembers })
   }
+  const expiredCampaignEffects = rested.length > 0 ? campaign.expireEffectsOnRest("short") : []
   const clockUpdate = rested.length > 0 ? advanceRestClock(campaign, 1) : {}
-  return { rested, skipped, ...clockUpdate }
+  return {
+    rested,
+    skipped,
+    ...(expiredCampaignEffects.length ? { expiredCampaignEffects } : {}),
+    ...clockUpdate,
+  }
 }
 
 /** party_long_rest. A dead or 0-hp party member is skipped (a long rest needs at least 1 hp) and listed in `skipped`. */
@@ -124,8 +130,19 @@ export function partyLongRest(campaign: Campaign, encounter: Encounter | null = 
   if (results.length > 0) {
     expireTemporaryEffects({ maxDurationMinutes: 480, partyMembers: campaign.partyMembers })
   }
+  const expiredCampaignEffects = results.length > 0 ? campaign.expireEffectsOnRest("long") : []
   const clockUpdate = results.length > 0 ? advanceRestClock(campaign, 8) : {}
-  return { results, skipped, ...clockUpdate }
+  const fateHint =
+    results.length > 0 && campaign.fateRollsEnabled
+      ? "Morning arrived with fateRollsEnabled: consider rolling daily Fate checks (roll_boon_bane action: fate)."
+      : undefined
+  return {
+    results,
+    skipped,
+    ...(expiredCampaignEffects.length ? { expiredCampaignEffects } : {}),
+    ...(fateHint ? { fateHint } : {}),
+    ...clockUpdate,
+  }
 }
 
 /** start_encounter's includeParty: appends every living party member not already listed (compared by slug). */

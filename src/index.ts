@@ -18,6 +18,15 @@ import {
   resolveCampProcedure,
   rollSeasonalWeather,
 } from "./wildernessSurvival.js"
+import { STOCK_CONTEXTS, WILDERNESS_BIOMES, stockLocation } from "./locationStocking.js"
+import {
+  CHALLENGE_ENVIRONMENTS,
+  recordSkillChallengeCheck,
+  rollSkillChallenge,
+  startExtendedSkillChallenge,
+} from "./skillChallenge.js"
+import { CLUE_SPEND_COSTS, CLUE_SPEND_OPTIONS } from "./investigation.js"
+import { createCampaignEffect, rollBane, rollBoon, rollDailyFate } from "./boonsBanesFate.js"
 import {
   MAP_PIN_KINDS,
   MAP_SCOPES,
@@ -3876,6 +3885,240 @@ server.registerTool(
       foragerWisMod,
     })
     return reply(result.summaryLine, result)
+  },
+)
+
+server.registerTool(
+  "stock_location",
+  {
+    title: "Stock a dungeon room, passage, cavern, castle, wilderness area, or street (6d12)",
+    description:
+      "Single-call 6d12 procedural stocking engine. Rolls six parallel d12 channels (Architecture/Exits/Doors, Inhabitants/Monsters, " +
+      "Clues, Tier-Scaled 4-Roll Procedural Traps, Treasure/Item Dressing, and Wildcard Events) tailored to dungeon rooms/special rooms/passages, " +
+      "natural caverns, castles, wilderness areas, or urban streets. Automatically scales DCs and trap lethality to the active party's tier (or partyLevel). " +
+      "DM-facing output: reveal secrets, hidden traps, and unfound clues only through play and checks.",
+    inputSchema: z.object({
+      context: z.enum(STOCK_CONTEXTS).describe("Kind of space being entered or explored"),
+      partyLevel: z.number().int().min(1).max(20).optional().describe("Party average level for tier scaling (auto-derived from active campaign party when omitted)"),
+      terrain: z.enum(WILDERNESS_BIOMES).optional().describe('Wilderness biome for "wilderness" / "wilderness_special" contexts'),
+      includeDressing: z.boolean().default(true).describe("Include mundane room-dressing objects when rolled"),
+    }).strict(),
+  },
+  async ({ context, partyLevel, terrain, includeDressing }) => {
+    let resolvedLevel = partyLevel
+    if (resolvedLevel === undefined && campaignExists()) {
+      const party = campaignParty(loadCampaign())
+      if (party.length > 0) resolvedLevel = averagePartyLevel(party)
+    }
+    const result = stockLocation({ context, partyLevel: resolvedLevel ?? 1, terrain, includeDressing })
+    return reply(result.summaryLine, result)
+  },
+)
+
+server.registerTool(
+  "skill_challenge",
+  {
+    title: "Roll a tier-scaled skill challenge or track an extended group skill challenge",
+    description:
+      "Structured non-combat skill challenges for any party size (solo 1-PC, PC+1, PC+2, or full party):\n" +
+      "- action \"roll\": draws an environment-appropriate tier-scaled vignette challenge (DCs scale by party tier) with concrete success rewards and failure stakes.\n" +
+      "- action \"start\": begins a persisted Extended Group Skill Challenge (targetSuccesses before maxFailures) on the active campaign.\n" +
+      "- action \"record\": logs one character's skill check result against the active challenge and auto-detects victory or defeat.\n" +
+      "- action \"status\" / \"end\": inspect or clear the active extended challenge.",
+    inputSchema: z.object({
+      action: z.enum(["roll", "start", "record", "status", "end"]).describe("Skill challenge action"),
+      environment: z.enum(CHALLENGE_ENVIRONMENTS).default("any").describe('For action "roll": dungeon, wilderness, urban, or any'),
+      partyLevel: z.number().int().min(1).max(20).optional().describe('For action "roll": party level override (defaults to active party average)'),
+      name: z.string().max(120).optional().describe('For action "start": challenge title (e.g. "Flee the Rising Fen")'),
+      stakes: z.string().max(260).optional().describe('For action "start": what victory wins and what failure costs'),
+      baseDc: z.number().int().min(5).max(35).optional().describe('For action "start": default DC (default 13)'),
+      targetSuccesses: z.number().int().min(2).max(12).optional().describe('For action "start": successes needed (default 3)'),
+      maxFailures: z.number().int().min(1).max(6).optional().describe('For action "start": failures before loss (default 3)'),
+      allowedSkills: z.array(z.string()).max(12).optional().describe('For action "start": optional suggested skills'),
+      character: z.string().optional().describe('For action "record": character making the check'),
+      skill: z.string().optional().describe('For action "record": skill used'),
+      total: z.number().int().min(-10).max(60).optional().describe('For action "record": rolled check total'),
+      dc: z.number().int().min(5).max(35).optional().describe('For action "record": optional override DC for this step'),
+      note: z.string().max(200).optional().describe('For action "record": brief narrative note'),
+    }).strict(),
+  },
+  async input => {
+    if (input.action === "roll") {
+      let resolvedLevel = input.partyLevel
+      if (resolvedLevel === undefined && campaignExists()) {
+        const party = campaignParty(loadCampaign())
+        if (party.length > 0) resolvedLevel = averagePartyLevel(party)
+      }
+      const res = rollSkillChallenge({ environment: input.environment, partyLevel: resolvedLevel ?? 1 })
+      return reply(res.summaryLine, res)
+    }
+    return withCampaign(campaign => {
+      if (input.action === "status") {
+        return json({ activeSkillChallenge: campaign.activeSkillChallenge ?? null })
+      }
+      if (input.action === "end") {
+        const prev = campaign.activeSkillChallenge ?? null
+        campaign.activeSkillChallenge = undefined
+        return json({ cleared: Boolean(prev), previous: prev })
+      }
+      if (input.action === "start") {
+        if (!input.name || !input.stakes) {
+          throw new Error('skill_challenge action "start" requires both `name` and `stakes`.')
+        }
+        const state = startExtendedSkillChallenge({
+          name: input.name,
+          stakes: input.stakes,
+          baseDc: input.baseDc ?? 13,
+          targetSuccesses: input.targetSuccesses,
+          maxFailures: input.maxFailures,
+          allowedSkills: input.allowedSkills,
+        })
+        campaign.activeSkillChallenge = state
+        return reply(
+          `Skill Challenge started: "${state.name}" (${state.targetSuccesses} successes before ${state.maxFailures} failures, DC ${state.baseDc})`,
+          state,
+        )
+      }
+      if (!campaign.activeSkillChallenge) {
+        throw new Error('No active extended skill challenge. Start one with skill_challenge action: "start" first.')
+      }
+      if (!input.character || !input.skill || input.total === undefined) {
+        throw new Error('skill_challenge action "record" requires `character`, `skill`, and `total`.')
+      }
+      const recorded = recordSkillChallengeCheck(campaign.activeSkillChallenge, {
+        character: input.character,
+        skill: input.skill,
+        total: input.total,
+        dc: input.dc,
+        note: input.note,
+      })
+      campaign.activeSkillChallenge = recorded.state
+      if (recorded.state.status !== "active") {
+        campaign.addLogEntry(`Skill Challenge "${recorded.state.name}" ${recorded.state.status} (${recorded.state.successes}/${recorded.state.targetSuccesses} successes, ${recorded.state.failures}/${recorded.state.maxFailures} failures).`)
+      }
+      return reply(recorded.summaryLine, recorded)
+    })
+  },
+)
+
+server.registerTool(
+  "clue_points",
+  {
+    title: "Track investigation clues and spend Clue Points on breakthroughs",
+    description:
+      "Tracks discovered clues and awards Clue Points for real investigative work:\n" +
+      "- action \"award\": record a clue discovered in play and add Clue Points (default +1).\n" +
+      "- action \"spend\": spend Clue Points on inspiration (1 CP), story_point (2 CP: confirm next key lead/location), bbeg_tell (3 CP: uncover villain weakness or ambush counter), or custom.\n" +
+      "- action \"status\": view current Clue Points and recorded clues.",
+    inputSchema: z.object({
+      action: z.enum(["award", "spend", "status"]).describe("Clue points operation"),
+      clue: z.string().max(260).optional().describe('For action "award": concise description of the discovered clue'),
+      quest: z.string().max(120).optional().describe("Optional linked quest name"),
+      points: z.number().int().min(1).max(5).optional().describe('Points to award (default 1) or custom spend cost'),
+      spendKind: z.enum(CLUE_SPEND_OPTIONS).optional().describe('For action "spend": inspiration (1), story_point (2), bbeg_tell (3), or custom'),
+      reason: z.string().max(240).optional().describe('For action "spend": brief description of the deduction or breakthrough'),
+    }).strict(),
+  },
+  async ({ action, clue, quest, points, spendKind, reason }) => {
+    return withCampaign(campaign => {
+      if (action === "status") {
+        const filtered = quest
+          ? campaign.discoveredClues.filter(c => c.quest?.toLowerCase() === quest.trim().toLowerCase())
+          : campaign.discoveredClues
+        return json({ cluePoints: campaign.cluePoints, clues: filtered })
+      }
+      if (action === "award") {
+        if (!clue?.trim()) throw new Error('clue_points action "award" requires `clue`.')
+        const pts = points ?? 1
+        const saved = campaign.awardClue(clue, quest, pts)
+        return reply(
+          `Clue recorded (+${pts} CP -> ${campaign.cluePoints} CP total): ${saved.text}`,
+          { clue: saved, cluePoints: campaign.cluePoints },
+        )
+      }
+      const kind = spendKind ?? "inspiration"
+      const spec = kind === "custom" ? null : CLUE_SPEND_COSTS[kind]
+      const cost = spec ? spec.cost : (points ?? 1)
+      const remaining = campaign.spendCluePoints(cost)
+      const label = spec ? spec.label : (reason?.trim() || "Custom Investigative Breakthrough")
+      campaign.addLogEntry(`Spent ${cost} Clue Point(s) (${label})${reason?.trim() ? `: ${reason.trim()}` : ""}.`)
+      return reply(
+        `Spent ${cost} CP (${label}) -> ${remaining} CP remaining`,
+        {
+          spendKind: kind,
+          cost,
+          cluePointsRemaining: remaining,
+          label,
+          ...(spec ? { guidance: spec.guidance } : {}),
+          ...(reason?.trim() ? { reason: reason.trim() } : {}),
+        },
+      )
+    })
+  },
+)
+
+server.registerTool(
+  "roll_boon_bane",
+  {
+    title: "Roll or manage temporary Boons, Banes, and opt-in Daily Fate Life Events",
+    description:
+      "Manages dramatic blessings, curses, and opt-in background life events:\n" +
+      "- action \"boon\" / \"bane\": rolls a temporary, charged, or quest-long Boon or Bane and optionally attaches it to the active campaign (auto-clearing short/long rest effects on party rests).\n" +
+      "- action \"clear\": spends one charge or removes a tracked Boon/Bane by id or name.\n" +
+      "- action \"status\": lists all currently active Boons and Banes.\n" +
+      "- action \"fate\": rolls a daily d100 Fate / Life Event check (01-02 Cataclysm, 50-52 Neutral, 99-100 Miracle) with news delivery lag & delivery method (opt-in; respects Campaign.fateRollsEnabled unless forceKind is explicitly passed).",
+    inputSchema: z.object({
+      action: z.enum(["boon", "bane", "clear", "status", "fate"]).describe("Operation to perform"),
+      applyTo: z.string().max(80).optional().describe('For boon/bane: attach to this character name or "Party" on the active campaign'),
+      idOrName: z.string().max(120).optional().describe('For action "clear": id or name of the active Boon/Bane'),
+      spendCharge: z.boolean().default(false).describe('For action "clear": decrement 1 charge instead of removing immediately if multiple charges remain'),
+      character: z.string().max(80).optional().describe('For action "fate": character name the daily Fate roll applies to'),
+      forceKind: z.enum(["cataclysm", "neutral", "miracle"]).optional().describe('For action "fate": explicitly force a life event tier'),
+    }).strict(),
+  },
+  async ({ action, applyTo, idOrName, spendCharge, character, forceKind }) => {
+    if (action === "status") {
+      const campaign = loadCampaign()
+      return json({ activeEffects: campaign.activeEffects, fateRollsEnabled: Boolean(campaign.fateRollsEnabled) })
+    }
+    if (action === "clear") {
+      if (!idOrName?.trim()) throw new Error('roll_boon_bane action "clear" requires `idOrName`.')
+      return withCampaign(campaign => {
+        const res = campaign.clearOrSpendEffect(idOrName, spendCharge)
+        return reply(
+          res.removed
+            ? `Cleared ${res.effect.kind} "${res.effect.name}" from ${res.effect.target}.`
+            : `Spent 1 charge of ${res.effect.kind} "${res.effect.name}" (${res.effect.chargesLeft} left).`,
+          res,
+        )
+      })
+    }
+    if (action === "fate") {
+      const campaign = campaignExists() ? loadCampaign() : null
+      if (!forceKind && campaign && !campaign.fateRollsEnabled) {
+        return json({
+          skipped: true,
+          reason: 'Daily Fate Rolls are opt-in and currently off for this campaign. Enable with set_campaign fateRollsEnabled: true, or pass forceKind to roll explicitly.',
+        })
+      }
+      const targetChar = character?.trim() || campaign?.partyMembers[0] || "Party"
+      const result = rollDailyFate(targetChar, { ...(forceKind ? { forceKind } : {}) })
+      return reply(result.summaryLine, result)
+    }
+    const spec = action === "boon" ? rollBoon() : rollBane()
+    let attached: ReturnType<typeof createCampaignEffect> | undefined
+    if (applyTo?.trim() && campaignExists()) {
+      const campaign = loadCampaign()
+      attached = createCampaignEffect(action, spec, applyTo, campaign.activeEffects.length)
+      campaign.addEffect(attached)
+      saveCampaign(campaign, false)
+    }
+    const targetSuffix = attached ? ` -> applied to ${attached.target}` : ""
+    return reply(`${action === "boon" ? "Boon" : "Bane"}: ${spec.name} (${spec.duration}) — ${spec.effect}${targetSuffix}`, {
+      kind: action,
+      ...spec,
+      ...(attached ? { attached } : {}),
+    })
   },
 )
 
