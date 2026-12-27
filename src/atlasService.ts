@@ -29,6 +29,13 @@ const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".svg"])
 
 export interface AtlasPinView extends MapPin {
   locationDescription?: string
+  settlement?: {
+    size: string
+    population: number
+    lawStrictness: string
+    districts: string[]
+    notableFeature?: string
+  }
   npcsHere: { name: string; disposition: string }[]
   childMapName?: string
   isPartyHere: boolean
@@ -254,6 +261,17 @@ function buildMapView(campaign: Campaign, map: ExplorationMap): AtlasMapView {
       ...pinBase,
       ...(visibleChildMap ? { childMapId: visibleChildMap.id, childMapName: visibleChildMap.name } : {}),
       ...(linkedLoc?.description ? { locationDescription: linkedLoc.description } : {}),
+      ...(linkedLoc?.settlement
+        ? {
+            settlement: {
+              size: linkedLoc.settlement.size.replace("_", " "),
+              population: linkedLoc.settlement.population,
+              lawStrictness: linkedLoc.settlement.lawStrictness,
+              districts: linkedLoc.settlement.districts.map(d => d.name),
+              ...(linkedLoc.settlement.notableFeature ? { notableFeature: linkedLoc.settlement.notableFeature } : {}),
+            },
+          }
+        : {}),
       npcsHere,
       isPartyHere,
     }

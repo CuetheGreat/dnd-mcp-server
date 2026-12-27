@@ -1267,6 +1267,55 @@
     `
   }
 
+  function renderToolboxStrip(camp) {
+    const pills = []
+    if (camp.cluePoints && camp.cluePoints > 0) {
+      const tip = regTip({
+        title: `Clue Points (${camp.cluePoints} CP)`,
+        subtitle: "Investigation Momentum",
+        body: "1 CP: Heroic Inspiration breakthrough · 2 CP: Confirmed Story Point lead · 3 CP: Deduce enemy or villain tell.",
+      })
+      pills.push(`<span class="badge primary has-tip" ${tip}>🔍 ${esc(camp.cluePoints)} Clue Pt${camp.cluePoints > 1 ? "s" : ""}</span>`)
+    }
+    if (camp.activeSkillChallenge && camp.activeSkillChallenge.status === "active") {
+      const sc = camp.activeSkillChallenge
+      const tip = regTip({
+        title: sc.name,
+        subtitle: `Extended Skill Challenge · ${sc.successes}/${sc.targetSuccesses} successes · ${sc.failures}/${sc.maxFailures} failures`,
+        body: sc.stakes || "Ongoing group skill challenge.",
+      })
+      pills.push(`<span class="badge primary has-tip" ${tip}>⚡ ${esc(sc.name)} · ✓ ${sc.successes}/${sc.targetSuccesses} · ✕ ${sc.failures}/${sc.maxFailures}</span>`)
+    }
+    if (camp.activeEffects && camp.activeEffects.length) {
+      for (const eff of camp.activeEffects) {
+        const isBoon = eff.kind === "boon"
+        const meta = [
+          isBoon ? "Boon" : "Bane",
+          eff.target,
+          eff.chargesLeft ? `${eff.chargesLeft} charge${eff.chargesLeft > 1 ? "s" : ""} left` : eff.duration.replace("_", " "),
+        ]
+        const tip = regTip({ title: eff.name, subtitle: meta.join(" · "), body: eff.effect })
+        const style = isBoon
+          ? "border-color:rgba(120,200,140,0.45);color:#b9f0c8;"
+          : "border-color:rgba(220,100,100,0.5);color:#f5b4b4;"
+        const chargeTag = eff.chargesLeft ? ` (${eff.chargesLeft})` : ""
+        pills.push(`<span class="badge has-tip" style="${style}" ${tip}>${isBoon ? "✦" : "☠"} ${esc(eff.name)}${chargeTag}</span>`)
+      }
+    }
+    if (camp.factions && camp.factions.length) {
+      for (const f of camp.factions) {
+        const tip = regTip({
+          title: f.name,
+          subtitle: `Faction Standing · ${f.rank}`,
+          body: `Renown: ${f.renown}`,
+        })
+        pills.push(`<span class="badge has-tip" ${tip}>⚑ ${esc(f.name)}: ${esc(f.rank)} (${f.renown})</span>`)
+      }
+    }
+    if (!pills.length) return ""
+    return `<div class="dnd-inset" style="margin-top:8px;padding:7px 10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">${pills.join("")}</div>`
+  }
+
   async function runInventoryAction(toolName, args) {
     if (actionBusy) return
     actionBusy = true
@@ -2375,6 +2424,7 @@
           </div>
 
           ${renderClockBar(camp)}
+          ${renderToolboxStrip(camp)}
           ${actionToast ? `<div class="toast-banner"><span>${esc(actionToast)}</span><button type="button" class="btn-ctrl" data-dismiss-toast="1" style="padding:1px 6px;">✕</button></div>` : ""}
           ${lastError ? `<div class="err-banner">${esc(lastError)}</div>` : ""}
 

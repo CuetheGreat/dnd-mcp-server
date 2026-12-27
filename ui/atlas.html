@@ -786,6 +786,14 @@
             ${pin.locationDescription && pin.locationDescription !== pin.summary ? `<div style="color:var(--muted-foreground);">${esc(pin.locationDescription)}</div>` : ""}
           </div>
         ` : ""}
+        ${pin.settlement ? `
+          <div class="dnd-inset" style="padding:8px 10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:11.5px;">
+            <span class="badge primary" style="text-transform:capitalize;">${esc(pin.settlement.size)}</span>
+            <span class="badge">Pop ~${esc(pin.settlement.population.toLocaleString())}</span>
+            <span class="badge" style="text-transform:capitalize;">Law: ${esc(pin.settlement.lawStrictness)}</span>
+            ${pin.settlement.districts && pin.settlement.districts.length ? `<span style="color:var(--muted-foreground);">Districts: ${esc(pin.settlement.districts.join(", "))}</span>` : ""}
+          </div>
+        ` : ""}
         <div class="dossier-grid">
           <div class="dnd-inset dossier-box">
             <h4>Routes from Here</h4>

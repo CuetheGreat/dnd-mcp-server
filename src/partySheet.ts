@@ -233,6 +233,26 @@ export interface PartySheetPayload {
     chaos: number
     worldClock: WorldClockView | null
     activeQuests: { name: string; escalation?: string; progress?: { marked: number; needed: number } }[]
+    cluePoints?: number
+    activeSkillChallenge?: {
+      name: string
+      stakes: string
+      successes: number
+      targetSuccesses: number
+      failures: number
+      maxFailures: number
+      status: string
+    } | null
+    activeEffects?: {
+      id: string
+      kind: "boon" | "bane"
+      name: string
+      effect: string
+      target: string
+      duration: string
+      chargesLeft?: number
+    }[]
+    factions?: { name: string; renown: number; rank: string }[]
   }
   party?: PartySheetCharacter[]
   armory?: PartyArmoryPayload
@@ -1302,6 +1322,36 @@ export function buildPartySheetPayload(options: { sinceHash?: string } = {}): Pa
             : {}),
           ...(q.progress ? { progress: q.progress } : {}),
         })),
+      ...(campaign.cluePoints > 0 ? { cluePoints: campaign.cluePoints } : {}),
+      ...(campaign.activeSkillChallenge?.status === "active"
+        ? {
+            activeSkillChallenge: {
+              name: campaign.activeSkillChallenge.name,
+              stakes: campaign.activeSkillChallenge.stakes,
+              successes: campaign.activeSkillChallenge.successes,
+              targetSuccesses: campaign.activeSkillChallenge.targetSuccesses,
+              failures: campaign.activeSkillChallenge.failures,
+              maxFailures: campaign.activeSkillChallenge.maxFailures,
+              status: campaign.activeSkillChallenge.status,
+            },
+          }
+        : {}),
+      ...(campaign.activeEffects.length > 0
+        ? {
+            activeEffects: campaign.activeEffects.map(e => ({
+              id: e.id,
+              kind: e.kind,
+              name: e.name,
+              effect: e.effect,
+              target: e.target,
+              duration: e.duration,
+              ...(e.chargesLeft !== undefined ? { chargesLeft: e.chargesLeft } : {}),
+            })),
+          }
+        : {}),
+      ...(campaign.factions.length > 0
+        ? { factions: campaign.factions.map(f => ({ name: f.name, renown: f.renown, rank: f.rank })) }
+        : {}),
     },
     party: resolved.map(({ character }) => buildPartyCharacter(character, campaign.name, manifest)),
     armory,
