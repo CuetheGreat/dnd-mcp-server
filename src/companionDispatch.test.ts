@@ -296,10 +296,10 @@ test("companionBootstrapPacket includes subjective persona.journal, blocks playe
   assert.match(persistentCompanionSystemPrompt, /lived moral compass/i)
   assert.ok(persistentCompanionSystemPrompt.includes(companionAntiSlopRules))
   assert.ok(companionInstructions.includes(companionAntiSlopRules))
-  assert.match(companionAntiSlopRules, /DISTRUST CORRECTION-SHAPED PROSE/)
-  assert.match(companionAntiSlopRules, /THE BODY IS NOT A PHRASEBOOK/)
+  assert.match(companionAntiSlopRules, /TALK LIKE A REAL PERSON/)
+  assert.match(companionAntiSlopRules, /STAY IN-WORLD/)
   assert.match(companionAntiSlopRules, /NEVER use em-dashes/)
-  assert.match(companionAntiSlopRules, /BREAK SYNTHETIC SYMMETRY/)
+  assert.match(companionAntiSlopRules, /ENTER LATE & STOP CLEANLY/)
 
   const pc = new Character({
     name: "Hero PC",

@@ -348,7 +348,7 @@ const server = new McpServer(
       "COMPANION ISOLATION (ANTIGRAVITY PERSISTENT SUBAGENTS): To prevent DM omniscience and secret-leakage, voice party companions through " +
       "their own isolated subagents instead of playing them inside the DM's context window. At session start (right after get_campaign), define a " +
       "`companion` subagent once via define_subagent (EnableWriteTools: false, EnableMCPTools: false, EnableSubagentTools: false) with the full, " +
-      "unabridged no-tools & anti-slop prompt from dm-persona.md, then launch ONE persistent subagent per active companion via invoke_subagent with " +
+      "unabridged no-tools & natural-dialogue prompt from dm-persona.md, then launch ONE persistent subagent per active companion via invoke_subagent with " +
       "TypeName: \"companion\" and Model: \"Gemini Helium (High)\", seeded ONLY with their own character sheet (get_character), persona + private " +
       "directional bonds + subjective journal (never another companion's bonds or journal), fellow party members traveling with them, publicly known " +
       "premise, and current visible scene (ZERO DM secrets, ZERO unlearned NPC names, ZERO hidden motives/stat blocks). During play, skip " +
