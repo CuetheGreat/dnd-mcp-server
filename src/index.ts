@@ -1217,6 +1217,19 @@ server.registerTool(
     inputSchema: z.object({
       name: z.string().describe("Name of the character"),
       voice: z.string().optional().describe("How they talk -- cadence, vocabulary, verbal tics"),
+      voiceSamples: z
+        .array(
+          z
+            .object({
+              situation: z.string().trim().min(1).max(48).describe("Emotion/situation key (e.g. 'casual_banter', 'curiosity_discovery', 'nervous_afraid')"),
+              label: z.string().trim().max(80).optional().describe("Optional display title for this emotion/situation group"),
+              lines: z.array(z.string().trim().max(320)).max(8).describe("Natural first-person spoken dialogue samples (pass [] to remove this group)"),
+            })
+            .strict(),
+        )
+        .max(15)
+        .optional()
+        .describe("Grouped natural first-person spoken dialogue samples (merged by situation key) that anchor companion voice in live play."),
       quirks: z.string().optional().describe("Habits, mannerisms, running jokes"),
       motivation: z.string().optional().describe("What they personally want, independent of the party's current quest"),
       bondToPlayer: z.string().optional().describe("Their read on / relationship to the human player's character"),
@@ -1240,14 +1253,14 @@ server.registerTool(
       journal: z.string().max(4000).optional().describe("Private first-person subjective memory (what this companion witnessed, suspects, trusts, or fears — even mistaken theories). Saved at checkpoints and fed ONLY back to this companion's isolated subagent."),
     }).strict(),
   },
-  async ({ name, voice, quirks, motivation, bondToPlayer, bonds, journal }) => {
+  async ({ name, voice, voiceSamples, quirks, motivation, bondToPlayer, bonds, journal }) => {
     const character = loadOrThrow(name)
     const bondsMap = bonds
       ? Object.fromEntries(
           bonds.map(b => [b.target, b.stance.trim() ? { stance: b.stance, ...(b.note ? { note: b.note } : {}) } : null]),
         )
       : undefined
-    const persona = character.setPersona({ voice, quirks, motivation, bondToPlayer, bonds: bondsMap, journal })
+    const persona = character.setPersona({ voice, voiceSamples, quirks, motivation, bondToPlayer, bonds: bondsMap, journal })
     saveAndSync(character)
     let warning: string | undefined
     if (campaignExists()) {

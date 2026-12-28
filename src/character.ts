@@ -454,9 +454,20 @@ export interface CharacterLineage {
   tags?: string[]
 }
 
+export interface VoiceSampleGroup {
+  /** Machine-readable emotion/situation key (e.g. "casual_banter", "curiosity_discovery", "nervous_afraid"). */
+  situation: string
+  /** Optional display label for this emotion/situation group. */
+  label?: string
+  /** Natural first-person spoken dialogue samples anchoring how this character actually talks. */
+  lines: string[]
+}
+
 export interface CharacterPersona {
   /** How they talk -- cadence, vocabulary, verbal tics. */
   voice: string
+  /** Natural first-person spoken dialogue samples grouped by emotion/situation (anchors companion voice far better than adjectives alone). */
+  voiceSamples?: VoiceSampleGroup[]
   /** Habits, mannerisms, running jokes -- what makes them recognizable in a scene. */
   quirks?: string
   /** What they want, personally, independent of the party's current quest. */
@@ -1922,11 +1933,37 @@ export class Character {
   setPersona(
     updates: Partial<Omit<CharacterPersona, "bonds">> & { bonds?: Record<string, CompanionBond | null> },
   ): CharacterPersona {
-    const { bonds: bondUpdates, ...rest } = updates
+    const { bonds: bondUpdates, voiceSamples: sampleUpdates, ...rest } = updates
     const defined = Object.fromEntries(
       Object.entries(rest).filter(([, v]) => v !== undefined),
     )
     const next: CharacterPersona = { voice: "", ...this.persona, ...defined }
+    if (sampleUpdates !== undefined) {
+      const mergedSamples: VoiceSampleGroup[] = (this.persona?.voiceSamples ?? []).map(g => ({
+        situation: g.situation,
+        ...(g.label ? { label: g.label } : {}),
+        lines: [...g.lines],
+      }))
+      for (const incoming of sampleUpdates) {
+        const key = incoming.situation.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "")
+        if (!key) continue
+        const cleanLines = incoming.lines.map(l => l.trim()).filter(Boolean).slice(0, 8)
+        const idx = mergedSamples.findIndex(g => g.situation.toLowerCase() === key)
+        if (cleanLines.length === 0) {
+          if (idx >= 0) mergedSamples.splice(idx, 1)
+          continue
+        }
+        const entry: VoiceSampleGroup = {
+          situation: key,
+          ...(incoming.label?.trim() ? { label: incoming.label.trim() } : {}),
+          lines: cleanLines,
+        }
+        if (idx >= 0) mergedSamples[idx] = entry
+        else mergedSamples.push(entry)
+      }
+      if (mergedSamples.length > 0) next.voiceSamples = mergedSamples
+      else delete next.voiceSamples
+    }
     if (bondUpdates !== undefined) {
       const merged: Record<string, CompanionBond> = { ...(this.persona?.bonds ?? {}) }
       for (const [rawKey, rawVal] of Object.entries(bondUpdates)) {

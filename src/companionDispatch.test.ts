@@ -317,9 +317,16 @@ test("companionBootstrapPacket includes subjective persona.journal, blocks playe
   c.proficiencies = ["Perception"]
   c.expertise = ["Perception"]
   c.concentration = "Bless"
+  c.setPersona({
+    voice: "Short sentences",
+    voiceSamples: [
+      { situation: "casual_banter", label: "Casual Banter", lines: ["I think we should grab some warm bread before we head out."] },
+    ],
+  })
   const kitBoot = companionBootstrapPacket(c)
   assert.deepEqual(kitBoot.character.spells, [{ name: "Bless", source: "class" }])
   assert.deepEqual(kitBoot.character.weaponMasteries, ["Longsword"])
   assert.deepEqual(kitBoot.character.expertise, ["Perception"])
   assert.equal(kitBoot.character.concentration, "Bless")
+  assert.equal(kitBoot.character.persona.voiceSamples?.[0]?.situation, "casual_banter")
 })
