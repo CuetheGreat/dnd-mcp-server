@@ -1630,6 +1630,7 @@ server.registerTool(
       snapshotId: z.string().max(120).optional().describe("Optional existing milestone snapshot id to link"),
       alsoSnapshot: z.boolean().optional().describe('For action "add": also save a linked append-only milestone snapshot right now'),
       snapshotLabel: z.string().min(1).max(80).optional().describe('For action "add" with alsoSnapshot: custom snapshot label (defaults to chapter title)'),
+      includeOwnSecrets: z.boolean().optional().describe('For action "export": include collapsed <details> Player Own Secrets block from linked origin backstory (default true)'),
       includeDmSecrets: z.boolean().optional().describe('For action "export": include collapsed <details> DM Secrets block from linked origin backstory (default true)'),
       writeMarkdownTo: z.string().max(300).optional().describe('For action "export": optional absolute file path to write the rendered Living Biography Markdown'),
     }).strict(),
@@ -1649,6 +1650,7 @@ server.registerTool(
     snapshotId,
     alsoSnapshot,
     snapshotLabel,
+    includeOwnSecrets,
     includeDmSecrets,
     writeMarkdownTo,
   }) => {
@@ -1715,7 +1717,10 @@ server.registerTool(
         { name: character.name, removed, remainingCount },
       )
     }
-    const exported = exportLivingBiography(character, { includeDmSecrets: includeDmSecrets !== false })
+    const exported = exportLivingBiography(character, {
+      includeOwnSecrets: includeOwnSecrets !== false,
+      includeDmSecrets: includeDmSecrets !== false,
+    })
     let writtenPath: string | undefined
     if (writeMarkdownTo?.trim()) {
       const resolved = path.resolve(writeMarkdownTo.trim())
@@ -1727,6 +1732,7 @@ server.registerTool(
       name: character.name,
       originBackstoryLinked: exported.originBackstoryLinked,
       chapterCount: exported.chapterCount,
+      ownSecretsCount: exported.ownSecretsCount,
       dmSecretsCount: exported.dmSecretsCount,
       ...(writtenPath ? { writtenPath } : {}),
       markdown: exported.markdown,

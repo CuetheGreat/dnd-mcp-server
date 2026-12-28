@@ -54,15 +54,14 @@ describe("character chronicle & living biography export", () => {
       concept: "Disgraced gate-warden seeking to redeem his banner.",
     },
     lifepath: {
-      facts: {
-        gmSpecials: ["Secretly watched by a Black Network recruiter."],
-      },
+      dmSecrets: [{ sourceTable: "104b", entryCode: "104b", text: "Secretly watched by a Black Network recruiter." }],
     },
     narrative: {
       summary: "Raised on the Dock Ward flagstones before swearing his shield to Torm.",
       backstoryProse: "Three winters guarding the Trollwall taught Daven never to trust an easy bargain.",
       motivation: "Clear his late sister's ledger debt.",
       voice: "Clipped, steady, counts steps when nervous.",
+      secrets: ["Quietly keeps his sister's hidden customs ledger inside his boot heel."],
       dmHooks: ["The merchant who framed his sister lives in Luskan."],
     },
     npcs: [
@@ -154,10 +153,11 @@ describe("character chronicle & living biography export", () => {
     const member = sheetPayload.party?.find(m => m.sheet.name === "Ser Daven Ash")
     assert.equal(member?.sheet.chronicle?.length, 2)
 
-    // Living Biography export stitches Chapter 0 (origin draft) + Chapters 1..2 + Moral Evolution + spoiler-gated DM Secrets
-    const bio = chronicle.exportLivingBiography(characterStore.loadOrThrow("Ser Daven Ash"), { includeDmSecrets: true })
+    // Living Biography export stitches Chapter 0 (origin draft) + Chapters 1..2 + Moral Evolution + TWO separate secret blocks
+    const bio = chronicle.exportLivingBiography(characterStore.loadOrThrow("Ser Daven Ash"), { includeOwnSecrets: true, includeDmSecrets: true })
     assert.equal(bio.originBackstoryLinked, true)
     assert.equal(bio.chapterCount, 2)
+    assert.equal(bio.ownSecretsCount, 1)
     assert.equal(bio.dmSecretsCount, 3)
     assert.match(bio.markdown, /# Ser Daven Ash — Living Biography/)
     assert.match(bio.markdown, /\*\*Level:\*\* 5 \*\(started Lv 3, \+2\)\*/)
@@ -167,13 +167,21 @@ describe("character chronicle & living biography export", () => {
     assert.match(bio.markdown, /### Chapter 1: The Velvet Vault/)
     assert.match(bio.markdown, /### Chapter 2: Road to Lethchauntos/)
     assert.match(bio.markdown, /## Moral Evolution/)
-    assert.match(bio.markdown, /<details>\n<summary>DM Secrets \(spoilers\)<\/summary>/)
+    assert.match(bio.markdown, /<details>\n<summary>Player Own Secrets — Ser Daven Ash &amp; DM only \(open if playing as Ser Daven Ash\)<\/summary>/)
+    assert.match(bio.markdown, /customs ledger/)
+    assert.match(bio.markdown, /<details>\n<summary>DM Secrets \(spoilers — unknown to Ser Daven Ash\)<\/summary>/)
     assert.match(bio.markdown, /Black Network recruiter/)
 
-    // Player-safe export omits DM Secrets block completely
-    const playerBio = chronicle.exportLivingBiography(characterStore.loadOrThrow("Ser Daven Ash"), { includeDmSecrets: false })
-    assert.doesNotMatch(playerBio.markdown, /<details>/)
+    // Player-only export keeps Player Own Secrets while omitting DM Secrets
+    const playerBio = chronicle.exportLivingBiography(characterStore.loadOrThrow("Ser Daven Ash"), { includeOwnSecrets: true, includeDmSecrets: false })
+    assert.match(playerBio.markdown, /customs ledger/)
     assert.doesNotMatch(playerBio.markdown, /Black Network recruiter/)
+
+    // Public export omits BOTH secret blocks
+    const publicBio = chronicle.exportLivingBiography(characterStore.loadOrThrow("Ser Daven Ash"), { includeOwnSecrets: false, includeDmSecrets: false })
+    assert.doesNotMatch(publicBio.markdown, /<details>/)
+    assert.doesNotMatch(publicBio.markdown, /customs ledger/)
+    assert.doesNotMatch(publicBio.markdown, /Black Network recruiter/)
 
     // Removing a chapter leaves remaining chapters intact
     const rm = chronicle.removeChronicleChapter(characterStore.loadOrThrow("Ser Daven Ash"), ch2.id)

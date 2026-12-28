@@ -242,6 +242,7 @@ interface LinkedBackstoryDraft {
     faction?: string
   }
   lifepath?: {
+    dmSecrets?: Array<{ sourceTable: string; entryCode: string; text: string }>
     facts?: {
       gmSpecials?: string[]
       birthplaceAnchor?: string
@@ -313,13 +314,15 @@ export function readLinkedBackstoryDraft(backstoryDraftId?: string): LinkedBacks
  */
 export function exportLivingBiography(
   character: Character,
-  options: { includeDmSecrets?: boolean } = {},
+  options: { includeOwnSecrets?: boolean; includeDmSecrets?: boolean } = {},
 ): {
   markdown: string
   originBackstoryLinked: boolean
   chapterCount: number
+  ownSecretsCount: number
   dmSecretsCount: number
 } {
+  const includeOwnSecrets = options.includeOwnSecrets !== false
   const includeDmSecrets = options.includeDmSecrets !== false
   const originDraft = readLinkedBackstoryDraft(character.lineage?.backstoryDraftId)
   const level = Math.max(1, Math.trunc(character.level ?? 1))
@@ -359,6 +362,7 @@ export function exportLivingBiography(
   }
 
   // Chapter 0: Pre-adventure origin backstory (read-only from dnd-backstory-mcp draft when linked)
+  const ownSecrets: string[] = []
   const dmSecrets: string[] = []
   if (originDraft) {
     lines.push("## Origin Story (Before Adventuring)")
@@ -395,6 +399,14 @@ export function exportLivingBiography(
         if (npc.dmNotes) dmSecrets.push(`**${npc.name} (DM Note):** ${npc.dmNotes}`)
       }
       lines.push("")
+    }
+    if (nav?.secrets?.length) {
+      for (const s of nav.secrets) ownSecrets.push(s)
+    }
+    if (originDraft.lifepath?.dmSecrets?.length) {
+      for (const s of originDraft.lifepath.dmSecrets) {
+        dmSecrets.push(`**GM's Special (#${s.entryCode}, Table ${s.sourceTable}):** ${s.text}`)
+      }
     }
     if (originDraft.lifepath?.facts?.gmSpecials?.length) {
       for (const s of originDraft.lifepath.facts.gmSpecials) {
@@ -462,10 +474,21 @@ export function exportLivingBiography(
     lines.push("")
   }
 
-  // Spoiler-safe DM secrets block
+  // Tier 2: Player's own personal secrets (known to this character & DM, hidden from other party members)
+  if (includeOwnSecrets && ownSecrets.length > 0) {
+    lines.push("<details>")
+    lines.push(`<summary>Player Own Secrets — ${character.name} &amp; DM only (open if playing as ${character.name})</summary>`)
+    lines.push("")
+    for (const s of ownSecrets) lines.push(`- ${s}`)
+    lines.push("")
+    lines.push("</details>")
+    lines.push("")
+  }
+
+  // Tier 3: Spoiler-safe DM-only secrets block (unknown even to this character)
   if (includeDmSecrets && dmSecrets.length > 0) {
     lines.push("<details>")
-    lines.push("<summary>DM Secrets (spoilers)</summary>")
+    lines.push(`<summary>DM Secrets (spoilers — unknown to ${character.name})</summary>`)
     lines.push("")
     for (const s of dmSecrets) lines.push(`- ${s}`)
     lines.push("")
@@ -477,6 +500,7 @@ export function exportLivingBiography(
     markdown: lines.join("\n").trimEnd() + "\n",
     originBackstoryLinked: Boolean(originDraft),
     chapterCount: chapters.length,
+    ownSecretsCount: ownSecrets.length,
     dmSecretsCount: dmSecrets.length,
   }
 }
