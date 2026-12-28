@@ -163,7 +163,7 @@ export function listAvailableMapImages(campaignName: string): string[] {
   }
 }
 
-function resolveMapImageFile(campaignName: string, backgroundImage: string | undefined): string | null {
+export function resolveCampaignMapImageFile(campaignName: string, backgroundImage: string | undefined): string | null {
   if (!backgroundImage) return null
   const dir = mapsDirForCampaign(campaignName)
   const candidate = resolveSafeInside(dir, backgroundImage)
@@ -175,6 +175,32 @@ function resolveMapImageFile(campaignName: string, backgroundImage: string | und
     return null
   }
   return candidate
+}
+
+/** Fast fingerprint for a custom map image file under `campaigns/<slug>/maps/`, or null when absent/invalid. */
+export function computeCampaignMapImageHash(campaignName: string, backgroundImage: string | undefined): string | null {
+  const imgPath = resolveCampaignMapImageFile(campaignName, backgroundImage)
+  if (!imgPath) return null
+  return crypto.createHash("sha1").update(statToken(imgPath)).digest("hex").slice(0, 12)
+}
+
+/** Reads a custom campaign map image file as a base64 data URI (used by both Atlas and Battle Map views). */
+export function loadCampaignMapImageData(
+  campaignName: string,
+  filename: string,
+): { filename: string; mimeType: string; imageHash: string; dataUri: string } {
+  const imgPath = resolveCampaignMapImageFile(campaignName, filename)
+  if (!imgPath) {
+    throw new Error(`No custom map image "${filename}" found (expected under campaigns/${toKebabSlug(campaignName)}/maps/).`)
+  }
+  const mimeType = mimeForImagePath(imgPath)
+  const imageHash = crypto.createHash("sha1").update(statToken(imgPath)).digest("hex").slice(0, 12)
+  const dataUri = `data:${mimeType};base64,${fs.readFileSync(imgPath).toString("base64")}`
+  return { filename, mimeType, imageHash, dataUri }
+}
+
+function resolveMapImageFile(campaignName: string, backgroundImage: string | undefined): string | null {
+  return resolveCampaignMapImageFile(campaignName, backgroundImage)
 }
 
 function escapeRegExp(s: string): string {
@@ -258,7 +284,7 @@ function buildMapView(campaign: Campaign, map: ExplorationMap): AtlasMapView {
   const atlas = campaign.atlas!
   const visiblePins = map.pins.filter(p => p.status !== "hidden")
   const visibleIds = new Set(visiblePins.map(p => p.id))
-  const livingNpcs = campaign.npcs.filter(n => !isDefeatedNPC(n))
+  const livingNpcs = campaign.npcs.filter(n => !isDefeatedNPC(n) && n.met !== false)
 
   const pins: AtlasPinView[] = visiblePins.map(p => {
     const linkedLoc = matchLinkedLocation(campaign.locations, p.name)
@@ -276,7 +302,7 @@ function buildMapView(campaign: Campaign, map: ExplorationMap): AtlasMapView {
     return {
       ...pinBase,
       ...(visibleChildMap ? { childMapId: visibleChildMap.id, childMapName: visibleChildMap.name } : {}),
-      ...(linkedLoc?.description ? { locationDescription: linkedLoc.description } : {}),
+      ...(p.status === "visited" && linkedLoc?.description ? { locationDescription: linkedLoc.description } : {}),
       ...(linkedLoc?.settlement
         ? {
             settlement: {

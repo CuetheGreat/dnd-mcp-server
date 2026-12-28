@@ -52,7 +52,13 @@ import {
   zoneFromDistanceFeet,
   type CoverGrade,
 } from "./map/geometry.js"
-import { autoPlaceCombatants, generateBattleMap, getMapCell, renderBattleMapSvg, type GenerateMapInput } from "./map/mapGenerator.js"
+import {
+  computeCampaignMapImageHash,
+  listAvailableMapImages,
+  loadCampaignMapImageData,
+  resolveCampaignMapImageFile,
+} from "./atlasService.js"
+import { autoPlaceCombatants, findNearestPlacement, generateBattleMap, getMapCell, markOccupied, renderBattleMapSvg, type GenerateMapInput } from "./map/mapGenerator.js"
 import type { AoeShape, AoeTemplate, BattleMapState, FogRect, MapObject, MapObjectKind } from "./map/types.js"
 import { computeMenaceStep, estimateCRFromXP } from "./monsterTactics.js"
 import { seedBattlefieldFeatures } from "./terrainFeatures.js"
@@ -196,6 +202,37 @@ export function resolveCombatant(c: CombatantInput): Combatant {
   }
 }
 
+/** One raw reinforcement/late-arrival combatant for encounter_add_combatant. */
+export interface AddCombatantInput extends CombatantInput {
+  /** Optional explicit initiative total (skips rolling initiative when joining on a fixed count or shared wave initiative). */
+  initiative?: number
+  /** Optional explicit battle-map grid X coordinate (0-indexed column). */
+  x?: number
+  /** Optional explicit battle-map grid Y coordinate (0-indexed row). */
+  y?: number
+}
+
+function computeEncounterMenaceStep(encounter: Encounter, partyMembers?: string[]): number {
+  const isParty = isPartySide(encounter, partyMembers)
+  const isEnemy = encounter.enemyFilter(isParty)
+  const totalEnemyCR = encounter.combatants
+    .filter(isEnemy)
+    .reduce((sum, c) => {
+      if (c.monsterName) {
+        try {
+          const m = findMonsterExact(c.monsterName) as { challenge_rating?: number }
+          if (typeof m.challenge_rating === "number" && Number.isFinite(m.challenge_rating)) {
+            return sum + m.challenge_rating
+          }
+        } catch {
+          // fall back to XP estimate
+        }
+      }
+      return sum + estimateCRFromXP(c.xp)
+    }, 0)
+  return computeMenaceStep(totalEnemyCR)
+}
+
 /** Builds a new Encounter from raw inputs. Refuses to replace one that's still running -- that would silently drop its XP and campaign log entry. */
 export function startEncounter(
   current: Encounter | null,
@@ -213,26 +250,128 @@ export function startEncounter(
     seen.add(slugify(c.name))
   }
   const encounter = new Encounter(combatants)
-  const isParty = isPartySide(encounter, options?.partyMembers)
-  const isEnemy = encounter.enemyFilter(isParty)
-  const totalEnemyCR = encounter.combatants
-    .filter(isEnemy)
-    .reduce((sum, c) => {
-      if (c.monsterName) {
-        try {
-          const m = findMonsterExact(c.monsterName) as { challenge_rating?: number }
-          if (typeof m.challenge_rating === "number" && Number.isFinite(m.challenge_rating)) {
-            return sum + m.challenge_rating
-          }
-        } catch {
-          // fall back to XP estimate
-        }
-      }
-      return sum + estimateCRFromXP(c.xp)
-    }, 0)
-  encounter.menaceStep = computeMenaceStep(totalEnemyCR)
+  encounter.menaceStep = computeEncounterMenaceStep(encounter, options?.partyMembers)
   encounter.menacePoints = 0
   return encounter
+}
+
+/**
+ * Adds mid-combat reinforcements or late-joining allies to an active encounter without
+ * resetting initiative, round count, active conditions, concentration, or battle map state.
+ * Auto-places tokens cleanly onto the active Battle Map (or honors explicit x/y coordinates).
+ */
+export function addCombatantsToEncounter(
+  encounter: Encounter,
+  inputs: AddCombatantInput[],
+  options: { partyMembers?: string[]; autoPlace?: boolean } = {},
+) {
+  if (inputs.length === 0) {
+    throw new Error("Provide at least one combatant to add.")
+  }
+  for (const input of inputs) {
+    if ((input.x === undefined) !== (input.y === undefined)) {
+      throw new Error(`Combatant "${input.name}": provide both x and y coordinates (or omit both to auto-place).`)
+    }
+  }
+  const resolved = inputs.map(input => {
+    const c = resolveCombatant(input)
+    if (input.initiative !== undefined) {
+      if (!Number.isFinite(input.initiative)) {
+        throw new Error(`Combatant "${input.name}": initiative must be finite, got ${input.initiative}.`)
+      }
+      c.initiative = Math.round(input.initiative)
+    }
+    return c
+  })
+  // Guard against duplicate persisted character slugs across existing + incoming combatants.
+  const seenSlugs = new Set(encounter.combatants.filter(c => c.isPersistedCharacter).map(c => slugify(c.name)))
+  for (const c of resolved.filter(c => c.isPersistedCharacter)) {
+    const slug = slugify(c.name)
+    if (seenSlugs.has(slug)) {
+      throw new Error(`"${c.name}" is already in this encounter (names that differ only in case or punctuation are the same saved character).`)
+    }
+    seenSlugs.add(slug)
+  }
+
+  encounter.addCombatants(resolved)
+  encounter.menaceStep = computeEncounterMenaceStep(encounter, options.partyMembers)
+
+  const placed: Record<string, { x: number; y: number }> = {}
+  const map = encounter.battleMap
+  if (map) {
+    const generated = generateBattleMap(map.config)
+    const isStanding = (c: Combatant) => c.hp > 0 && !isCombatantDead(c)
+    const occupied = new Set<string>()
+    for (const c of encounter.combatants) {
+      if (c.position && isStanding(c)) {
+        markOccupied(occupied, c.position.x, c.position.y, tokenOccupiedSpan(normalizeTokenSize(c.sizeCategory)))
+      }
+    }
+    const isParty = isPartySide(encounter, options.partyMembers)
+    const placedParty = encounter.combatants.filter(c => c.position && isStanding(c) && isParty(c))
+    const placedEnemies = encounter.combatants.filter(c => c.position && isStanding(c) && !isParty(c))
+    const avgPos = (list: Combatant[], fallback: { x: number; y: number }) =>
+      list.length > 0
+        ? {
+            x: Math.round(list.reduce((s, c) => s + c.position!.x, 0) / list.length),
+            y: Math.round(list.reduce((s, c) => s + c.position!.y, 0) / list.length),
+          }
+        : fallback
+    const defaultPartyAnchor = { x: Math.floor(generated.grid.w * 0.25), y: Math.floor(generated.grid.h * 0.5) }
+    const defaultEnemyAnchor = { x: Math.floor(generated.grid.w * 0.72), y: Math.floor(generated.grid.h * 0.5) }
+
+    const autoPlace = options.autoPlace ?? true
+    let anyPartyPlaced = false
+    for (let i = 0; i < resolved.length; i++) {
+      const c = resolved[i]
+      const raw = inputs[i]
+      const span = tokenOccupiedSpan(normalizeTokenSize(c.sizeCategory))
+      let pos: { x: number; y: number } | undefined
+      if (raw.x !== undefined && raw.y !== undefined) {
+        const updated = encounter.setTokenPosition(c.name, raw.x, raw.y)
+        pos = updated.position!
+      } else if (autoPlace) {
+        const partySide = isParty(c)
+        const anchor = partySide
+          ? avgPos(placedParty, defaultPartyAnchor)
+          : avgPos(placedEnemies, defaultEnemyAnchor)
+        const best = findNearestPlacement(generated.grid, occupied, anchor.x, anchor.y, span)
+        const updated = encounter.setTokenPosition(c.name, best.x, best.y)
+        pos = updated.position!
+      }
+      if (pos) {
+        markOccupied(occupied, pos.x, pos.y, span)
+        placed[c.name] = pos
+        if (isParty(c)) {
+          placedParty.push(c)
+          anyPartyPlaced = true
+        } else {
+          placedEnemies.push(c)
+        }
+      }
+    }
+    if (Object.keys(placed).length > 0) {
+      syncZonesFromBattleMap(encounter)
+      if (map.fog.enabled && anyPartyPlaced) {
+        revealFogAroundParty(encounter, map.fog.visionRadiusFt ?? 30, options.partyMembers)
+      }
+    }
+  }
+
+  const summaryParts = resolved.map(c => `${c.name} (init ${c.initiative}${placed[c.name] ? ` @ ${placed[c.name].x},${placed[c.name].y}` : ""})`)
+  const line = `Joined Round ${encounter.round}: ${summaryParts.join(", ")} · Current turn: ${encounter.getCurrentTurn().name}`
+
+  return {
+    line,
+    added: resolved,
+    placed,
+    round: encounter.round,
+    combatants: encounter.combatants,
+    currentTurn: encounter.getCurrentTurn(),
+    upcoming: encounter.upcomingTurns(),
+    combatOver: encounter.isCombatOver(),
+    version: encounter.version,
+  }
 }
 
 function savedEncounterSnapshotPaths(root = dataDir): string[] {
@@ -2565,11 +2704,29 @@ export interface GenerateEncounterMapOptions extends GenerateMapInput {
   terrainFeatures?: number
   /** Optional campaign partyMembers roster so saved-sheet villains aren't placed with the party or given party LOS. */
   partyMembers?: string[]
+  /** Optional active campaign name used to validate custom `backgroundImage` under `campaigns/<slug>/maps/`. */
+  campaignName?: string
 }
 
-/** Generate and attach a procedural battle map to the active encounter, optionally auto-placing tokens and initial fog. */
+/** Generate and attach a procedural (or custom-image-backed) battle map to the active encounter, optionally auto-placing tokens and initial fog. */
 export function generateEncounterMap(encounter: Encounter, options: GenerateEncounterMapOptions = {}) {
   const seed = options.seed?.trim() || crypto.randomBytes(4).toString("hex")
+  const rawBg = typeof options.backgroundImage === "string" ? options.backgroundImage.trim() : ""
+  let backgroundImage: string | undefined
+  if (rawBg) {
+    if (!options.campaignName) {
+      throw new Error("Custom battle map backgroundImage requires an active campaign.")
+    }
+    const resolved = resolveCampaignMapImageFile(options.campaignName, rawBg)
+    if (!resolved) {
+      const available = listAvailableMapImages(options.campaignName)
+      throw new Error(
+        `Custom battle map image "${rawBg}" not found in this campaign's maps folder.` +
+          (available.length ? ` Available images: ${available.join(", ")}.` : " No map images are present yet."),
+      )
+    }
+    backgroundImage = rawBg
+  }
   const generated = generateBattleMap({
     kind: options.kind,
     size: options.size,
@@ -2577,6 +2734,9 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
     complexity: options.complexity,
     theme: options.theme,
     gridScale: options.gridScale,
+    widthCells: options.widthCells,
+    heightCells: options.heightCells,
+    backgroundImage,
   })
 
   const state: BattleMapState = {
@@ -2634,7 +2794,9 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
   }
 
   const line =
-    `Battle map generated: ${generated.config.kind} (${generated.config.theme}, ${generated.config.widthCells}×${generated.config.heightCells} @ ${generated.config.gridScale} ft, seed "${seed}")` +
+    (generated.config.backgroundImage
+      ? `Battle map loaded: custom art "${generated.config.backgroundImage}" (${generated.config.widthCells}×${generated.config.heightCells} @ ${generated.config.gridScale} ft)`
+      : `Battle map generated: ${generated.config.kind} (${generated.config.theme}, ${generated.config.widthCells}×${generated.config.heightCells} @ ${generated.config.gridScale} ft, seed "${seed}")`) +
     (Object.keys(placed).length ? ` — placed ${Object.keys(placed).length} token(s)` : "") +
     (seeded.features.length ? ` · ${seeded.features.length} terrain feature(s)` : "") +
     (state.fog.enabled ? " [fog on]" : "")
@@ -2645,9 +2807,19 @@ export function generateEncounterMap(encounter: Encounter, options: GenerateEnco
     rooms: generated.rooms,
     placed,
     ...(seeded.features.length ? { terrainFeatures: seeded.features } : {}),
+    ...(options.campaignName ? { availableMapImages: listAvailableMapImages(options.campaignName) } : {}),
     fog: state.fog,
     version: encounter.version,
   }
+}
+
+/** Loads the active battle map's custom background image from `campaigns/<campaign-slug>/maps/` as a data URI. */
+export function loadEncounterMapBackgroundImage(encounter: Encounter, campaignName: string) {
+  const filename = encounter.battleMap?.config.backgroundImage
+  if (!filename) {
+    throw new Error("The active battle map does not have a custom backgroundImage set.")
+  }
+  return loadCampaignMapImageData(campaignName, filename)
 }
 
 /**
@@ -3382,13 +3554,22 @@ export interface PlayerCombatantIntel {
   notes: string[]
 }
 
-/** Build the full UI payload for the MCP App (immersive tabletop enemy masking, observable gear & discovered intel, deterministic SVG, AoE hit lists, and fog-filtered trails & recent combat events). */
+/** Build the full UI payload for the MCP App (immersive tabletop enemy masking, observable gear & discovered intel, deterministic SVG, optional custom battle map image metadata, AoE hit lists, and fog-filtered trails & recent combat events). */
 export function buildBattleMapAppPayload(
   encounter: Encounter,
-  options: { recap?: Omit<EndedEncounterRecap, "snapshot">; partyMembers?: string[] } = {},
+  options: { recap?: Omit<EndedEncounterRecap, "snapshot">; partyMembers?: string[]; campaignName?: string } = {},
 ) {
   const map = encounter.battleMap
   const mapSvg = map ? renderBattleMapSvg(map.config) : null
+  const bgFilename = map?.config.backgroundImage
+  const bgHash = bgFilename && options.campaignName ? computeCampaignMapImageHash(options.campaignName, bgFilename) : null
+  const backgroundImage = bgFilename
+    ? {
+        hasBackgroundImage: bgHash !== null,
+        filename: bgFilename,
+        imageHash: bgHash,
+      }
+    : { hasBackgroundImage: false, imageHash: null as string | null }
   const isParty = isPartySide(encounter, options.partyMembers)
   const fogActive = Boolean(map?.fog.enabled)
   const computedFog = fogActive && map ? computePartyFogVisibility(encounter, undefined, options.partyMembers) : null
@@ -3652,6 +3833,7 @@ export function buildBattleMapAppPayload(
       ...(options.recap ? { isRecap: true, recapMeta: options.recap } : { isRecap: false }),
     },
     mapSvg,
+    backgroundImage,
     aoeHits,
     fogView,
   }

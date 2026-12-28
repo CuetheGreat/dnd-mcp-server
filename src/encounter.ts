@@ -175,37 +175,42 @@ export class Encounter {
   /** Per-hit Menace step computed from total enemy CR (defaults to 4 if uninitialized). */
   menaceStep: number
 
+  /** Validates one combatant's invariants against `seenNames` and registers its name. */
+  private static validateCombatant(c: Combatant, seenNames: Set<string>): void {
+    if (typeof c.name !== "string" || c.name.trim() === "") {
+      throw new Error("Combatant name can't be empty.")
+    }
+    if (seenNames.has(c.name)) {
+      throw new Error(`Duplicate combatant name "${c.name}" -- give each combatant a unique name (e.g. "${c.name} 1", "${c.name} 2").`)
+    }
+    seenNames.add(c.name)
+    if (!Number.isFinite(c.maxHp) || c.maxHp <= 0) {
+      throw new Error(`Combatant "${c.name}"'s maxHp must be positive, got ${c.maxHp}.`)
+    }
+    if (!Number.isFinite(c.hp) || c.hp > c.maxHp) {
+      throw new Error(`Combatant "${c.name}"'s hp (${c.hp}) can't exceed maxHp (${c.maxHp}).`)
+    }
+    if (c.hp < 0) {
+      throw new Error(`Combatant "${c.name}"'s hp can't be negative, got ${c.hp}.`)
+    }
+    if (!Number.isFinite(c.ac) || c.ac <= 0) {
+      throw new Error(`Combatant "${c.name}"'s ac must be positive, got ${c.ac}.`)
+    }
+    if (!Number.isFinite(c.initiative)) {
+      throw new Error(`Combatant "${c.name}"'s initiative must be finite, got ${c.initiative}.`)
+    }
+    if (!Number.isFinite(c.xp) || c.xp < 0) {
+      throw new Error(`Combatant "${c.name}"'s xp can't be negative, got ${c.xp}.`)
+    }
+  }
+
   constructor(combatants: Combatant[]) {
     if (combatants.length === 0) {
       throw new Error("Encounter requires at least one combatant.")
     }
     const names = new Set<string>()
     for (const c of combatants) {
-      if (typeof c.name !== "string" || c.name.trim() === "") {
-        throw new Error("Combatant name can't be empty.")
-      }
-      if (names.has(c.name)) {
-        throw new Error(`Duplicate combatant name "${c.name}" -- give each combatant a unique name (e.g. "${c.name} 1", "${c.name} 2").`)
-      }
-      names.add(c.name)
-      if (!Number.isFinite(c.maxHp) || c.maxHp <= 0) {
-        throw new Error(`Combatant "${c.name}"'s maxHp must be positive, got ${c.maxHp}.`)
-      }
-      if (!Number.isFinite(c.hp) || c.hp > c.maxHp) {
-        throw new Error(`Combatant "${c.name}"'s hp (${c.hp}) can't exceed maxHp (${c.maxHp}).`)
-      }
-      if (c.hp < 0) {
-        throw new Error(`Combatant "${c.name}"'s hp can't be negative, got ${c.hp}.`)
-      }
-      if (!Number.isFinite(c.ac) || c.ac <= 0) {
-        throw new Error(`Combatant "${c.name}"'s ac must be positive, got ${c.ac}.`)
-      }
-      if (!Number.isFinite(c.initiative)) {
-        throw new Error(`Combatant "${c.name}"'s initiative must be finite, got ${c.initiative}.`)
-      }
-      if (!Number.isFinite(c.xp) || c.xp < 0) {
-        throw new Error(`Combatant "${c.name}"'s xp can't be negative, got ${c.xp}.`)
-      }
+      Encounter.validateCombatant(c, names)
     }
 
     this.combatants = [...combatants].sort(
@@ -217,6 +222,36 @@ export class Encounter {
     this.version = 0
     this.menacePoints = 0
     this.menaceStep = 4
+  }
+
+  /**
+   * Inserts mid-combat reinforcements or newly arriving allies into the active initiative order
+   * without resetting round count, current turn, battle map state, active conditions, or trails.
+   * Ties place newcomers after existing combatants so the current actor's turn isn't hijacked.
+   */
+  addCombatants(incoming: Combatant[]): Combatant[] {
+    if (incoming.length === 0) {
+      throw new Error("addCombatants requires at least one combatant.")
+    }
+    const existingNames = new Set(this.combatants.map(c => c.name))
+    for (const c of incoming) {
+      Encounter.validateCombatant(c, existingNames)
+    }
+    const currentActor = this.getCurrentTurn()
+    const tagged = [
+      ...this.combatants.map((c, idx) => ({ c, isNew: false, idx })),
+      ...incoming.map((c, idx) => ({ c, isNew: true, idx })),
+    ]
+    tagged.sort((a, b) => {
+      if (b.c.initiative !== a.c.initiative) return b.c.initiative - a.c.initiative
+      if (a.isNew !== b.isNew) return a.isNew ? 1 : -1
+      return a.idx - b.idx
+    })
+    this.combatants = tagged.map(t => t.c)
+    const nextIdx = this.combatants.indexOf(currentActor)
+    this.turnIndex = nextIdx >= 0 ? nextIdx : 0
+    this.version++
+    return incoming
   }
 
   /** Adjusts battlefield Menace Points (clamped >= 0). */

@@ -79,10 +79,14 @@ export interface NPC {
   shop?: { itemName: string; price: number }[]
   /** What this NPC wants, so they can push back on the party instead of agreeing to everything. */
   motive?: string
+  /** Optional DM-only notes (social DCs, persuasion levers, secret traits/mechanics). Stripped from all player-facing views and atlas payloads. */
+  dmNotes?: string
   /** Whether the party has learned this NPC's proper name in play. Omitted/true = known; false = DM-only until introduced. */
   nameKnown?: boolean
   /** Observable handle shown in briefs and player-facing UI before `nameKnown` is true (e.g. "Young woman with a birch broom"). */
   alias?: string
+  /** Whether the party has encountered this NPC yet. Omitted/true = visible on player atlas when lastSeen matches; false = DM-only until met. */
+  met?: boolean
 }
 
 export interface Location {
@@ -137,6 +141,18 @@ export interface CloseSessionOptions {
   relationships?: Record<string, string>
   openPromises?: string[]
   chaosDelta?: -1 | 1
+}
+
+/** DM-only pointer to a converted published adventure module (stripped from player-facing views and UIs). */
+export interface CampaignModule {
+  /** Absolute or workspace path to the adventure Markdown/module file. */
+  sourcePath?: string
+  /** Current chapter, part, or room key in the adventure. */
+  currentScene?: string
+  /** Intended level range for this adventure module, e.g. [1, 2]. */
+  recommendedLevels?: [number, number]
+  /** Optional DM-only conversion, scaling, or bridge notes. */
+  notes?: string
 }
 
 /** Optional solo / small-party house rules (all opt-in, off by default; supports 1-PC, PC+1, PC+2, or full parties). */
@@ -200,6 +216,8 @@ export interface CampaignOptions {
   activeEffects?: CampaignEffect[]
   /** Tracked faction and settlement renown standings. */
   factions?: FactionStanding[]
+  /** Optional DM-only pointer to a pre-written adventure module (source file, current scene, level range, notes). */
+  module?: CampaignModule
 }
 
 /** A threat's pieces as they join a campaign: its villain and allies, places, quest (with escalation stages) and secrets. */
@@ -254,6 +272,7 @@ export class Campaign {
   activeSkillChallenge?: SkillChallengeState
   activeEffects: CampaignEffect[]
   factions: FactionStanding[]
+  module?: CampaignModule
 
   constructor(options: CampaignOptions) {
     if (options.name.trim() === "") {
@@ -305,6 +324,7 @@ export class Campaign {
     this.atlas = normalizeAtlas(options.atlas)
     if (options.fateRollsEnabled === true) this.fateRollsEnabled = true
     this.soloRules = normalizeSoloRules(options.soloRules)
+    this.module = normalizeModule(options.module)
     this.cluePoints =
       typeof options.cluePoints === "number" && Number.isFinite(options.cluePoints) && options.cluePoints > 0
         ? Math.round(options.cluePoints)
@@ -431,6 +451,34 @@ export class Campaign {
   setSetting(setting: string): void {
     const trimmed = setting.trim()
     this.setting = trimmed || undefined
+  }
+
+  /** Sets, merges, or clears DM-only published adventure module metadata (empty string clears a field; null clears all). */
+  setModule(updates: Partial<CampaignModule> | null): void {
+    if (updates === null) {
+      this.module = undefined
+      return
+    }
+    const merged: CampaignModule = { ...(this.module ?? {}) }
+    if (updates.sourcePath !== undefined) {
+      const s = updates.sourcePath.trim()
+      if (s) merged.sourcePath = s
+      else delete merged.sourcePath
+    }
+    if (updates.currentScene !== undefined) {
+      const s = updates.currentScene.trim()
+      if (s) merged.currentScene = s
+      else delete merged.currentScene
+    }
+    if (updates.recommendedLevels !== undefined) {
+      merged.recommendedLevels = updates.recommendedLevels
+    }
+    if (updates.notes !== undefined) {
+      const s = updates.notes.trim()
+      if (s) merged.notes = s
+      else delete merged.notes
+    }
+    this.module = normalizeModule(merged)
   }
 
   /** Initializes or updates the campaign's Calendar of Harptos world clock. */
@@ -673,7 +721,15 @@ export class Campaign {
     // untouched optional field from a tool call) must not blank out an existing value.
     const defined = Object.fromEntries(
       Object.entries(updates).filter(([, value]) => value !== undefined),
-    )
+    ) as Partial<Omit<NPC, "name">>
+    if (defined.dmNotes !== undefined) {
+      const trimmed = defined.dmNotes.trim()
+      if (trimmed) defined.dmNotes = trimmed
+      else {
+        delete defined.dmNotes
+        delete npc.dmNotes
+      }
+    }
     Object.assign(npc, defined)
     return npc
   }
@@ -755,7 +811,13 @@ export class Campaign {
     if (fields.description === undefined || fields.disposition === undefined) {
       throw missing("NPC", name, this.npcs.map(n => n.name), "description and disposition")
     }
-    const npc = { name, ...definedOnly(fields) } as NPC
+    const defined = definedOnly(fields)
+    if (defined.dmNotes !== undefined) {
+      const trimmed = defined.dmNotes.trim()
+      if (trimmed) defined.dmNotes = trimmed
+      else delete defined.dmNotes
+    }
+    const npc = { name, ...defined } as NPC
     this.addNPC(npc)
     return { created: true, npc }
   }
@@ -864,6 +926,7 @@ export class Campaign {
       ...(this.activeSkillChallenge ? { activeSkillChallenge: this.activeSkillChallenge } : {}),
       ...(this.activeEffects.length > 0 ? { activeEffects: this.activeEffects } : {}),
       ...(this.factions.length > 0 ? { factions: this.factions } : {}),
+      ...(this.module ? { module: this.module } : {}),
     }
   }
 }
@@ -915,6 +978,25 @@ function normalizeSoloRules(raw: SoloRules | undefined): SoloRules | undefined {
   if (typeof raw.damageCapPercent === "number" && Number.isFinite(raw.damageCapPercent) && raw.damageCapPercent >= 10 && raw.damageCapPercent <= 99) {
     out.damageCapPercent = Math.round(raw.damageCapPercent)
   }
+  return Object.keys(out).length ? out : undefined
+}
+
+/** Cleans optional DM-only CampaignModule metadata, returning undefined when empty. */
+function normalizeModule(raw: CampaignModule | undefined): CampaignModule | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const out: CampaignModule = {}
+  if (typeof raw.sourcePath === "string" && raw.sourcePath.trim()) out.sourcePath = raw.sourcePath.trim()
+  if (typeof raw.currentScene === "string" && raw.currentScene.trim()) out.currentScene = raw.currentScene.trim()
+  if (
+    Array.isArray(raw.recommendedLevels) &&
+    raw.recommendedLevels.length === 2 &&
+    raw.recommendedLevels.every(n => typeof n === "number" && Number.isFinite(n))
+  ) {
+    const lo = Math.min(20, Math.max(1, Math.round(raw.recommendedLevels[0])))
+    const hi = Math.min(20, Math.max(lo, Math.round(raw.recommendedLevels[1])))
+    out.recommendedLevels = [lo, hi]
+  }
+  if (typeof raw.notes === "string" && raw.notes.trim()) out.notes = raw.notes.trim()
   return Object.keys(out).length ? out : undefined
 }
 
@@ -1005,21 +1087,24 @@ export function isFriendly(disposition: string): boolean {
   return /^\s*(friend|friendly|ally|allied|loyal)\b/i.test(disposition)
 }
 
-/** The brief's NPCs: the living ones, at most BRIEF_NPCS, those tied to an active quest first, then the newest; the rest only counted. */
+/** The brief's NPCs: the living ones, at most BRIEF_NPCS, met NPCs prioritized ahead of pre-seeded unmet NPCs (quest-tied first, then newest); the rest only counted. */
 const BRIEF_NPCS = 12
-function briefNPCs(campaign: Campaign) {
+function briefNPCs(campaign: Campaign, options: { excludeUnmet?: boolean } = {}) {
   const active = campaign.quests.filter(q => q.status === "active")
   const tied = (n: NPC) => active.some(q => q.villain === n.name || [q.notes, ...(q.escalationStages ?? [])].some(t => t.includes(n.name)))
-  const living = campaign.npcs.filter(n => !isDefeatedNPC(n))
-  // Newest first: the record appends new NPCs, and upsert_npc keeps an NPC in place, so a later index is a later arrival.
-  const ranked = [...living.filter(tied), ...living.filter(n => !tied(n)).reverse()]
+  const living = campaign.npcs.filter(n => !isDefeatedNPC(n) && (!options.excludeUnmet || n.met !== false))
+  // Met NPCs always take priority over pre-seeded unmet module NPCs; within each group, quest-tied first then newest.
+  const rankGroup = (group: NPC[]) => [...group.filter(tied), ...group.filter(n => !tied(n)).reverse()]
+  const ranked = [...rankGroup(living.filter(n => n.met !== false)), ...rankGroup(living.filter(n => n.met === false))]
   const shown = ranked.slice(0, BRIEF_NPCS)
   return {
     npcs: shown.map(n => ({
       name: n.name,
       ...(n.nameKnown === false ? { nameKnown: false, ...(n.alias ? { alias: n.alias } : {}) } : {}),
+      ...(n.met === false ? { met: false } : {}),
       disposition: n.disposition,
       ...(n.motive ? { motive: n.motive } : {}),
+      ...(n.dmNotes ? { dmNotes: n.dmNotes } : {}),
       ...(n.lastSeen ? { lastSeen: n.lastSeen } : {}),
     })),
     ...(ranked.length > shown.length ? { npcsOmitted: ranked.length - shown.length } : {}),
@@ -1028,13 +1113,19 @@ function briefNPCs(campaign: Campaign) {
 
 const escalationLine = (q: Quest) => `${q.escalationStage}/${q.escalationStages!.length}: ${q.escalationStages![q.escalationStage! - 1]}`
 
-export function campaignBrief<R>(campaign: Campaign, partyRoster: R[], recentLogCount = 5) {
+export function campaignBrief<R>(
+  campaign: Campaign,
+  partyRoster: R[],
+  recentLogCount = 5,
+  options: { excludeUnmet?: boolean } = {},
+) {
   const partyLoc = campaign.atlas?.partyLocation
   const partyMap = partyLoc ? campaign.atlas?.maps.find(m => m.id === partyLoc.mapId) : undefined
   const partyPin = partyMap?.pins.find(p => p.id === partyLoc?.pinId)
   return {
     name: campaign.name,
     ...(campaign.setting ? { setting: campaign.setting } : {}),
+    ...(campaign.module ? { module: campaign.module } : {}),
     ...(campaign.worldClock ? { worldClock: worldClockView(campaign.worldClock) } : {}),
     ...(partyMap && partyPin ? { partyLocation: { map: partyMap.name, mapId: partyMap.id, pin: partyPin.name, pinId: partyPin.id } } : {}),
     stakes: campaign.stakes ?? null,
@@ -1087,7 +1178,7 @@ export function campaignBrief<R>(campaign: Campaign, partyRoster: R[], recentLog
         // Only the first line: seed notes split paragraphs with blank lines, MacGuffin notes with single newlines. get_campaign quest: has the rest.
         notes: q.notes.split("\n")[0],
       })),
-    ...briefNPCs(campaign),
+    ...briefNPCs(campaign, options),
     locations: campaign.locations.map(l => l.name),
     // The clue list stays in detail "full"; the brief only needs the truth itself.
     unrevealedSecrets: campaign.secrets.filter(s => !s.revealed).map(s => s.text.replace(/ Clues: .*$/s, "")),

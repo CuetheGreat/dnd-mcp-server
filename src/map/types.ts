@@ -50,6 +50,8 @@ export interface BattleMapConfig {
   gridScale: number
   /** Room count reported by the generator (dungeon maps). */
   roomCount: number
+  /** Optional custom battle map art filename under campaigns/<campaign-slug>/maps/ (e.g. "garden-atlas.jpg"). */
+  backgroundImage?: string
 }
 
 export interface AoeTemplate {

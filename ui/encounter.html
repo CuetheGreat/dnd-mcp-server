@@ -324,6 +324,9 @@
   const pending = new Map()
   let state = null
   let mapSvg = null
+  let bgMeta = null
+  const battleImageCache = new Map()
+  const battleImageLoading = new Set()
   let aoeHits = {}
   let fogView = null
   let fogMaskSeq = 0
@@ -494,6 +497,40 @@
     })
   }
 
+  function safeImageUri(uri) {
+    if (typeof uri !== "string") return null
+    return /^data:image\/(?:png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(uri) ? uri : null
+  }
+
+  function bgImgKey(meta) {
+    return `${(meta && meta.filename) || ""}|${(meta && meta.imageHash) || "none"}`
+  }
+
+  async function ensureBattleMapImage(meta) {
+    if (!meta || !meta.hasBackgroundImage || !meta.imageHash) return
+    const key = bgImgKey(meta)
+    if (battleImageCache.has(key) || battleImageLoading.has(key)) return
+    battleImageLoading.add(key)
+    try {
+      const res = await callTool("ui_get_battle_map_image", {})
+      const text = res.content && res.content[res.content.length - 1] && res.content[res.content.length - 1].text
+      if (!res.isError && text) {
+        const parsed = JSON.parse(text)
+        const uri = safeImageUri(parsed && parsed.dataUri)
+        if (uri) {
+          battleImageCache.set(key, { dataUri: uri })
+          if (bgMeta && bgImgKey(bgMeta) === key) render(null)
+        } else {
+          battleImageCache.set(key, { failed: true })
+        }
+      }
+    } catch {
+      // Leave cache empty on transient RPC failure so the next poll can retry cleanly.
+    } finally {
+      battleImageLoading.delete(key)
+    }
+  }
+
   async function refresh(force = false) {
     if (isDragging) {
       pendingRefresh = true
@@ -516,8 +553,10 @@
       lastVersion = typeof payload.version === "number" ? payload.version : (payload.encounter ? payload.encounter.version : -1)
       state = payload.encounter || null
       mapSvg = payload.mapSvg || null
+      bgMeta = payload.backgroundImage || null
       aoeHits = payload.aoeHits || {}
       fogView = payload.fogView || null
+      if (bgMeta && bgMeta.hasBackgroundImage) ensureBattleMapImage(bgMeta)
       justSynced = true
       render(null)
       setTimeout(() => {
@@ -1047,10 +1086,14 @@
 
     const worldG = svgEl("g", { transform: `translate(${AXIS_PAD} ${AXIS_PAD})` })
 
+    const cachedBg = bgMeta && bgMeta.hasBackgroundImage ? battleImageCache.get(bgImgKey(bgMeta)) : null
+    if (cachedBg && !cachedBg.failed && cachedBg.dataUri) {
+      worldG.append(svgEl("image", { href: cachedBg.dataUri, x: 0, y: 0, width: mapW, height: mapH, preserveAspectRatio: "none" }))
+    }
     if (mapSvg) {
       const encoded = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(mapSvg)
       worldG.append(svgEl("image", { href: encoded, x: 0, y: 0, width: mapW, height: mapH, preserveAspectRatio: "none" }))
-    } else {
+    } else if (!cachedBg || cachedBg.failed) {
       worldG.append(svgEl("rect", { x: 0, y: 0, width: mapW, height: mapH, fill: "#2b2b33" }))
     }
 

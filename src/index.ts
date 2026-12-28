@@ -9,6 +9,15 @@ import { CompanionDispatchSession } from "./companionDispatch.js"
 import { conversationOptionsSchema, sceneBlockSchema } from "./conversation.js"
 import { type Campaign, DEFAULT_MCGUFFIN_CHANCE, campaignConstraints, questPull, wanderersFor } from "./campaign.js"
 import { ADVANCE_UNTIL_TARGETS, HARPTOS_FESTIVALS, HARPTOS_MONTHS, worldClockView } from "./calendar.js"
+import {
+  canonFactionLookup,
+  canonFestivalLookup,
+  canonMonsterEcologyLookup,
+  canonSettlementLookup,
+  canonVillainEcologyLookup,
+  glossaryMissWebHint,
+  srdMissWebHint,
+} from "./canonHints.js"
 import { MONSTER_ROLES, resolveMonsterTactics } from "./monsterTactics.js"
 import {
   CAMP_TERRAINS,
@@ -52,7 +61,7 @@ import {
   upsertAtlasPin,
   upsertAtlasRoute,
 } from "./atlas.js"
-import { buildAtlasPayload, listAvailableMapImages, loadMapBackgroundImage, travelPartyTo } from "./atlasService.js"
+import { buildAtlasPayload, computeCampaignMapImageHash, listAvailableMapImages, loadMapBackgroundImage, travelPartyTo } from "./atlasService.js"
 import { buildPartySheetPayload, listCharacterPortraits, loadCharacterPortrait, setCharacterPortrait } from "./partySheet.js"
 import { applyPartyLoadoutActions, equipPartyItem, transferPartyItem } from "./partyInventory.js"
 import { contentTopics } from "./topics.js"
@@ -77,6 +86,29 @@ import { addSheetSpell, syncSpellSlots } from "./spellcasting.js"
 import { buyItem, sellItem } from "./shop.js"
 import { addItemFromCatalog, withArmorRefresh, buildCharacterFromSRD, classFeatureProgressionsAtLevel, levelUpTo, resolveLevelUp, resolveHitDieSize, setWeaponMasteries } from "./characterBuilder.js"
 import { exists, loadOrThrow, save, deleteCharacter, listCharacters } from "./characterStore.js"
+import {
+  buildRosterOverview,
+  deleteRosterBlueprint,
+  deployFromRoster,
+  evolvedCharacterSummary,
+  listCharacterSnapshots,
+  listRosterBlueprints,
+  loadRosterBlueprint,
+  promoteLiveCharacterToRoster,
+  recordCampaignOnCharacter,
+  restoreCharacterSnapshot,
+  rosterBlueprintExists,
+  rosterBlueprintSummary,
+  saveCharacterSnapshot,
+  saveRosterBlueprint,
+  snapshotSummary,
+} from "./rosterStore.js"
+import {
+  appendChronicleChapter,
+  exportLivingBiography,
+  removeChronicleChapter,
+  updateChronicleChapter,
+} from "./chronicle.js"
 import {
   roll4d6DropLowest,
   rollCheck,
@@ -125,10 +157,12 @@ import {
   syncEncounterCombatant,
   weaponAttack,
   targetCreatureType,
+  addCombatantsToEncounter,
   buildBattleMapAppPayload,
   clearSustainedSpellEffect,
   expireTemporaryEffects,
   generateEncounterMap,
+  loadEncounterMapBackgroundImage,
   loadLastEncounterRecap,
   moveTokenInEncounter,
   revealCombatantIntel,
@@ -278,12 +312,12 @@ const server = new McpServer(
         "Bloodied / Critical / Down) while showing exact rolls, AC, and HP for party members. Omit dice callouts on beats with no rolls or secrets, and " +
         "never print Harptos date/time stamps in chat turns (the side panel already displays the live clock).",
       "",
-      "TOOLS: Combat -- start_encounter (fromCheck: true runs the last encounter_check fight; pass visibleGear for notable observable enemy armor/weapons on ad-hoc foes), then immediately infer kind/size/theme from the scene and call encounter_generate_map yourself so the player's Battle Map opens ready to play (never ask the player to pick a map; use encounter_move_token / encounter_aoe / encounter_map_object / encounter_fog as the fight unfolds, and encounter_reveal_intel when a player succeeds on a Study check or feature like Know Your Enemy to unlock enemy AC, speed, defenses, traits, or notes on the Battle Map), then encounter_attack for each attack (it reads AC, rolls, and applies damage), cast_spell for a character's spell (slots, concentration, saves), add_condition / remove_condition for SRD conditions AND active combat buffs/debuffs (Bless, Shield of Faith, Dodging, Bane, Hex, Vexed, Sapped, etc., with roundsRemaining), next_turn to " +
+      "TOOLS: Combat -- start_encounter (fromCheck: true runs the last encounter_check fight; pass visibleGear for notable observable enemy armor/weapons on ad-hoc foes), encounter_add_combatant to drop mid-combat reinforcements/waves or newly arriving allies into the active initiative order without resetting the fight or Battle Map, then immediately infer kind/size/theme (or pass custom backgroundImage + widthCells/heightCells from campaigns/<slug>/maps/) and call encounter_generate_map yourself so the player's Battle Map opens ready to play (never ask the player to pick a map; use encounter_move_token / encounter_aoe / encounter_map_object / encounter_fog as the fight unfolds, and encounter_reveal_intel when a player succeeds on a Study check or feature like Know Your Enemy to unlock enemy AC, speed, defenses, traits, or notes on the Battle Map), then encounter_attack for each attack (it reads AC, rolls, and applies damage), cast_spell for a character's spell (slots, concentration, saves), add_condition / remove_condition for SRD conditions AND active combat buffs/debuffs (Bless, Shield of Faith, Dodging, Bane, Hex, Vexed, Sapped, etc., with roundsRemaining), next_turn to " +
         "advance, get_encounter for state; a downed hero's turn is character_death_save; loot_creature target: \"all\" searches the bodies; end_encounter awards XP (its chaosDelta and logText replace set_campaign chaos and add_log_entry calls). award_xp pays XP for wins that " +
         "weren't fights (a bypassed fight, a milestone, a hard social win). apply_damage, heal, add_condition and remove_condition take a combatant or a saved character, in a fight or not. Characters -- character_* " +
         "for checks, saves, rests, items, and character_alignment for each character's dynamic 2-axis Law/Chaos × Good/Evil compass (seeded from initial sentiments and shifted on meaningful moral/ethical deeds, feeding naturally into companion reactions and private bonds); level_up_character when a reply says readyToLevel. Campaign memory -- " +
-        "upsert_quest, upsert_npc (give NPCs a motive) and upsert_location (remove: true deletes); add_log_entry; add_secret/reveal_secret for truths the party hasn't " +
-        "found; set_time / advance_time track the Forgotten Realms Calendar of Harptos (year DR, month/festival, day, hour, season, weather; party rests auto-advance when set); upsert_map / upsert_map_pin / upsert_map_route / travel_to / get_world_map manage pointcrawl world/region/local/dungeon exploration maps with optional custom map art in campaigns/<slug>/maps/ and auto-advance Harptos time on travel; close_session when the player stops or says \"checkpoint\" (update NPCs/quests/locations/secrets first, then pass recap, summary, sceneAnchor, voiceNotes, relationships, openPromises, and optional chaosDelta so a new conversation resumes seamlessly); set_campaign for session zero (stakes, lines, veils, setting) and pacing. Rules -- srd_lookup/srd_list. Story material -- lore_list/lore_find; roll_npc for a stranger and roll_encounter for a fight, instead of inventing them; generate_companion makes a party companion (fromNpc for a campaign NPC joining); encounter_check (pass type or location only when the place calls for something other than the campaign's wanderers) at each travel watch, exploration turn or rest decides whether a wandering encounter happens. A yes/no " +
+        "upsert_quest, upsert_npc (give NPCs a motive; put DM-only DCs/levers in dmNotes and set met: false for pre-seeded NPCs not yet encountered so they stay off the player World Map until met) and upsert_location (remove: true deletes); add_log_entry; add_secret/reveal_secret for truths the party hasn't " +
+        "found; set_time / advance_time track the Forgotten Realms Calendar of Harptos (year DR, month/festival, day, hour, season, weather; party rests auto-advance when set); upsert_map / upsert_map_pin / upsert_map_route / travel_to / get_world_map manage pointcrawl world/region/local/dungeon exploration maps with optional custom map art in campaigns/<slug>/maps/ and auto-advance Harptos time on travel; close_session when the player stops or says \"checkpoint\" (update NPCs/quests/locations/secrets first, then pass recap, summary, sceneAnchor, voiceNotes, relationships, openPromises, and optional chaosDelta so a new conversation resumes seamlessly); set_campaign for session zero (stakes, lines, veils, setting, summary, DM-only module pointer) and pacing. Rules -- srd_lookup/srd_list. Story material -- lore_list/lore_find; roll_npc for a stranger and roll_encounter for a fight, instead of inventing them; generate_companion makes a party companion (fromNpc for a campaign NPC joining); encounter_check (pass type or location only when the place calls for something other than the campaign's wanderers) at each travel watch, exploration turn or rest decides whether a wandering encounter happens. A yes/no " +
         "question about the world that no rule answers -- oracle (supports skillMargin, mode: spark / what_noticed, and extended odds), instead of choosing yourself; set_campaign chaos at scene ends (+1 if the " +
         "party lost control, -1 if they held it; chaos affects only the oracle). Solo Toolbox engines (for 1-PC solo, PC+1, PC+2, or full parties) -- encounter_tactics (DM-only Menace/morale combat AI) + " +
         "terrainFeatures on encounter_generate_map; weather_and_camp (Harptos seasonal weather & camp/rest disturbances); stock_location (6d12 dungeon/cavern/castle/wilderness/street stocking & tier traps); " +
@@ -297,6 +331,19 @@ const server = new McpServer(
         "knowledge); until then, refer to them by observable appearance or role and record them with upsert_npc nameKnown: false and alias. Never " +
         "use narration, an NPC, or a companion (including on session-start or checkpoint-resume turns) to present an explicit or disguised imperative " +
         "A-or-B / X-or-Y choice menu (e.g. 'Talk to her, or say the word'); end on a concrete moment and let the player decide freely.",
+      "",
+      "CANON ENRICHMENT (search_web): At prep, arrival, festival, downtime, or non-SRD rules boundaries (NEVER mid-combat), use search_web with " +
+        "domain \"forgottenrealms.fandom.com\" when tools return canonLookup / festivalCanonLookup / factionCanonLookup / loreCanonLookup / ecologyLookup hints — " +
+        "or to verify non-SRD 2024 PHB/MM rules before staging homebrew_add. Live campaign state (get_campaign, lore_list) ALWAYS overrides wiki canon " +
+        "when a campaign diverges, and DM-only wiki secrets stay strictly behind the screen (add_secret / dmNotes).",
+      "",
+      "CHARACTER ROSTER, CHRONICLE & SNAPSHOTS: Keep freshly generated, ready-to-play character blueprints (at ANY starting level 1-20) immutable in the " +
+        "Ready-to-Play Roster (`saveToRoster: true` on create_character_from_srd / create_character / generate_companion, or `character_roster` action: \"save\" " +
+        "with `moveFromLive: true` after customizing spells/persona/alignment). When starting or joining an adventure, call `character_roster` action: \"deploy\" " +
+        "to clone the blueprint into the Evolved Characters list (`characters/`) without ever mutating the original blueprint. As evolved heroes (both PCs and companions) " +
+        "finish adventures or major turning points, record their new life-story chapters with `character_chronicle` (`action: \"add\"`, or pass `chronicleSummary` on " +
+        "`character_snapshot` action: \"save\" to freeze a milestone checkpoint and append the chapter together). When carrying veteran characters into a new campaign, " +
+        "consult their `chronicle` so their past deeds, scars, allies, and relics travel with them; use `character_chronicle` action: \"export\" for a full spoiler-safe Living Biography combining origin backstory + adventure chapters.",
       "",
       "COMPANION ISOLATION (ANTIGRAVITY PERSISTENT SUBAGENTS): To prevent DM omniscience and secret-leakage, voice party companions through " +
       "their own isolated subagents instead of playing them inside the DM's context window. At session start (right after get_campaign), define a " +
@@ -523,6 +570,15 @@ server.registerResource("characters", "dnd://characters", {
 }, async uri => {
   const { characters, skipped } = listCharacters()
   return jsonContents(uri, { characters: characters.map(characterSummary), ...(skipped.length > 0 ? { skipped } : {}) })
+})
+
+server.registerResource("roster", "dnd://roster", {
+  title: "Ready-to-play & evolved character roster",
+  description: "Immutable Ready-to-Play blueprints (at any starting level 1-20) alongside Evolved adventuring characters with level deltas, campaigns played, and snapshot counts.",
+  mimeType: JSON_MIME,
+}, async uri => {
+  const { readyToPlay, evolved, skipped } = buildRosterOverview({ scope: "all" })
+  return jsonContents(uri, { readyToPlay, evolved, ...(skipped.length > 0 ? { skipped } : {}) })
 })
 
 server.registerResource("character", new ResourceTemplate("dnd://character/{name}", {
@@ -875,11 +931,40 @@ server.registerTool(
         .boolean()
         .default(false)
         .describe("True for the human player's own character, false for a companion/NPC-turned-character."),
+      saveToRoster: z
+        .boolean()
+        .optional()
+        .describe("When true, saves this character into the immutable Ready-to-Play Roster (save-data/roster/) instead of live/evolved characters/."),
+      backstoryDraftId: z.string().optional().describe("Optional linked dnd_backstory_mcp draft ID."),
+      rosterNotes: z.string().max(400).optional().describe("Optional short pitch/notes shown in the Ready-to-Play Roster."),
+      rosterTags: z.array(z.string().max(40)).max(12).optional().describe("Optional tags for filtering the roster."),
+      overwriteRoster: z.boolean().optional().describe("When saveToRoster is true, allow replacing an existing blueprint with the same name."),
     }).strict(),
   },
-  async ({ name, abilityScores, maxHP, ac, isPlayerCharacter }) => {
+  async ({ name, abilityScores, maxHP, ac, isPlayerCharacter, saveToRoster, backstoryDraftId, rosterNotes, rosterTags, overwriteRoster }) => {
+    const character = new Character({
+      name,
+      abilityScores,
+      maxHP,
+      ac,
+      isPlayerCharacter,
+      ...(backstoryDraftId || rosterTags?.length
+        ? { lineage: { originLevel: 1, ...(backstoryDraftId ? { backstoryDraftId } : {}), ...(rosterTags?.length ? { tags: rosterTags } : {}) } }
+        : {}),
+    })
+    if (saveToRoster) {
+      const bp = saveRosterBlueprint(character, {
+        backstoryDraftId,
+        notes: rosterNotes,
+        tags: rosterTags,
+        overwrite: overwriteRoster,
+      })
+      return reply(
+        `Saved "${name}" (Lv ${bp.startingLevel}) to the Ready-to-Play Roster (id: ${bp.id}).`,
+        { savedToRoster: true, blueprint: rosterBlueprintSummary(bp) },
+      )
+    }
     if (!exists(name)) {
-      const character = new Character({ name, abilityScores, maxHP, ac, isPlayerCharacter })
       saveAndSync(character)
       return {
         content: [
@@ -958,7 +1043,7 @@ server.registerTool(
         .boolean()
         .default(false)
         .describe("True for the human player's own character, false for a companion/NPC-turned-character."),
-      level: z.number().int().min(1).max(20).optional().describe("Starting level (default 1)"),
+      level: z.number().int().min(1).max(20).optional().describe("Starting level (default 1; Ready-to-Play blueprints support any starting level 1-20)"),
       subclass: z.string().optional().describe("Needed when level reaches the class's subclass level (3): exact SRD 2024 subclass name"),
       feats: z
         .array(z.object({
@@ -969,6 +1054,15 @@ server.registerTool(
         }).strict())
         .optional()
         .describe("One entry per feat level up to level"),
+      alignmentPreset: z.enum(ALIGNMENT_PRESETS).optional().describe("Optional initial 9-alignment preset (sets ±55 / 0 baseline)"),
+      saveToRoster: z
+        .boolean()
+        .optional()
+        .describe("When true, saves this freshly generated character (at any starting level 1-20) directly into the immutable Ready-to-Play Roster instead of live/evolved characters/."),
+      backstoryDraftId: z.string().optional().describe("Optional linked dnd_backstory_mcp draft ID for provenance."),
+      rosterNotes: z.string().max(400).optional().describe("Optional short pitch/notes displayed on the Ready-to-Play Roster card."),
+      rosterTags: z.array(z.string().max(40)).max(12).optional().describe("Optional tags for filtering the roster (e.g. ['paladin', 'healer', 'level-3'])."),
+      overwriteRoster: z.boolean().optional().describe("When saveToRoster is true, allow replacing an existing roster blueprint with the same name."),
     }).strict(),
   },
   async ({
@@ -990,8 +1084,18 @@ server.registerTool(
     level,
     subclass,
     feats,
+    alignmentPreset,
+    saveToRoster,
+    backstoryDraftId,
+    rosterNotes,
+    rosterTags,
+    overwriteRoster,
   }) => {
-    if (exists(name)) {
+    if (saveToRoster) {
+      if (rosterBlueprintExists(name) && !overwriteRoster) {
+        throw new Error(`Ready-to-play roster character "${name}" already exists. Pass overwriteRoster: true to replace, or use a different name.`)
+      }
+    } else if (exists(name)) {
       throw new Error(`Character "${name}" already exists. Use a different name.`)
     }
     const built = buildCharacterFromSRD({
@@ -1011,7 +1115,8 @@ server.registerTool(
       backgroundEquipmentChoice,
     })
     const character = new Character({ ...built, isPlayerCharacter })
-    const activeCamp = campaignExists() ? loadCampaign() : null
+    if (alignmentPreset) character.setAlignment({ preset: alignmentPreset })
+    const activeCamp = !saveToRoster && campaignExists() ? loadCampaign() : null
     const maxHp = Boolean(
       activeCamp?.soloRules?.maxHpPerLevel &&
       (isPlayerCharacter || activeCamp.hasPartyMember(name)),
@@ -1019,9 +1124,34 @@ server.registerTool(
     const levelUps = level && level > 1 ? levelUpTo(character, level, { subclass, feats, maxHp }) : []
     if (levelUps.length === 0 && (subclass || feats?.length)) throw new Error("subclass and feats need a level above 1.")
     syncSpellSlots(character)
-    saveAndSync(character)
-    const classFeatureProgressions = classFeatureProgressionsAtLevel(character.characterClass!, character.level ?? 1, character.subclass)
+    const startingLevel = character.level ?? 1
+    if (backstoryDraftId || rosterTags?.length) {
+      character.lineage = {
+        originLevel: startingLevel,
+        ...(backstoryDraftId ? { backstoryDraftId } : {}),
+        ...(rosterTags?.length ? { tags: rosterTags } : {}),
+      }
+    }
+    const classFeatureProgressions = classFeatureProgressionsAtLevel(character.characterClass!, startingLevel, character.subclass)
     const featuresGained = levelUps.flatMap(r => r.newLevelFeatures)
+    if (saveToRoster) {
+      const blueprint = saveRosterBlueprint(character, {
+        backstoryDraftId,
+        notes: rosterNotes,
+        tags: rosterTags,
+        overwrite: overwriteRoster,
+      })
+      return json({
+        savedToRoster: true,
+        rosterId: blueprint.id,
+        startingLevel: blueprint.startingLevel,
+        blueprint: rosterBlueprintSummary(blueprint),
+        ...character.toJSON(),
+        classFeatureProgressions,
+        ...(featuresGained.length ? { featuresGained } : {}),
+      })
+    }
+    saveAndSync(character)
     return json({
       ...character.toJSON(),
       classFeatureProgressions,
@@ -1036,17 +1166,41 @@ server.registerTool(
   {
     title: "Generate a random companion",
     description:
-      "Roll a whole companion instead of designing one, at the party's level unless `level` says otherwise (hit points, a random subclass and Ability Score Improvements rolled on the way up): species and class (preferring ones the party doesn't have yet), any background (homebrew included), 4d6-drop-lowest scores rerolled if weak (the highest in the class's primary ability, Con kept at 10+ when it can be, the rest in rolled order), the background's +2 in that ability when allowed, skills, a real starting kit (never the gold-only option), a caster's cantrips and prepared spells from its class list (not its subclass's always-prepared ones), weapon masteries, and a persona from the NPC tables (name, voice, want, motivation with its drive, and in quirks: a quirk, temperament, virtue, flaw, look and reactions to pressure). Saves it with that persona and, when a campaign is active, adds it to the party. Play the result as rolled -- an odd combination is the point, don't reroll toward something typical. Call once per companion. With `fromNpc`, an existing campaign NPC (such as the seed's companion) becomes the companion instead: same rolled build, but its name, its motive as the motivation, its description as the look (and its past: no rolled former occupation), the species that description names (dwarven counts as Dwarf), the class its stat block reads as (priest: Cleric, mage: Wizard, scout: Ranger, ...), and the NPC entry is removed once it joins the party. It refuses a defeated or unfriendly NPC, and one of an active villain's circle until play has turned them (their disposition leads with a friendly word).",
+      "Roll a whole companion instead of designing one, at the party's level unless `level` says otherwise (hit points, a random subclass and Ability Score Improvements rolled on the way up): species and class (preferring ones the party doesn't have yet), any background (homebrew included), 4d6-drop-lowest scores rerolled if weak (the highest in the class's primary ability, Con kept at 10+ when it can be, the rest in rolled order), the background's +2 in that ability when allowed, skills, a real starting kit (never the gold-only option), a caster's cantrips and prepared spells from its class list (not its subclass's always-prepared ones), weapon masteries, and a persona from the NPC tables (name, voice, want, motivation with its drive, and in quirks: a quirk, temperament, virtue, flaw, look and reactions to pressure). Saves it with that persona and, when a campaign is active, adds it to the party (unless `saveToRoster: true`, which saves the freshly rolled companion at any starting level 1-20 into the immutable Ready-to-Play Roster without touching the active campaign). Play the result as rolled -- an odd combination is the point, don't reroll toward something typical. Call once per companion. With `fromNpc`, an existing campaign NPC (such as the seed's companion) becomes the companion instead: same rolled build, but its name, its motive as the motivation, its description as the look (and its past: no rolled former occupation), the species that description names (dwarven counts as Dwarf), the class its stat block reads as (priest: Cleric, mage: Wizard, scout: Ranger, ...), and the NPC entry is removed once it joins the party. It refuses a defeated or unfriendly NPC, and one of an active villain's circle until play has turned them (their disposition leads with a friendly word).",
     inputSchema: z.object({
       level: z.number().int().min(1).max(20).optional()
-        .describe("Level to build them at. Omit to match the party's highest level (1 with no party)."),
+        .describe("Level to build them at (any level 1-20). Omit to match the party's highest level (1 with no party, or 1 when saveToRoster is true)."),
       fromNpc: z.string().optional()
-        .describe("Name of a living campaign NPC to turn into this companion (needs an active campaign)."),
+        .describe("Name of a living campaign NPC to turn into this companion (needs an active campaign; cannot be combined with saveToRoster)."),
+      saveToRoster: z.boolean().optional()
+        .describe("When true, saves the rolled companion into the immutable Ready-to-Play Roster instead of characters/ and does not join the active campaign."),
+      rosterNotes: z.string().max(400).optional().describe("Optional notes when saving to the Ready-to-Play Roster."),
+      rosterTags: z.array(z.string().max(40)).max(12).optional().describe("Optional tags when saving to the Ready-to-Play Roster."),
     }).strict(),
   },
-  async ({ level, fromNpc }) => {
-    const campaign = campaignExists() ? loadCampaign() : null
-    const { character, formerOccupation } = generateCompanion(campaign, level, undefined, { fromNpc })
+  async ({ level, fromNpc, saveToRoster, rosterNotes, rosterTags }) => {
+    const campaign = !saveToRoster && campaignExists() ? loadCampaign() : null
+    const takenNames = saveToRoster ? listRosterBlueprints().roster.map(bp => bp.character.name) : undefined
+    const { character, formerOccupation } = generateCompanion(campaign, level, undefined, { fromNpc, saveToRoster, takenNames })
+    if (saveToRoster) {
+      const blueprint = saveRosterBlueprint(character, {
+        notes: rosterNotes ?? (formerOccupation ? `Former ${formerOccupation}` : undefined),
+        tags: rosterTags,
+      })
+      return reply(
+        `Saved to Ready-to-Play Roster: ${character.name} (Lv ${blueprint.startingLevel} ${character.race} ${character.characterClass}, ${character.background})`,
+        {
+          savedToRoster: true,
+          rosterId: blueprint.id,
+          blueprint: rosterBlueprintSummary(blueprint),
+          ...character.toJSON(),
+          formerOccupation,
+        },
+      )
+    }
+    if (campaign) {
+      if (recordCampaignOnCharacter(character, campaign.name)) saveAndSync(character)
+    }
     return reply(
       `${character.name}: ${character.race} ${character.characterClass} (${character.background})${formerOccupation ? `, once a ${formerOccupation}` : ""}`,
       { ...character.toJSON(), formerOccupation, ...(campaign ? { partyMembers: campaign.partyMembers } : {}) },
@@ -1233,14 +1387,350 @@ server.registerTool(
 server.registerTool(
   "list_characters",
   {
-    title: "List all saved characters",
+    title: "List saved characters (evolved and/or ready-to-play roster)",
     description:
-      "List every saved character's roster summary (name, isPlayerCharacter, level, hp, maxHP, ac, conditions, isDead, isUnconscious) as `characters` -- for browsing what exists without a get_character call per name. An unreadable character file is named in `skipped` instead of failing the whole list.",
-    inputSchema: z.object({}).strict(),
+      "List saved characters. With no `scope` (default), returns the existing live/evolved character summaries as `characters`. Pass `scope: \"roster\"` for immutable Ready-to-Play blueprints (at any starting level 1-20), `scope: \"evolved\"` for enriched evolved summaries (with startingLevel, levelDelta, campaignsPlayed, originRosterId, snapshotCount), or `scope: \"all\"` for both `readyToPlay` and `evolved` side by side.",
+    inputSchema: z.object({
+      scope: z.enum(["evolved", "roster", "all"]).optional().describe('Optional filter: omit for legacy `characters` list, or pass "roster", "evolved", or "all".'),
+      tag: z.string().max(40).optional().describe("Optional roster tag filter (used with scope)."),
+    }).strict(),
   },
-  async () => {
-    const { characters, skipped } = listCharacters()
-    return json({ characters: characters.map(characterSummary), ...(skipped.length > 0 ? { skipped } : {}) })
+  async ({ scope, tag }) => {
+    if (!scope && !tag) {
+      const { characters, skipped } = listCharacters()
+      return json({ characters: characters.map(characterSummary), ...(skipped.length > 0 ? { skipped } : {}) })
+    }
+    const overview = buildRosterOverview({ scope: scope ?? "all", tag })
+    if (scope === "roster") {
+      return json({ readyToPlay: overview.readyToPlay, ...(overview.skipped.length > 0 ? { skipped: overview.skipped } : {}) })
+    }
+    if (scope === "evolved") {
+      return json({ evolved: overview.evolved, ...(overview.skipped.length > 0 ? { skipped: overview.skipped } : {}) })
+    }
+    return json({
+      readyToPlay: overview.readyToPlay,
+      evolved: overview.evolved,
+      ...(overview.skipped.length > 0 ? { skipped: overview.skipped } : {}),
+    })
+  },
+)
+
+server.registerTool(
+  "character_roster",
+  {
+    title: "Manage the immutable Ready-to-Play Roster and deploy heroes into play",
+    description:
+      "Separate freshly generated, immutable Ready-to-Play character blueprints (at ANY starting level 1-20, stored in save-data/roster/) from live/evolved characters (save-data/characters/). " +
+      'Actions: "list" shows both `readyToPlay` blueprints and `evolved` characters (with levelDelta, campaignsPlayed, snapshotCount); ' +
+      '"get" inspects one Ready-to-Play blueprint; ' +
+      '"save" promotes an existing character into an immutable Ready-to-Play blueprint (set `moveFromLive: true` right after creating/polishing spells, alignment, and persona so the character starts in Ready-to-Play without appearing in Evolved until deployed); ' +
+      '"deploy" deep-clones a Ready-to-Play blueprint into `characters/` without ever mutating the original blueprint (optionally passing `asName` for a parallel/alternate run, `campaignName` to join a specific campaign without switching the active campaign, and automatically copying any starter `v1/` portrait from `roster/portraits/`); ' +
+      '"delete" removes a blueprint from `roster/` without deleting any already-deployed evolved characters.',
+    inputSchema: z.object({
+      action: z.enum(["list", "get", "save", "deploy", "delete"]).describe("Roster operation to perform"),
+      name: z.string().optional().describe("Character or blueprint name/id (required for get, save, deploy, delete)"),
+      scope: z.enum(["all", "roster", "evolved"]).optional().describe('For action "list": which shelves to return (default "all")'),
+      tag: z.string().max(40).optional().describe('For action "list": filter by roster tag'),
+      id: z.string().max(80).optional().describe('For action "save": optional custom roster slug id (defaults to slugified character name)'),
+      backstoryDraftId: z.string().max(100).optional().describe('For action "save": linked dnd_backstory_mcp draft ID'),
+      notes: z.string().max(400).optional().describe('For action "save": short pitch/build notes shown on the roster card'),
+      tags: z.array(z.string().max(40)).max(12).optional().describe('For action "save": filter tags (e.g. ["paladin", "healer", "level-3"])'),
+      moveFromLive: z.boolean().optional().describe('For action "save": remove the staging file from characters/ after saving to roster/ (refuses if currently in the active campaign party)'),
+      asName: z.string().max(80).optional().describe('For action "deploy": optional alias for the cloned evolved character (lets you run an alternate copy alongside an existing evolved hero)'),
+      campaignName: z.string().max(120).optional().describe('For action "deploy": target campaign to join (does not switch the active campaign if different)'),
+      addToParty: z.boolean().optional().describe('For action "deploy": add the deployed clone to the target/active campaign party (default true when a campaign is named or active; set false to stage without joining)'),
+      overwrite: z.boolean().optional().describe('For action "save" or "deploy": allow replacing an existing blueprint (save) or existing evolved character (deploy)'),
+    }).strict(),
+  },
+  async ({ action, name, scope, tag, id, backstoryDraftId, notes, tags, moveFromLive, asName, campaignName, addToParty, overwrite }) => {
+    if (action === "list") {
+      const overview = buildRosterOverview({ scope: scope ?? "all", tag })
+      return json({
+        readyToPlayCount: overview.readyToPlay.length,
+        evolvedCount: overview.evolved.length,
+        readyToPlay: overview.readyToPlay,
+        evolved: overview.evolved,
+        ...(overview.skipped.length > 0 ? { skipped: overview.skipped } : {}),
+      })
+    }
+    if (!name?.trim()) throw new Error(`name is required for character_roster action "${action}".`)
+    if (action === "get") {
+      const bp = loadRosterBlueprint(name)
+      const linked = listCharacters().characters.filter(c => c.lineage?.originRosterId === bp.id)
+      const sheet = Character.fromJSON(bp.character)
+      return json({
+        blueprint: rosterBlueprintSummary(bp, linked),
+        sheet: characterView(sheet),
+        evolvedInstances: linked.map(c => evolvedCharacterSummary(c, listCharacterSnapshots(c.name).snapshots.length)),
+      })
+    }
+    if (action === "save") {
+      const { blueprint, removedFromLive } = promoteLiveCharacterToRoster({
+        name,
+        id,
+        backstoryDraftId,
+        notes,
+        tags,
+        overwrite,
+        moveFromLive,
+      })
+      return reply(
+        `Saved "${blueprint.character.name}" (Lv ${blueprint.startingLevel}) to the Ready-to-Play Roster (id: ${blueprint.id})${removedFromLive ? " and cleared staging sheet from characters/" : ""}.`,
+        { blueprint: rosterBlueprintSummary(blueprint), removedFromLive },
+      )
+    }
+    if (action === "deploy") {
+      const result = deployFromRoster({
+        name,
+        asName,
+        campaignName,
+        addToParty,
+        overwrite,
+        syncBennies: syncPartyBennies,
+      })
+      const partyNote = result.addedToParty && result.campaignName ? ` into "${result.campaignName}"` : ""
+      return reply(
+        `Deployed "${result.character.name}" (Lv ${result.character.level ?? 1}) from Ready-to-Play blueprint "${result.blueprint.id}"${partyNote}. Original blueprint remains untouched.`,
+        {
+          deployed: evolvedCharacterSummary(result.character, listCharacterSnapshots(result.character.name).snapshots.length),
+          originBlueprint: rosterBlueprintSummary(result.blueprint),
+          addedToParty: result.addedToParty,
+          ...(result.campaignName ? { campaignName: result.campaignName } : {}),
+          portraitCopied: result.portraitCopied,
+        },
+      )
+    }
+    const deleted = deleteRosterBlueprint(name)
+    return reply(
+      `Deleted Ready-to-Play blueprint "${deleted.name}" (id: ${deleted.id}). Any previously deployed evolved characters were left untouched.`,
+      { deleted: true, ...deleted },
+    )
+  },
+)
+
+server.registerTool(
+  "character_snapshot",
+  {
+    title: "Save, list, or restore append-only milestone snapshots of evolved characters",
+    description:
+      "Freeze point-in-time milestone checkpoints of an evolved character (e.g. after completing an adventure or before a major choice) under save-data/character-snapshots/ without overwriting earlier snapshots. " +
+      'Actions: "save" freezes the character\'s current state under a label (optionally also appending a linked Adventure Chronicle chapter when `chronicleSummary` is passed); ' +
+      '"list" shows saved snapshots (for one hero or all heroes); "restore" copies a snapshot back into `characters/` (pass `asName` to branch a copy, or `overwrite: true` to rewind the live sheet).',
+    inputSchema: z.object({
+      action: z.enum(["save", "list", "restore"]).describe("Snapshot operation to perform"),
+      name: z.string().optional().describe("Character name (required for save and restore; optional filter for list)"),
+      label: z.string().min(1).max(80).optional().describe('For action "save": milestone label, e.g. "Post Emporium" or "Ready for Lethchauntos"'),
+      campaign: z.string().max(120).optional().describe('For action "save": optional campaign tag (defaults to the active campaign name if one is active)'),
+      chronicleTitle: z.string().min(1).max(120).optional().describe('For action "save": optional chapter title if also recording a Chronicle chapter (defaults to label)'),
+      chronicleSummary: z.string().min(1).max(4000).optional().describe('For action "save": if supplied, also appends a linked Adventure Chronicle chapter onto the evolved character'),
+      levelRange: z.string().max(40).optional().describe('For action "save" with chronicleSummary: optional level range, e.g. "Lv 1 -> Lv 3"'),
+      dates: z.string().max(120).optional().describe('For action "save" with chronicleSummary: optional Harptos date or range'),
+      titlesOrScars: z.array(z.string().max(160)).max(12).optional().describe('For action "save" with chronicleSummary: earned epithets, vows, or scars'),
+      notablePeople: z.array(z.string().max(160)).max(15).optional().describe('For action "save" with chronicleSummary: allies, rivals, or debts carried forward'),
+      signatureLoot: z.array(z.string().max(160)).max(12).optional().describe('For action "save" with chronicleSummary: memorable items or relics won'),
+      snapshotId: z.string().optional().describe('For action "restore": snapshot id or label to restore'),
+      asName: z.string().max(80).optional().describe('For action "restore": restore under a new character name to branch without overwriting the live hero'),
+      overwrite: z.boolean().optional().describe('For action "restore": allow overwriting an existing character in characters/'),
+    }).strict(),
+  },
+  async ({
+    action,
+    name,
+    label,
+    campaign,
+    chronicleTitle,
+    chronicleSummary,
+    levelRange,
+    dates,
+    titlesOrScars,
+    notablePeople,
+    signatureLoot,
+    snapshotId,
+    asName,
+    overwrite,
+  }) => {
+    if (action === "list") {
+      const { snapshots, skipped } = listCharacterSnapshots(name)
+      return json({
+        count: snapshots.length,
+        snapshots: snapshots.map(snapshotSummary),
+        ...(skipped.length > 0 ? { skipped } : {}),
+      })
+    }
+    if (!name?.trim()) throw new Error(`name is required for character_snapshot action "${action}".`)
+    if (action === "save") {
+      if (!label?.trim()) throw new Error('label is required for character_snapshot action "save".')
+      const character = loadOrThrow(name)
+      const campName = campaign?.trim() || (campaignExists() ? loadCampaign().name : undefined)
+      if (chronicleSummary?.trim()) {
+        const { chapter, snapshot } = appendChronicleChapter(character, {
+          title: chronicleTitle?.trim() || label.trim(),
+          summary: chronicleSummary,
+          campaign: campName,
+          levelRange,
+          dates,
+          titlesOrScars,
+          notablePeople,
+          signatureLoot,
+          alsoSnapshot: true,
+          snapshotLabel: label,
+        })
+        return reply(
+          `Saved milestone snapshot "${snapshot!.id}" and recorded Chronicle chapter "${chapter.title}" for ${character.name} (Lv ${snapshot!.level}).`,
+          { snapshot: snapshotSummary(snapshot!), chapter },
+        )
+      }
+      const snap = saveCharacterSnapshot(character, { label, campaign: campName })
+      return reply(
+        `Saved milestone snapshot "${snap.id}" for ${character.name} (Lv ${snap.level}${snap.campaign ? `, ${snap.campaign}` : ""}).`,
+        { snapshot: snapshotSummary(snap) },
+      )
+    }
+    if (!snapshotId?.trim()) throw new Error('snapshotId is required for character_snapshot action "restore".')
+    const { character, snapshot } = restoreCharacterSnapshot({
+      characterName: name,
+      snapshotId,
+      asName,
+      overwrite,
+    })
+    syncEncounterCombatant(currentEncounter, character)
+    return reply(
+      `Restored "${character.name}" (Lv ${character.level ?? 1}) from snapshot "${snapshot.id}".`,
+      {
+        character: evolvedCharacterSummary(character, listCharacterSnapshots(character.name).snapshots.length),
+        snapshot: snapshotSummary(snapshot),
+      },
+    )
+  },
+)
+
+server.registerTool(
+  "character_chronicle",
+  {
+    title: "Record and export an evolved character's living adventure chronicle",
+    description:
+      "Track the living post-origin life story of any evolved character (both human PCs and companions) across campaigns without ever mutating their immutable Ready-to-Play blueprint or original dnd_backstory_mcp draft. " +
+      'Actions: "list" returns all recorded adventure chapters plus origin provenance; ' +
+      '"add" appends a new chapter (title, summary, campaign, levelRange, Harptos dates, titlesOrScars, notablePeople, signatureLoot, and optional `alsoSnapshot: true` to freeze a linked milestone snapshot); ' +
+      '"update" edits an existing chapter by `chapterId`; ' +
+      '"remove" deletes a chapter by `chapterId`; ' +
+      '"export" stitches Chapter 0 (read-only origin backstory from linked dnd_backstory_mcp draft when present) + Chapters 1..N + Moral Evolution into one spoiler-safe Markdown Living Biography (optionally writing to `writeMarkdownTo`).',
+    inputSchema: z.object({
+      action: z.enum(["list", "add", "update", "remove", "export"]).describe("Chronicle operation to perform"),
+      name: z.string().describe("Name of the evolved character in characters/"),
+      chapterId: z.string().max(120).optional().describe('For action "update" or "remove": chapter id or title'),
+      title: z.string().min(1).max(120).optional().describe('For action "add" (required) or "update": chapter title, e.g. "The Strange and Delightful Emporium"'),
+      summary: z.string().min(1).max(4000).optional().describe('For action "add" (required) or "update": 1-2 paragraphs of what the hero lived through and how it changed them'),
+      campaign: z.string().max(120).optional().describe("Campaign name (defaults to the active campaign on add)"),
+      levelRange: z.string().max(40).optional().describe('Level progression in this chapter, e.g. "Lv 1 -> Lv 3" or "Lv 5 -> Lv 7"'),
+      dates: z.string().max(120).optional().describe("Harptos date or date range (defaults to active campaign clock on add)"),
+      titlesOrScars: z.array(z.string().max(160)).max(12).optional().describe("Earned epithets, vows, wounds, or lasting personal changes"),
+      notablePeople: z.array(z.string().max(160)).max(15).optional().describe("New allies, rivals, patrons, or debts carried forward"),
+      signatureLoot: z.array(z.string().max(160)).max(12).optional().describe("Memorable items, trophies, or relics won"),
+      snapshotId: z.string().max(120).optional().describe("Optional existing milestone snapshot id to link"),
+      alsoSnapshot: z.boolean().optional().describe('For action "add": also save a linked append-only milestone snapshot right now'),
+      snapshotLabel: z.string().min(1).max(80).optional().describe('For action "add" with alsoSnapshot: custom snapshot label (defaults to chapter title)'),
+      includeDmSecrets: z.boolean().optional().describe('For action "export": include collapsed <details> DM Secrets block from linked origin backstory (default true)'),
+      writeMarkdownTo: z.string().max(300).optional().describe('For action "export": optional absolute file path to write the rendered Living Biography Markdown'),
+    }).strict(),
+  },
+  async ({
+    action,
+    name,
+    chapterId,
+    title,
+    summary,
+    campaign,
+    levelRange,
+    dates,
+    titlesOrScars,
+    notablePeople,
+    signatureLoot,
+    snapshotId,
+    alsoSnapshot,
+    snapshotLabel,
+    includeDmSecrets,
+    writeMarkdownTo,
+  }) => {
+    const character = loadOrThrow(name)
+    if (action === "list") {
+      const chapters = character.chronicle ?? []
+      return json({
+        name: character.name,
+        level: character.level ?? 1,
+        ...(character.lineage ? { lineage: character.lineage } : {}),
+        chapterCount: chapters.length,
+        chapters,
+      })
+    }
+    if (action === "add") {
+      if (!title?.trim()) throw new Error('title is required for character_chronicle action "add".')
+      if (!summary?.trim()) throw new Error('summary is required for character_chronicle action "add".')
+      const { chapter, snapshot } = appendChronicleChapter(character, {
+        title,
+        summary,
+        campaign,
+        levelRange,
+        dates,
+        titlesOrScars,
+        notablePeople,
+        signatureLoot,
+        snapshotId,
+        alsoSnapshot,
+        snapshotLabel,
+      })
+      return reply(
+        `Recorded Chronicle Chapter ${character.chronicle!.length} ("${chapter.title}") for ${character.name}${snapshot ? ` and saved snapshot "${snapshot.id}"` : ""}.`,
+        {
+          name: character.name,
+          chapterCount: character.chronicle!.length,
+          chapter,
+          ...(snapshot ? { snapshot: snapshotSummary(snapshot) } : {}),
+        },
+      )
+    }
+    if (action === "update") {
+      if (!chapterId?.trim()) throw new Error('chapterId is required for character_chronicle action "update".')
+      const updated = updateChronicleChapter(character, chapterId, {
+        title,
+        summary,
+        campaign,
+        levelRange,
+        dates,
+        titlesOrScars,
+        notablePeople,
+        signatureLoot,
+        snapshotId,
+      })
+      return reply(
+        `Updated Chronicle chapter "${updated.title}" (${updated.id}) for ${character.name}.`,
+        { name: character.name, chapter: updated },
+      )
+    }
+    if (action === "remove") {
+      if (!chapterId?.trim()) throw new Error('chapterId is required for character_chronicle action "remove".')
+      const { removed, remainingCount } = removeChronicleChapter(character, chapterId)
+      return reply(
+        `Removed Chronicle chapter "${removed.title}" (${removed.id}) from ${character.name}.`,
+        { name: character.name, removed, remainingCount },
+      )
+    }
+    const exported = exportLivingBiography(character, { includeDmSecrets: includeDmSecrets !== false })
+    let writtenPath: string | undefined
+    if (writeMarkdownTo?.trim()) {
+      const resolved = path.resolve(writeMarkdownTo.trim())
+      fs.mkdirSync(path.dirname(resolved), { recursive: true })
+      fs.writeFileSync(resolved, exported.markdown, "utf8")
+      writtenPath = resolved
+    }
+    return json({
+      name: character.name,
+      originBackstoryLinked: exported.originBackstoryLinked,
+      chapterCount: exported.chapterCount,
+      dmSecretsCount: exported.dmSecretsCount,
+      ...(writtenPath ? { writtenPath } : {}),
+      markdown: exported.markdown,
+    })
   },
 )
 
@@ -2356,6 +2846,46 @@ server.registerTool(
 )
 
 server.registerTool(
+  "encounter_add_combatant",
+  {
+    title: "Add reinforcements or late-joining allies to the active encounter",
+    description:
+      "Insert one or more combatants (persisted characters, SRD/homebrew monsters, or ad-hoc entries) into an active combat encounter without ending the fight or resetting round count, current turn, conditions, spell concentration, or the Battle Map. " +
+      "Pass explicit `initiative` to place a wave on a specific count, or omit to roll initiative normally. When a Battle Map is active, pass `x`/`y` to spawn at an exact grid square or leave `autoPlace: true` for collision-free placement near teammates.",
+    inputSchema: z.object({
+      combatants: z
+        .array(
+          z.object({
+            name: z.string().describe("Unique combat label (must not duplicate an existing combatant)"),
+            modifier: z.number().int().min(-5).max(15).default(0).describe("Initiative roll modifier (ignored if explicit `initiative` is set or name matches a persisted character)"),
+            initiative: z.number().int().min(-10).max(50).optional().describe("Optional fixed initiative total (skips rolling initiative)"),
+            hp: z.number().int().min(0).max(1000).optional().describe("Current hp (ad-hoc only; ignored for monsters/persisted characters)"),
+            maxHp: z.number().int().min(1).max(1000).optional().describe("Max hp (ad-hoc only; ignored for monsters/persisted characters)"),
+            ac: z.number().int().min(1).max(30).optional().describe("Armor Class (ad-hoc only; ignored for monsters/persisted characters)"),
+            xp: z.number().int().min(0).max(155000).default(0).describe("XP awarded if defeated (ad-hoc only; ignored for monsters)"),
+            monster: z.string().optional().describe('SRD/homebrew monster name, e.g. "Twig Blight" or "Apprentice Magician"'),
+            team: z.string().optional().describe('Allegiance label, e.g. "party" or "enemies"'),
+            visibleGear: z.array(z.string().trim().min(1).max(60)).max(12).optional().describe("Observable armor/weapons/appearance tags"),
+            x: z.number().int().min(0).max(60).optional().describe("Optional explicit Battle Map X column (0-indexed; requires y)"),
+            y: z.number().int().min(0).max(60).optional().describe("Optional explicit Battle Map Y row (0-indexed; requires x)"),
+          }).strict(),
+        )
+        .min(1)
+        .describe("One or more combatants joining the fight"),
+      autoPlace: z.boolean().default(true).describe("Auto-place newcomers without explicit x/y onto collision-free walkable cells on the active Battle Map"),
+    }).strict(),
+  },
+  async ({ combatants, autoPlace }) => {
+    assertEncounterActive(currentEncounter)
+    const { line, ...result } = addCombatantsToEncounter(currentEncounter, combatants, {
+      partyMembers: activePartyMembers(),
+      autoPlace,
+    })
+    return reply(line, result)
+  },
+)
+
+server.registerTool(
   "get_encounter",
   {
     _meta: ENCOUNTER_VIEW_PANE,
@@ -2725,9 +3255,9 @@ const fogToolInputSchema = z.object({
 server.registerTool(
   "encounter_generate_map",
   {
-    title: "Generate a procedural 2D battle map for the current encounter",
+    title: "Generate a procedural or custom-image 2D battle map for the current encounter",
     description:
-      "Generate a deterministic procedural SVG battle map (dungeon, cave, or wilderness) for the active encounter and optionally auto-place combatants onto walkable, non-overlapping floor squares (party vs enemies). Once tokens are placed on the map, encounter_attack automatically derives withinFiveFeet from exact edge-to-edge token distance, and zones stay synced on moves and turn changes.",
+      "Generate a deterministic procedural SVG battle map (dungeon, cave, or wilderness) OR load a custom illustrated battle map image (`backgroundImage` from campaigns/<campaign-slug>/maps/, with optional `widthCells`/`heightCells` grid calibration) for the active encounter, and optionally auto-place combatants onto walkable, non-overlapping floor squares (party vs enemies). Once tokens are placed on the map, encounter_attack automatically derives withinFiveFeet from exact edge-to-edge token distance, and zones stay synced on moves and turn changes.",
     inputSchema: z.object({
       kind: mapKindSchema.default("dungeon").describe('Map layout: "dungeon" (rooms + corridors), "cave" (organic cavern), or "wilderness" (open ground + terrain blobs)'),
       size: mapSizeSchema.default("small").describe('"small" (20x15), "medium" (30x22), or "large" (40x30) grid squares'),
@@ -2735,6 +3265,9 @@ server.registerTool(
       seed: z.string().trim().min(1).max(64).optional().describe("Optional seed for reproducible generation; random if omitted"),
       complexity: z.number().min(0).max(1).default(0.5).describe("Feature/room density from 0 to 1 (default 0.5)"),
       gridScale: z.number().int().min(1).max(100).default(5).describe("Feet per grid square (standard D&D 5e = 5)"),
+      backgroundImage: z.string().trim().min(1).max(160).optional().describe('Optional custom battle map image filename inside campaigns/<campaign-slug>/maps/ (e.g. "garden-atlas.jpg"). Renders a crisp transparent grid over the art.'),
+      widthCells: z.number().int().min(6).max(60).optional().describe("Optional custom grid column count (6-60) when using backgroundImage"),
+      heightCells: z.number().int().min(6).max(60).optional().describe("Optional custom grid row count (6-60) when using backgroundImage"),
       autoPlace: z.boolean().default(true).describe("Auto-place combatants onto walkable floor cells (party and enemies separated)"),
       fogEnabled: z.boolean().default(false).describe("Start with fog of war enabled (revealing around placed party tokens)"),
       revealPartyRadiusFt: z.number().int().min(5).max(120).default(30).describe("Initial reveal radius in feet around each party token when fogEnabled is true"),
@@ -2743,7 +3276,12 @@ server.registerTool(
   },
   async input => {
     assertEncounterActive(currentEncounter)
-    const { line, ...result } = generateEncounterMap(currentEncounter, { ...input, partyMembers: activePartyMembers() })
+    const campaignName = campaignExists() ? loadCampaign().name : undefined
+    const { line, ...result } = generateEncounterMap(currentEncounter, {
+      ...input,
+      partyMembers: activePartyMembers(),
+      campaignName,
+    })
     return reply(line, result)
   },
 )
@@ -2997,26 +3535,51 @@ server.registerTool(
     if (!currentEncounter) {
       const recap = loadLastEncounterRecap()
       if (recap) {
-        const recapKey = `${campaignName}\0${partyKey}\0${recap.endedAt}\0${recap.snapshot.version ?? 0}\0${recap.totalXPEarned}\0${recap.defeatedEnemies.join("\0")}`
+        const recapBg = recap.snapshot.battleMap?.config.backgroundImage
+        const recapBgHash = recapBg && campaignName ? (computeCampaignMapImageHash(campaignName, recapBg) ?? "") : ""
+        const recapKey = `${campaignName}\0${partyKey}\0${recap.endedAt}\0${recap.snapshot.version ?? 0}\0${recap.totalXPEarned}\0${recap.defeatedEnemies.join("\0")}\0${recapBg ?? ""}:${recapBgHash}`
         const recapVersion = -(1000 + (hashUiVersionKey(recapKey) & 0x3fffffff))
         if (sinceVersion !== undefined && sinceVersion === recapVersion) {
           return json({ unchanged: true, version: recapVersion })
         }
         const { snapshot, ...meta } = recap
-        return json({ ...buildBattleMapAppPayload(Encounter.fromJSON(snapshot), { recap: meta, partyMembers }), version: recapVersion })
+        return json({ ...buildBattleMapAppPayload(Encounter.fromJSON(snapshot), { recap: meta, partyMembers, campaignName }), version: recapVersion })
       }
       if (sinceVersion === -1) return json({ unchanged: true, version: -1 })
-      return json({ encounter: null, mapSvg: null, aoeHits: {}, version: -1 })
+      return json({ encounter: null, mapSvg: null, backgroundImage: { hasBackgroundImage: false, imageHash: null }, aoeHits: {}, version: -1 })
     }
     const rosterSig = currentEncounter.combatants
       .map(c => `${c.name}:${c.initiative}:${c.hp}/${c.maxHp}:${c.team ?? ""}`)
       .join("|")
-    const liveKey = `${campaignName}\0${partyKey}\0${currentEncounter.version}\0${currentEncounter.round}:${currentEncounter.turnIndex}\0${currentEncounter.battleMap?.config.seed ?? ""}\0${rosterSig}`
+    const liveBg = currentEncounter.battleMap?.config.backgroundImage
+    const liveBgHash = liveBg && campaignName ? (computeCampaignMapImageHash(campaignName, liveBg) ?? "") : ""
+    const liveKey = `${campaignName}\0${partyKey}\0${currentEncounter.version}\0${currentEncounter.round}:${currentEncounter.turnIndex}\0${currentEncounter.battleMap?.config.seed ?? ""}\0${liveBg ?? ""}:${liveBgHash}\0${rosterSig}`
     const liveVersion = 1 + (hashUiVersionKey(liveKey) & 0x3fffffff)
     if (sinceVersion !== undefined && sinceVersion === liveVersion) {
       return json({ unchanged: true, version: liveVersion })
     }
-    return json({ ...buildBattleMapAppPayload(currentEncounter, { partyMembers }), version: liveVersion })
+    return json({ ...buildBattleMapAppPayload(currentEncounter, { partyMembers, campaignName }), version: liveVersion })
+  },
+)
+
+server.registerTool(
+  "ui_get_battle_map_image",
+  {
+    _meta: VIEW_ONLY,
+    title: "Fetch custom battle map background image (encounter view)",
+    description:
+      "App-only loader for ui://dnd/encounter. Reads the active (or recap) battle map's custom backgroundImage from campaigns/<campaign-slug>/maps/ as a base64 data URI.",
+    inputSchema: z.object({}).strict(),
+  },
+  async () => {
+    if (!campaignExists()) throw new Error("No active campaign.")
+    const campaignName = loadCampaign().name
+    const enc = currentEncounter ?? (() => {
+      const recap = loadLastEncounterRecap()
+      return recap ? Encounter.fromJSON(recap.snapshot) : null
+    })()
+    if (!enc) throw new Error("No active or recent encounter.")
+    return json(loadEncounterMapBackgroundImage(enc, campaignName))
   },
 )
 
@@ -3334,6 +3897,14 @@ server.registerTool(
   },
 )
 
+const campaignModuleSchema = z.object({
+  sourcePath: z.string().max(400).optional().describe('Path to the converted adventure module file (pass "" to clear)'),
+  currentScene: z.string().max(200).optional().describe('Current chapter, part, or room key in the module (pass "" to clear)'),
+  recommendedLevels: z.array(z.number().int().min(1).max(20)).min(2).max(2).optional().describe("Intended level range [min, max], e.g. [1, 2]"),
+  notes: z.string().max(1000).optional().describe('DM-only conversion, scaling, or bridge notes (pass "" to clear)'),
+  clear: z.boolean().optional().describe("Set true to remove the module pointer altogether"),
+}).strict()
+
 server.registerTool(
   "set_campaign",
   {
@@ -3346,7 +3917,9 @@ server.registerTool(
       "tempo: how encounter_check paces wandering fights -- steady (default; rarely long gaps, never back-to-back), gentle (fewer fights, longer breathers), swingy (same average, streaky). Ask at session zero; change it only when the player asks. The danger counter carries over; the change is logged. " +
       "chaos, 1-9 (default 5): the percent chance an oracle roll also triggers a random event; at the end of a scene or fight raise it by 1 if things slipped out of the party's control, lower it by 1 if they held it. It affects only the oracle. " +
       "mcguffinChance, 0-1 (default 0.5): the chance each new arc gets a MacGuffin. " +
-      "setting: optional campaign setting/region label shown in get_campaign (e.g. \"Forgotten Realms — Sword Coast\"); pass \"\" to clear.",
+      "setting: optional campaign setting/region label shown in get_campaign (e.g. \"Forgotten Realms — Sword Coast\"); pass \"\" to clear. " +
+      "summary: optional player-safe currentSummary overwrite shown in list_campaigns and get_campaign. " +
+      "module: optional DM-only pointer to a converted published adventure module (sourcePath, currentScene, recommendedLevels, notes; stripped from player views; pass clear: true to remove).",
     inputSchema: z.object({
       stakes: z.string().optional().describe('The player\'s answer on darkness and lethality, e.g. "gritty; character death is on the table"'),
       lines: z.array(z.string()).optional().describe("Content that must never appear: content topics or free text"),
@@ -3355,6 +3928,8 @@ server.registerTool(
       chaos: z.number().int().min(1).max(9).optional().describe("New chaos (absolute): 1 calm, 5 default, 9 spiralling"),
       mcguffinChance: z.number().min(0).max(1).optional().describe("Chance a new arc gets a MacGuffin"),
       setting: z.string().max(160).optional().describe('Campaign setting / region, e.g. "Forgotten Realms — Sword Coast". Pass "" to clear.'),
+      summary: z.string().max(2000).optional().describe("Optional player-safe currentSummary overwrite"),
+      module: campaignModuleSchema.optional().describe("Optional DM-only adventure module pointer (sourcePath, currentScene, recommendedLevels, notes; pass clear: true to remove)"),
       fateRollsEnabled: z.boolean().optional().describe("Opt-in daily background Fate Rolls & Life Events (default false)"),
       soloRules: z.object({
         maxHpPerLevel: z.boolean().optional().describe("Take maximum hit die value on level-up (opt-in solo/small-party house rule)"),
@@ -3371,10 +3946,10 @@ server.registerTool(
       }).strict().optional().describe("Optional solo / small-party survival house rules (supports 1-PC, PC+1, PC+2, or any party size; all off by default)"),
     }).strict(),
   },
-  async ({ stakes, lines, veils, tempo, chaos, mcguffinChance, setting, fateRollsEnabled, soloRules }) => {
+  async ({ stakes, lines, veils, tempo, chaos, mcguffinChance, setting, summary, module: moduleMeta, fateRollsEnabled, soloRules }) => {
     let campaign = loadCampaign()
     let answers: { stakes?: string; lines?: string[]; veils?: string[] } = { stakes, lines, veils }
-    if ([stakes, lines, veils, tempo, chaos, mcguffinChance, setting, fateRollsEnabled, soloRules].every(v => v === undefined)) {
+    if ([stakes, lines, veils, tempo, chaos, mcguffinChance, setting, summary, moduleMeta, fateRollsEnabled, soloRules].every(v => v === undefined)) {
       const asked = await askStakes()
       if (!asked) {
         return json({
@@ -3392,6 +3967,17 @@ server.registerTool(
     if (chaos !== undefined) campaign.setChaos(chaos)
     if (mcguffinChance !== undefined) campaign.setMcGuffinChance(mcguffinChance)
     if (setting !== undefined) campaign.setSetting(setting)
+    if (summary !== undefined) campaign.setSummary(summary)
+    if (moduleMeta !== undefined) {
+      if (moduleMeta.clear) campaign.setModule(null)
+      else {
+        const { clear: _clear, recommendedLevels, ...restMod } = moduleMeta
+        campaign.setModule({
+          ...restMod,
+          ...(recommendedLevels ? { recommendedLevels: [recommendedLevels[0], recommendedLevels[1]] as [number, number] } : {}),
+        })
+      }
+    }
     const prevBennies = campaign.soloRules?.benniesPerSession ?? 0
     const prevHealingSurges = Boolean(campaign.soloRules?.healingSurges)
     if (fateRollsEnabled !== undefined) campaign.setFateRollsEnabled(fateRollsEnabled)
@@ -3408,6 +3994,8 @@ server.registerTool(
         : []
     return json({
       ...(campaign.setting ? { setting: campaign.setting } : {}),
+      ...(campaign.currentSummary ? { currentSummary: campaign.currentSummary } : {}),
+      ...(campaign.module ? { module: campaign.module } : {}),
       stakes: campaign.stakes,
       linesAndVeils: campaign.linesAndVeils,
       encounterClock: encounterClockView(campaign.encounterClock ?? newClock()),
@@ -3456,7 +4044,24 @@ server.registerTool(
       detail: z.enum(["brief", "full"]).default("brief").describe("Monsters only: compact stat block (brief) or the raw entry (full)"),
     }).strict(),
   },
-  async ({ category, name, ruleset, detail }) => json(srdLookup(category, name, ruleset, detail)),
+  async ({ category, name, ruleset, detail }) => {
+    try {
+      const entry = srdLookup(category, name, ruleset, detail)
+      if (category === "monster" && detail === "full" && entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const setting = campaignExists() ? loadCampaign().setting : undefined
+        const monName = (entry as { name?: string }).name ?? name
+        const ecologyLookup = canonMonsterEcologyLookup(monName, setting)
+        if (ecologyLookup) return json({ ...(entry as Record<string, unknown>), ecologyLookup })
+      }
+      return json(entry)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/not found/i.test(msg)) {
+        throw new Error(`${msg}. ${srdMissWebHint(category, name)}`)
+      }
+      throw err
+    }
+  },
 )
 
 server.registerTool(
@@ -3573,7 +4178,17 @@ server.registerTool(
       name: z.string().describe("Entry name (or campaign seed id)"),
     }).strict(),
   },
-  async ({ kind, name }) => json(loreFind(kind, name)),
+  async ({ kind, name }) => {
+    try {
+      return json(loreFind(kind, name))
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (kind === "glossary" && /not found/i.test(msg)) {
+        throw new Error(`${msg}. ${glossaryMissWebHint(name)}`)
+      }
+      throw err
+    }
+  },
 )
 
 server.registerTool(
@@ -3630,12 +4245,28 @@ server.registerTool(
       veils: z.array(z.string()).optional().describe("Content that may happen, but off-screen: content topics or free text"),
       mcguffinChance: z.number().min(0).max(1).optional().describe("Chance (0-1) that each new arc, this seed's included, gets a MacGuffin. Default 0.5"),
       setting: z.string().max(160).optional().describe('Optional campaign setting / region, e.g. "Forgotten Realms — Sword Coast"'),
+      summary: z.string().max(2000).optional().describe("Optional initial player-safe currentSummary"),
+      module: campaignModuleSchema.optional().describe("Optional DM-only adventure module pointer (sourcePath, currentScene, recommendedLevels, notes)"),
     }).strict(),
   },
-  async ({ name, seedId, bbegOverride, stakes, lines, veils, mcguffinChance, setting }) => {
+  async ({ name, seedId, bbegOverride, stakes, lines, veils, mcguffinChance, setting, summary, module: moduleMeta }) => {
     assertNoEncounterForCampaignChange()
     const sessionZero = stakes !== undefined || lines !== undefined || veils !== undefined ? { stakes, lines, veils } : undefined
     const { campaign, bbeg, complications, mcguffin, picks } = startCampaign(name, seedId, bbegOverride, Math.random, loadRecentPicks(), sessionZero, mcguffinChance, setting)
+    if (summary !== undefined || moduleMeta !== undefined) {
+      if (summary !== undefined) campaign.setSummary(summary)
+      if (moduleMeta !== undefined) {
+        if (moduleMeta.clear) campaign.setModule(null)
+        else {
+          const { clear: _clear, recommendedLevels, ...restMod } = moduleMeta
+          campaign.setModule({
+            ...restMod,
+            ...(recommendedLevels ? { recommendedLevels: [recommendedLevels[0], recommendedLevels[1]] as [number, number] } : {}),
+          })
+        }
+      }
+      saveCampaign(campaign)
+    }
     if (seedId) rememberPicks([...seedPicks([seedId]), ...picks])
     // levelRange: the levels the seed is written for; create_character_from_srd's level starts the hero there.
     const constraints = campaignConstraints(campaign)
@@ -4058,9 +4689,21 @@ server.registerTool(
         result.recommendedEncounterChecks > 0
           ? ` (${result.recommendedEncounterChecks} travel watch${result.recommendedEncounterChecks > 1 ? "es" : ""} — consider encounter_check)`
           : ""
+      const canonLookup = canonSettlementLookup(result.to.name, campaign.setting)
+      const festivalNames = [
+        ...(result.time?.festival ? [result.time.festival] : []),
+        ...(result.time?.specialDay ? [result.time.specialDay] : []),
+      ]
+      const festivalCanonLookup = canonFestivalLookup(festivalNames, result.to.name, campaign.setting)
       return reply(
         `Party traveled ${result.from ? `from ${result.from.name} ` : ""}to ${result.to.name} (${result.travelLabel})${timeSuffix}${weatherSuffix}${watchSuffix}`,
-        { ...result, ...(weatherRoll ? { weatherRoll } : {}), ...(expiredEffects.length ? { expiredEffects } : {}) },
+        {
+          ...result,
+          ...(weatherRoll ? { weatherRoll } : {}),
+          ...(expiredEffects.length ? { expiredEffects } : {}),
+          ...(canonLookup ? { canonLookup } : {}),
+          ...(festivalCanonLookup ? { festivalCanonLookup } : {}),
+        },
       )
     })
   },
@@ -4140,7 +4783,20 @@ server.registerTool(
     return withCampaign(campaign => {
       const clock = campaign.setWorldClock({ year, month, day, festival, hour, minute, weather })
       const view = worldClockView(clock)
-      return reply(view.formatted + (view.weather ? ` — ${view.weather}` : ""), view)
+      const activeObservances = [
+        ...(view.festival ? [view.festival] : []),
+        ...(view.specialDay ? [view.specialDay] : []),
+      ]
+      const partyPinName = campaign.atlas?.partyLocation
+        ? campaign.atlas.maps
+            .find(m => m.id === campaign.atlas?.partyLocation?.mapId)
+            ?.pins.find(p => p.id === campaign.atlas?.partyLocation?.pinId)?.name
+        : undefined
+      const festivalCanonLookup = canonFestivalLookup(activeObservances, partyPinName, campaign.setting)
+      return reply(
+        view.formatted + (view.weather ? ` — ${view.weather}` : ""),
+        festivalCanonLookup ? { ...view, festivalCanonLookup } : view,
+      )
     })
   },
 )
@@ -4189,6 +4845,17 @@ server.registerTool(
         result.view.formatted +
         (result.view.weather ? ` — ${result.view.weather}` : "") +
         (result.crossedFestivals.length ? ` (crossed: ${result.crossedFestivals.join(", ")})` : "")
+      const observances = [
+        ...result.crossedFestivals,
+        ...(result.view.festival && !result.crossedFestivals.includes(result.view.festival) ? [result.view.festival] : []),
+        ...(result.view.specialDay ? [result.view.specialDay] : []),
+      ]
+      const partyPinName = campaign.atlas?.partyLocation
+        ? campaign.atlas.maps
+            .find(m => m.id === campaign.atlas?.partyLocation?.mapId)
+            ?.pins.find(p => p.id === campaign.atlas?.partyLocation?.pinId)?.name
+        : undefined
+      const festivalCanonLookup = canonFestivalLookup(observances, partyPinName, campaign.setting)
       return reply(summaryLine, {
         time: result.view,
         elapsedMinutes: result.elapsedMinutes,
@@ -4199,6 +4866,7 @@ server.registerTool(
         ...(expiredEffects.length ? { expiredEffects } : {}),
         ...(result.seasonChanged ? { seasonChanged: result.seasonChanged } : {}),
         ...(result.yearChanged ? { yearChanged: result.yearChanged } : {}),
+        ...(festivalCanonLookup ? { festivalCanonLookup } : {}),
         ...(logged ? { logged } : {}),
       })
     })
@@ -4564,7 +5232,12 @@ server.registerTool(
           warning = `No active campaign found; settlement "${res.name}" was generated but not saved.`
         }
       }
-      return reply(res.summaryLine, { ...res, ...(warning ? { warning } : {}) })
+      const canonLookup = canonSettlementLookup(res.name, campaign?.setting)
+      return reply(res.summaryLine, {
+        ...res,
+        ...(warning ? { warning } : {}),
+        ...(canonLookup ? { canonLookup } : {}),
+      })
     }
     if (input.action === "district_event") {
       const loc = input.name && campaign
@@ -4665,7 +5338,11 @@ server.registerTool(
           renown: input.renown,
           notes: input.notes,
         })
-        return reply(`Faction "${standing.name}": renown ${standing.renown} (${standing.rank})`, standing)
+        const factionCanonLookup = canonFactionLookup(standing.name, campaign.setting)
+        return reply(
+          `Faction "${standing.name}": renown ${standing.renown} (${standing.rank})`,
+          factionCanonLookup ? { ...standing, factionCanonLookup } : standing,
+        )
       }
       if (!input.character?.trim() || !input.activity || !input.days) {
         throw new Error('run_downtime action "activity" requires `character`, `activity`, and `days`.')
@@ -4764,6 +5441,18 @@ server.registerTool(
         factionUpdated = campaign.upsertFaction(input.faction.trim(), { delta: res.renownDelta })
       }
 
+      const factionCanonLookup = canonFactionLookup(
+        `${input.faction ?? ""} ${input.itemOrTopic ?? ""}`,
+        campaign.setting,
+      )
+      const partyPinName = campaign.atlas?.partyLocation
+        ? campaign.atlas.maps
+            .find(m => m.id === campaign.atlas?.partyLocation?.mapId)
+            ?.pins.find(p => p.id === campaign.atlas?.partyLocation?.pinId)?.name
+        : undefined
+      const festivalCanonLookup = crossedFestivals
+        ? canonFestivalLookup(crossedFestivals, partyPinName, campaign.setting)
+        : undefined
       campaign.addLogEntry(`${res.summaryLine} — ${res.outcome}`)
       return reply(res.summaryLine, {
         ...res,
@@ -4777,6 +5466,8 @@ server.registerTool(
         ...(expiredCampaignEffects.length ? { expiredCampaignEffects } : {}),
         ...(fateHint ? { fateHint } : {}),
         ...(factionUpdated ? { faction: factionUpdated } : {}),
+        ...(factionCanonLookup ? { factionCanonLookup } : {}),
+        ...(festivalCanonLookup ? { festivalCanonLookup } : {}),
       })
     })
   },
@@ -4825,9 +5516,11 @@ server.registerTool(
         warning = `No active campaign found; villain "${result.name}" was generated but not saved.`
       }
     }
+    const loreCanonLookup = canonVillainEcologyLookup(result.archetype, campaign?.setting)
     return reply(result.summaryLine + (saveToCampaign && campaign ? " [saved to campaign]" : ""), {
       ...result,
       savedToCampaign: Boolean(saveToCampaign && campaign),
+      ...(loreCanonLookup ? { loreCanonLookup } : {}),
       ...(warning ? { warning } : {}),
     })
   },
@@ -4952,13 +5645,16 @@ server.registerTool(
     title: "Add, update or remove an NPC",
     description:
       "Write an NPC in the campaign's live record. A name not yet tracked creates the NPC (description and disposition required; give them a motive). " +
+      "Keep `disposition` player-safe (e.g. 'Indifferent', 'Warm', 'Guarded'); put DM-only social DCs, persuasion levers, or secret mechanics in `dmNotes` (stripped from player views and the World Map). " +
+      "For pre-seeded module NPCs the party hasn't encountered yet, pass `met: false` so they stay hidden from the player World Map until you flip `met: true` upon meeting them. " +
       "If the party hasn't learned this NPC's name yet, pass nameKnown: false and an observable alias (e.g. 'young woman with a birch broom') so briefs remind you not to leak their name and the World Map masks it; set nameKnown: true once introduced. " +
       "An existing name updates only the fields given. shop makes the NPC a vendor for buy_item, or replaces their stock. remove: true deletes the NPC (name only).",
     inputSchema: z.object({
       name: z.string().describe("Name of the NPC"),
       description: z.string().optional().describe("Who they are. Required to create one."),
-      disposition: z.string().optional().describe("How they feel about the party. Required to create one."),
+      disposition: z.string().optional().describe("Player-safe attitude toward the party (e.g. 'Indifferent', 'Friendly'). Required to create one."),
       motive: z.string().optional().describe("What they want -- gives them a reason to push back instead of agreeing to everything"),
+      dmNotes: z.string().optional().describe('DM-only notes (social DCs, persuasion levers, secret traits/mechanics). Stripped from player views and World Map; pass "" to clear.'),
       lastSeen: z.string().optional().describe("Where/when they were last seen"),
       nameKnown: z
         .boolean()
@@ -4968,6 +5664,10 @@ server.registerTool(
         .string()
         .optional()
         .describe("Observable handle used before nameKnown is true (e.g. 'Young woman with a birch broom')"),
+      met: z
+        .boolean()
+        .optional()
+        .describe("Set false for pre-seeded module NPCs the party has not met yet (hidden from player World Map and player-safe briefs until flipped to true)"),
       statBlock: z
         .string()
         .optional()
@@ -5011,6 +5711,8 @@ server.registerTool(
       if (remove) campaign.removePartyMember(name)
       else {
         campaign.addPartyMember(name)
+        const char = loadOrThrow(name)
+        if (recordCampaignOnCharacter(char, campaign.name)) saveAndSync(char)
         if ((campaign.soloRules?.benniesPerSession ?? 0) >= 1) {
           syncPartyBennies(campaign)
         }

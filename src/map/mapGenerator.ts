@@ -345,6 +345,21 @@ function renderSvg(g: MapGrid, palette: MapPalette, seed: string, roomsShaded: R
   return parts.join("")
 }
 
+/** Transparent tactical grid overlay rendered atop a custom illustrated battle map image. */
+function renderGridOverlaySvg(w: number, h: number): string {
+  const W = w * MAP_CELL_PX
+  const H = h * MAP_CELL_PX
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">` +
+    `<defs><pattern id="map-grid" width="${MAP_CELL_PX}" height="${MAP_CELL_PX}" patternUnits="userSpaceOnUse">` +
+    `<path d="M ${MAP_CELL_PX} 0 L 0 0 0 ${MAP_CELL_PX}" fill="none" stroke="#ffffff33" stroke-width="1"/>` +
+    `<path d="M ${MAP_CELL_PX} 0 L 0 0 0 ${MAP_CELL_PX}" fill="none" stroke="#00000038" stroke-width="0.6"/>` +
+    `</pattern></defs>` +
+    `<rect x="0" y="0" width="${W}" height="${H}" fill="url(#map-grid)"/>` +
+    `</svg>`
+  )
+}
+
 export interface GenerateMapInput {
   kind?: MapKind
   size?: MapSize
@@ -352,6 +367,9 @@ export interface GenerateMapInput {
   complexity?: number
   theme?: MapTheme
   gridScale?: number
+  widthCells?: number
+  heightCells?: number
+  backgroundImage?: string
 }
 
 export interface GeneratedMapResult {
@@ -370,6 +388,31 @@ export function generateBattleMap(input: GenerateMapInput = {}): GeneratedMapRes
   const seed = (input.seed && input.seed.trim()) || "encounter"
   const theme: MapTheme = input.theme && input.theme in MAP_THEMES ? input.theme : DEFAULT_THEME_BY_KIND[kind]
   const gridScale = typeof input.gridScale === "number" && Number.isFinite(input.gridScale) && input.gridScale > 0 ? input.gridScale : 5
+  const backgroundImage = typeof input.backgroundImage === "string" && input.backgroundImage.trim() ? input.backgroundImage.trim() : undefined
+
+  if (backgroundImage) {
+    const preset = MAP_SIZE_DIMS[size]
+    const clampDim = (v: number | undefined, fallback: number) =>
+      typeof v === "number" && Number.isFinite(v) ? Math.max(6, Math.min(60, Math.round(v))) : fallback
+    const w = clampDim(input.widthCells, preset.w)
+    const h = clampDim(input.heightCells, preset.h)
+    const grid = makeGrid(w, h, 1)
+    const svg = renderGridOverlaySvg(w, h)
+    const config: BattleMapConfig = {
+      kind,
+      size,
+      seed,
+      complexity,
+      theme,
+      widthCells: w,
+      heightCells: h,
+      gridScale,
+      roomCount: 0,
+      backgroundImage,
+    }
+    return { config, grid, rooms: [], svg }
+  }
+
   const { w, h } = MAP_SIZE_DIMS[size]
 
   const rng = new Rng(`${kind}:${size}:${complexity}:${seed}`)
@@ -437,7 +480,7 @@ function canPlaceSpan(
   return true
 }
 
-function markOccupied(occupied: Set<string>, x: number, y: number, span: number): void {
+export function markOccupied(occupied: Set<string>, x: number, y: number, span: number): void {
   for (let dy = 0; dy < span; dy++) {
     for (let dx = 0; dx < span; dx++) {
       occupied.add(`${x + dx},${y + dy}`)
@@ -449,7 +492,7 @@ function markOccupied(occupied: Set<string>, x: number, y: number, span: number)
  * Find the nearest valid collision-free grid cell for a token of size `span` around `(anchorX, anchorY)`.
  * Falls back to allowing feature cells or any walkable cell if the immediate area is tight.
  */
-function findNearestPlacement(
+export function findNearestPlacement(
   grid: MapGrid,
   occupied: Set<string>,
   anchorX: number,

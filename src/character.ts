@@ -412,6 +412,48 @@ export interface CompanionBond {
   note?: string
 }
 
+export interface ChronicleChapter {
+  /** Unique append-only chapter id within this character's chronicle (e.g. "ch-1-the-strange-and-delightful-emporium"). */
+  id: string
+  /** Chapter title (e.g. "Shadows of the Emporium"). */
+  title: string
+  /** Campaign or adventure name where this chapter occurred. */
+  campaign?: string
+  /** Level progression during this chapter (e.g. "Lv 1 -> Lv 3" or "Lv 5"). */
+  levelRange?: string
+  /** Optional in-game Harptos date or date range. */
+  dates?: string
+  /** 1-2 paragraphs describing what the hero lived through and how it changed them. */
+  summary: string
+  /** Earned epithets, scars, vows, or lasting personal changes. */
+  titlesOrScars?: string[]
+  /** New allies, rivals, patrons, or debts carried forward. */
+  notablePeople?: string[]
+  /** Memorable relics, trophies, or signature items won in this chapter. */
+  signatureLoot?: string[]
+  /** Optional linked append-only milestone snapshot id frozen at the end of this chapter. */
+  snapshotId?: string
+  /** ISO timestamp when this chapter was recorded. */
+  recordedAt: string
+}
+
+export interface CharacterLineage {
+  /** Slug ID of the immutable Ready-to-Play roster blueprint this character was deployed from. */
+  originRosterId?: string
+  /** Original display name of the Ready-to-Play roster blueprint (useful when deployed under an alias). */
+  originRosterName?: string
+  /** Starting level when freshly created in the roster (any level 1-20, not limited to Level 1). */
+  originLevel?: number
+  /** Linked dnd_backstory_mcp draft ID (e.g. "lassie-vale-reboot"). */
+  backstoryDraftId?: string
+  /** ISO timestamp when this instance was deployed from the roster. */
+  deployedAt?: string
+  /** Ordered list of campaign names this evolved hero has participated in. */
+  campaignsPlayed?: string[]
+  /** Optional freeform tags inherited from the blueprint or added for organization. */
+  tags?: string[]
+}
+
 export interface CharacterPersona {
   /** How they talk -- cadence, vocabulary, verbal tics. */
   voice: string
@@ -610,6 +652,10 @@ export interface CharacterOptions {
   isPlayerCharacter?: boolean
   /** The concentration spell this character is holding, if any (cast_spell sets it; damage may end it). */
   concentration?: string
+  /** Provenance and career metadata connecting evolved characters back to immutable Ready-to-Play roster blueprints and backstory drafts. Purely descriptive; never read by combat mechanics. */
+  lineage?: CharacterLineage
+  /** Append-only living adventure chapters accumulated across campaigns (for both PCs and companions). Strictly player-safe lived history; never read by combat mechanics. */
+  chronicle?: ChronicleChapter[]
 }
 
 /** roll, not a CheckResult -- attack() applies its own hit logic on top of the raw d20 roll (see attack()'s comment). */
@@ -763,6 +809,8 @@ export class Character {
   alignment?: CharacterAlignment
   isPlayerCharacter: boolean
   concentration?: string
+  lineage?: CharacterLineage
+  chronicle?: ChronicleChapter[]
   /** The last takeDamage call's concentration save, as a readable line; not saved. */
   concentrationCheck?: string
   /** Set when soloRules.damageCapPercent capped the last takeDamage call (original pre-cap damage); not saved. */
@@ -842,6 +890,32 @@ export class Character {
         }
       : undefined
     this.isPlayerCharacter = params.isPlayerCharacter ?? false
+    this.lineage = params.lineage
+      ? {
+          ...(params.lineage.originRosterId ? { originRosterId: params.lineage.originRosterId } : {}),
+          ...(params.lineage.originRosterName ? { originRosterName: params.lineage.originRosterName } : {}),
+          ...(params.lineage.originLevel !== undefined ? { originLevel: Math.max(1, Math.min(20, Math.trunc(params.lineage.originLevel))) } : {}),
+          ...(params.lineage.backstoryDraftId ? { backstoryDraftId: params.lineage.backstoryDraftId } : {}),
+          ...(params.lineage.deployedAt ? { deployedAt: params.lineage.deployedAt } : {}),
+          ...(params.lineage.campaignsPlayed?.length ? { campaignsPlayed: [...params.lineage.campaignsPlayed] } : {}),
+          ...(params.lineage.tags?.length ? { tags: [...params.lineage.tags] } : {}),
+        }
+      : undefined
+    this.chronicle = params.chronicle?.length
+      ? params.chronicle.map(ch => ({
+          id: ch.id,
+          title: ch.title,
+          ...(ch.campaign ? { campaign: ch.campaign } : {}),
+          ...(ch.levelRange ? { levelRange: ch.levelRange } : {}),
+          ...(ch.dates ? { dates: ch.dates } : {}),
+          summary: ch.summary,
+          ...(ch.titlesOrScars?.length ? { titlesOrScars: [...ch.titlesOrScars] } : {}),
+          ...(ch.notablePeople?.length ? { notablePeople: [...ch.notablePeople] } : {}),
+          ...(ch.signatureLoot?.length ? { signatureLoot: [...ch.signatureLoot] } : {}),
+          ...(ch.snapshotId ? { snapshotId: ch.snapshotId } : {}),
+          recordedAt: ch.recordedAt,
+        }))
+      : undefined
     this.equipCounter = Math.max(0, ...(params.inventory?.map(i => i.equippedAt ?? 0) ?? [0]))
   }
 
@@ -2022,6 +2096,8 @@ export class Character {
       ...(this.alignment ? { alignment: this.alignment } : {}),
       isPlayerCharacter: this.isPlayerCharacter,
       concentration: this.concentration,
+      ...(this.lineage ? { lineage: this.lineage } : {}),
+      ...(this.chronicle?.length ? { chronicle: this.chronicle } : {}),
     }
   }
 }

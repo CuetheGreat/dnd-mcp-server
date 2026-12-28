@@ -49,10 +49,12 @@ export function partyView(campaign: Campaign) {
   return { roster: resolved.map(({ character }) => characterSummary(character)), skipped }
 }
 
-function scrubNpcForPlayer<T extends { name: string; disposition: string; motive?: string; nameKnown?: boolean; alias?: string }>(
+function scrubNpcForPlayer<
+  T extends { name: string; disposition: string; motive?: string; dmNotes?: string; statBlock?: string; nameKnown?: boolean; alias?: string; met?: boolean },
+>(
   npc: T,
-): Omit<T, "motive"> {
-  const { motive: _motive, ...rest } = npc
+): Omit<T, "motive" | "dmNotes" | "statBlock"> {
+  const { motive: _motive, dmNotes: _dmNotes, statBlock: _statBlock, ...rest } = npc
   const safeDisposition = /\(hidden\)/i.test(rest.disposition) ? "unknown" : rest.disposition
   const safeName = rest.nameKnown === false ? (rest.alias?.trim() || "Unnamed stranger") : rest.name
   return { ...rest, name: safeName, disposition: safeDisposition }
@@ -71,9 +73,9 @@ export function campaignView(
   const { roster, skipped } = partyView(campaign)
   const partySkipped = skipped.length > 0 ? { partySkipped: skipped } : {}
   if (detail === "brief") {
-    const brief = { ...campaignBrief(campaign, roster), ...partySkipped }
+    const brief = { ...campaignBrief(campaign, roster, 5, { excludeUnmet: !withSecrets }), ...partySkipped }
     if (withSecrets) return brief
-    const { unrevealedSecrets: _hidden, npcs, activeQuests, ...rest } = brief
+    const { unrevealedSecrets: _hidden, module: _module, npcs, activeQuests, ...rest } = brief
     return {
       ...rest,
       activeQuests: activeQuests.map(({ escalation: _escalation, ...q }) => q),
@@ -91,8 +93,8 @@ export function campaignView(
       ...partySkipped,
     }
   }
-  const { secrets: _hidden, npcs: rawNpcs, locations: rawLocations, quests: rawQuests, atlas: rawAtlas, ...restFull } = fullJSON
-  const scrubbedNpcs = rawNpcs?.map(scrubNpcForPlayer)
+  const { secrets: _hidden, module: _module, npcs: rawNpcs, locations: rawLocations, quests: rawQuests, atlas: rawAtlas, ...restFull } = fullJSON
+  const scrubbedNpcs = rawNpcs?.filter(n => n.met !== false).map(scrubNpcForPlayer)
   const scrubbedLocations = rawLocations?.map(({ notes: _notes, ...loc }) => loc)
   const scrubbedQuests = rawQuests?.map(({ escalationStages: _stages, escalationStage: _stage, villain: _villain, ...q }) => q)
   const scrubbedAtlas = rawAtlas

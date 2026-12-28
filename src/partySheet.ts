@@ -15,9 +15,16 @@ import path from "path"
 import { atomicWriteFileSync } from "./atomicWrite.js"
 import { worldClockView, type WorldClockView } from "./calendar.js"
 import { DEFAULT_CHAOS } from "./dice.js"
-import { dataDir } from "./paths.js"
+import { campaignsAssetsRoot, dataDir, toKebabSlug } from "./paths.js"
 import { getActiveName, exists as campaignExists, load as loadCampaign, slugify as slugifyCampaign } from "./campaignStore.js"
 import { slugify as slugifyCharacter } from "./characterStore.js"
+import {
+  buildRosterOverview,
+  rosterDir,
+  snapshotsDir,
+  type EvolvedCharacterSummary,
+  type RosterBlueprintSummary,
+} from "./rosterStore.js"
 import {
   abilityModifier,
   freeCastResource,
@@ -259,6 +266,10 @@ export interface PartySheetPayload {
   }
   party?: PartySheetCharacter[]
   armory?: PartyArmoryPayload
+  roster?: {
+    readyToPlay: RosterBlueprintSummary[]
+    evolved: EvolvedCharacterSummary[]
+  }
   skipped?: string[]
   message?: string
 }
@@ -273,35 +284,7 @@ export interface CharacterPortraitResult {
   notes?: string
 }
 
-/** Converts a campaign or character name into the workspace kebab-case slug ("The Fen's Bargain" -> "the-fens-bargain"). */
-export function toKebabSlug(name: string): string {
-  return name
-    .trim()
-    .replace(/['’]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-}
-
-/**
- * Directory containing per-campaign asset folders (`<campaign-slug>/portraits/` and `/maps/`).
- * Follows symlinks / Windows junctions on `dataDir` (e.g. `dnd-mcp/data` -> `C:\dnd\save-data`)
- * so `<real-parent>/campaigns` is found instead of a missing lexical sibling.
- */
-export function campaignsAssetsRoot(): string {
-  const override = process.env.DND_MCP_CAMPAIGNS_DIR?.trim()
-  if (override) return override
-  const lexical = path.resolve(dataDir, "../campaigns")
-  try {
-    const real = path.resolve(fs.realpathSync(dataDir), "../campaigns")
-    if (real !== lexical && (fs.existsSync(real) || !fs.existsSync(lexical))) {
-      return real
-    }
-  } catch {
-    // dataDir doesn't exist yet; fall back to lexical sibling
-  }
-  return lexical
-}
+export { campaignsAssetsRoot, toKebabSlug }
 
 function portraitsDirForCampaign(campaignName: string): string {
   return path.join(campaignsAssetsRoot(), toKebabSlug(campaignName), "portraits")
@@ -1190,14 +1173,38 @@ function buildACNote(character: Character, dexMod: number): string {
   return parts.join(" · ")
 }
 
+function hashJsonDir(h: crypto.Hash, label: string, dirPath: string, nested = false): void {
+  h.update(`|${label}:`)
+  if (!fs.existsSync(dirPath)) return
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    for (const ent of entries) {
+      const full = path.join(dirPath, ent.name)
+      if (ent.isFile() && ent.name.endsWith(".json")) {
+        h.update(ent.name).update(":").update(statToken(full)).update(";")
+      } else if (nested && ent.isDirectory()) {
+        h.update(ent.name).update("{")
+        hashJsonDir(h, ent.name, full, false)
+        h.update("}")
+      }
+    }
+  } catch {
+    h.update("err")
+  }
+}
+
 /**
- * Fast fingerprint of the active campaign + its party character files + portrait manifest & active image files.
+ * Fast fingerprint of the active campaign + its party character files + portrait manifest & active image files
+ * + Ready-to-Play roster & evolved snapshot folders.
  * Used by `ui_get_party_sheet({ sinceHash })` so live polling costs <1 ms when nothing changed.
  */
 export function computePartySheetHash(): string {
   const h = crypto.createHash("sha1")
   const activePointerFile = path.join(dataDir, "active-campaign.json")
   h.update("ptr:").update(statToken(activePointerFile))
+  hashJsonDir(h, "roster", rosterDir)
+  hashJsonDir(h, "allchars", path.join(dataDir, "characters"))
+  hashJsonDir(h, "snaps", snapshotsDir, true)
 
   const activeName = getActiveName()
   if (!activeName) {
@@ -1369,10 +1376,14 @@ export function buildPartySheetPayload(options: { sinceHash?: string } = {}): Pa
   if (options.sinceHash && options.sinceHash === hash) {
     return { hasCampaign: campaignExists(), unchanged: true, hash }
   }
+  const overview = buildRosterOverview({ scope: "all" })
+  const rosterPayload = { readyToPlay: overview.readyToPlay, evolved: overview.evolved }
+
   if (!campaignExists()) {
     return {
       hasCampaign: false,
       hash,
+      roster: rosterPayload,
       message: "No active campaign yet. Start one with start_campaign or switch_campaign.",
     }
   }
@@ -1444,6 +1455,7 @@ export function buildPartySheetPayload(options: { sinceHash?: string } = {}): Pa
     },
     party: resolved.map(({ character }) => buildPartyCharacter(character, campaign.name, manifest)),
     armory,
+    roster: rosterPayload,
     ...(skipped.length > 0 ? { skipped } : {}),
   }
 }

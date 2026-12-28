@@ -409,19 +409,24 @@ export function generateCompanion(
   campaign: Campaign | null,
   level?: number,
   rng: Rng = Math.random,
-  { fromNpc }: { fromNpc?: string } = {},
+  { fromNpc, saveToRoster, takenNames }: { fromNpc?: string; saveToRoster?: boolean; takenNames?: string[] } = {},
 ): { character: Character; formerOccupation?: string } {
   if (level !== undefined && (!Number.isInteger(level) || level < 1 || level > 20)) {
     throw new Error(`level must be a whole number from 1 to 20, got ${level}.`)
   }
+  if (saveToRoster && fromNpc) {
+    throw new Error("fromNpc turns an existing campaign NPC into a live party companion and cannot be combined with saveToRoster: true.")
+  }
   const source = fromNpc ? companionSourceNpc(campaign, fromNpc) : undefined
-  const taken = campaign?.namesInPlay() ?? []
+  const takenSet = new Set((takenNames ?? []).map(n => n.trim().toLowerCase()))
+  const taken = [...(saveToRoster ? [] : (campaign?.namesInPlay() ?? [])), ...(takenNames ?? [])]
+  const isNameTaken = (n: string) => (saveToRoster ? takenSet.has(n.trim().toLowerCase()) : exists(n))
   let npc = rollNPC(rng, {}, taken)
   if (source) npc = { ...npc, name: source.name }
-  else for (let tries = 0; exists(npc.name) && tries < 20; tries++) npc = rollNPC(rng, {}, taken)
-  if (exists(npc.name)) throw new Error(source ? `"${source.name}" is already saved as a character.` : "Could not roll an unused companion name; try again.")
+  else for (let tries = 0; isNameTaken(npc.name) && tries < 20; tries++) npc = rollNPC(rng, {}, taken)
+  if (isNameTaken(npc.name)) throw new Error(source ? `"${source.name}" is already saved as a character.` : "Could not roll an unused companion name; try again.")
 
-  const party = campaign ? resolvePartyCharacters(campaign.partyMembers).resolved.map(m => m.character) : []
+  const party = !saveToRoster && campaign ? resolvePartyCharacters(campaign.partyMembers).resolved.map(m => m.character) : []
   const partyClasses = party.flatMap(c => c.characterClass ?? [])
   const statClass = source?.statBlock ? STAT_BLOCK_CLASSES[source.statBlock] : undefined
   const options = rollBuildOptions(npc.name, {
@@ -440,11 +445,14 @@ export function generateCompanion(
     motivation: source?.motive ?? `${npc.wants} (${npc.drive})`,
   })
   const partyLevel = Math.max(1, ...party.map(c => c.level ?? 1))
-  rollLevelUps(character, level ?? partyLevel, rng, { maxHp: Boolean(campaign?.soloRules?.maxHpPerLevel) })
+  rollLevelUps(character, level ?? partyLevel, rng, { maxHp: !saveToRoster && Boolean(campaign?.soloRules?.maxHpPerLevel) })
   syncSpellSlots(character)
   for (const spell of rollSpells(character, rng)) addSheetSpell(character, { spell, source: "class" })
   const masteries = rollWeaponMasteries(character, rng)
   if (masteries.length) setWeaponMasteries(character, masteries)
+  if (saveToRoster) {
+    return { character, formerOccupation: npc.occupation }
+  }
   save(character)
 
   if (campaign) {

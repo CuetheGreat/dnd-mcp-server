@@ -17,6 +17,8 @@ describe("views", () => {
       description: "Cloaked figure",
       disposition: "hostile (hidden)",
       motive: "Steal the crown",
+      dmNotes: "DC 18 Insight reveals his true agenda",
+      statBlock: "vampire",
       nameKnown: false,
       alias: "Hooded Stranger",
     })
@@ -79,6 +81,8 @@ describe("views", () => {
     assert.equal(safeFull.npcs[0].name, "Hooded Stranger")
     assert.equal(safeFull.npcs[0].disposition, "unknown")
     assert.equal("motive" in safeFull.npcs[0], false)
+    assert.equal("dmNotes" in safeFull.npcs[0], false)
+    assert.equal("statBlock" in safeFull.npcs[0], false)
     assert.equal("notes" in safeFull.locations[0], false)
     assert.equal("villain" in safeFull.quests[0], false)
     assert.equal("escalationStages" in safeFull.quests[0], false)

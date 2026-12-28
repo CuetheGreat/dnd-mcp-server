@@ -13,7 +13,7 @@ describe("toolAnnotations", () => {
   });
 
   test("deletes and removals are destructive", () => {
-    for (const name of ["delete_character", "delete_campaign", "party_member", "remove_homebrew", "trim_log", "discard_encounter", "character_item", "character_trait", "character_spell", "character_proficiency", "sell_item", "homebrew_add"]) {
+    for (const name of ["delete_character", "delete_campaign", "party_member", "remove_homebrew", "trim_log", "discard_encounter", "character_item", "character_trait", "character_spell", "character_proficiency", "character_roster", "character_snapshot", "character_chronicle", "sell_item", "homebrew_add"]) {
       assert.equal(toolAnnotations(name).destructiveHint, true, name);
     }
     assert.equal(toolAnnotations("remove_condition").destructiveHint, false);

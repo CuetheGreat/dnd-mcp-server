@@ -15,7 +15,7 @@ const READ_ONLY = [
 const DESTRUCTIVE = [
   /(^|_)(delete|remove)_(?!condition$)/,
   /^(homebrew_add|trim_log|discard_encounter|sell_item|party_member)$/,
-  /^character_(item|trait|spell|proficiency)$/,
+  /^character_(item|trait|spell|proficiency|roster|snapshot|chronicle)$/,
 ]
 // upsert_* writes the same record however often it's repeated (remove: true included), and isn't marked
 // destructive, so the campaign-memory calls the DM makes every scene don't each raise a warning.

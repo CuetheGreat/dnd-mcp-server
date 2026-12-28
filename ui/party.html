@@ -662,6 +662,28 @@
     border: 1px solid var(--border); color: var(--muted-foreground);
   }
   .tip-body { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--card-border); color: var(--foreground); font-size: 11.5px; line-height: 1.5; white-space: pre-line; }
+
+  /* Ready-to-Play & Evolved Character Roster view */
+  .roster-section-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .roster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 11px; }
+  .roster-card {
+    padding: 11px 13px; border-radius: 6px;
+    background: color-mix(in srgb, var(--background) 55%, var(--card));
+    border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .roster-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .roster-card-name { font-size: 15px; font-weight: 700; color: var(--foreground); line-height: 1.2; }
+  .roster-card-sub { font-size: 12px; color: var(--muted-foreground); }
+  .roster-card-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .roster-card-notes { font-size: 11.5px; color: var(--muted-foreground); line-height: 1.45; }
+  .hero-lineage { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11.5px; color: var(--muted-foreground); }
+  .chronicle-list { display: flex; flex-direction: column; gap: 11px; }
+  .chronicle-card { padding: 12px 14px; border-radius: 6px; display: flex; flex-direction: column; gap: 7px; }
+  .chronicle-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .chronicle-title { font-size: 15px; font-weight: 700; color: var(--foreground); }
+  .chronicle-summary { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--foreground); white-space: pre-line; }
+  .chronicle-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 </style>
 </head>
 <body>
@@ -1715,6 +1737,112 @@
     `
   }
 
+  function renderRosterView(roster) {
+    const ready = (roster && Array.isArray(roster.readyToPlay)) ? roster.readyToPlay : []
+    const evolved = (roster && Array.isArray(roster.evolved)) ? roster.evolved : []
+
+    const renderReadyCard = bp => {
+      const sub = [
+        `Lv ${bp.startingLevel}`,
+        bp.race,
+        bp.characterClass ? (bp.subclass ? `${bp.characterClass} (${bp.subclass})` : bp.characterClass) : null,
+        bp.background,
+      ].filter(Boolean).join(" · ")
+      return `
+        <article class="roster-card">
+          <div class="roster-card-head">
+            <div>
+              <div class="font-dnd roster-card-name">${esc(bp.name)}</div>
+              <div class="roster-card-sub">${esc(sub)}</div>
+            </div>
+            <span class="badge pill primary">Lv ${bp.startingLevel} Blueprint</span>
+          </div>
+          <div class="roster-card-meta font-mono">
+            <span class="mini-chip">HP <strong>${bp.maxHP}</strong></span>
+            <span class="mini-chip">AC <strong>${bp.ac}</strong></span>
+            <span class="mini-chip">${bp.isPlayerCharacter ? "PC" : "Companion"}</span>
+            ${bp.alignment ? `<span class="mini-chip">${esc(bp.alignment)}</span>` : ""}
+            ${bp.deployedCount > 0 ? `<span class="badge pill good" style="font-size:10.5px;">Deployed ×${bp.deployedCount}</span>` : `<span class="badge pill" style="font-size:10.5px;">Untouched</span>`}
+          </div>
+          ${bp.notes ? `<div class="roster-card-notes">${esc(bp.notes)}</div>` : ""}
+          ${(bp.backstoryDraftId || (bp.tags && bp.tags.length)) ? `
+            <div class="roster-card-meta">
+              ${bp.backstoryDraftId ? `<span class="tip-pill">Backstory: ${esc(bp.backstoryDraftId)}</span>` : ""}
+              ${(bp.tags || []).map(t => `<span class="tip-pill">#${esc(t)}</span>`).join("")}
+            </div>
+          ` : ""}
+        </article>
+      `
+    }
+
+    const renderEvolvedCard = ch => {
+      const sub = [
+        `Lv ${ch.level}`,
+        ch.race,
+        ch.characterClass ? (ch.subclass ? `${ch.characterClass} (${ch.subclass})` : ch.characterClass) : null,
+        ch.background,
+      ].filter(Boolean).join(" · ")
+      const deltaLabel = ch.levelDelta > 0
+        ? `Started Lv ${ch.startingLevel} (+${ch.levelDelta})`
+        : (ch.originRosterId ? `Started Lv ${ch.startingLevel}` : null)
+      return `
+        <article class="roster-card">
+          <div class="roster-card-head">
+            <div>
+              <div class="font-dnd roster-card-name">${esc(ch.name)}</div>
+              <div class="roster-card-sub">${esc(sub)}</div>
+            </div>
+            <span class="badge pill ${ch.isDead ? "" : "good"}">Lv ${ch.level}${ch.xp ? ` · ${ch.xp} XP` : ""}</span>
+          </div>
+          <div class="roster-card-meta font-mono">
+            <span class="mini-chip">HP <strong>${ch.hp}/${ch.maxHP}</strong></span>
+            <span class="mini-chip">AC <strong>${ch.ac}</strong></span>
+            <span class="mini-chip">${ch.isPlayerCharacter ? "PC" : "Companion"}</span>
+            ${ch.alignment ? `<span class="mini-chip">${esc(ch.alignment)}</span>` : ""}
+            ${deltaLabel ? `<span class="badge pill" style="font-size:10.5px;">${esc(deltaLabel)}</span>` : ""}
+            ${ch.snapshotCount > 0 ? `<span class="badge pill" style="font-size:10.5px;">${ch.snapshotCount} snapshot${ch.snapshotCount === 1 ? "" : "s"}</span>` : ""}
+            ${ch.chronicleCount > 0 ? `<span class="badge pill primary" style="font-size:10.5px;">${ch.chronicleCount} chapter${ch.chronicleCount === 1 ? "" : "s"}</span>` : ""}
+          </div>
+          ${ch.latestChapter ? `<div class="roster-card-notes">Latest Chapter: <strong style="color:var(--foreground);">${esc(ch.latestChapter.title)}</strong>${ch.latestChapter.levelRange ? ` (${esc(ch.latestChapter.levelRange)})` : ""}</div>` : ""}
+          ${(ch.originRosterName || (ch.campaignsPlayed && ch.campaignsPlayed.length)) ? `
+            <div class="roster-card-meta">
+              ${ch.originRosterName ? `<span class="tip-pill">Origin: ${esc(ch.originRosterName)}</span>` : ""}
+              ${(ch.campaignsPlayed || []).map(c => `<span class="tip-pill">${esc(c)}</span>`).join("")}
+            </div>
+          ` : ""}
+        </article>
+      `
+    }
+
+    return `
+      <section class="dnd-panel">
+        <div class="roster-section-head">
+          <div>
+            <div class="eyebrow">Immutable Blueprints (Any Starting Level)</div>
+            <h2 class="font-dnd" style="font-size:18px;margin:2px 0 0;">Ready-to-Play Roster (${ready.length})</h2>
+          </div>
+          <span class="badge pill">Protected from play mutations</span>
+        </div>
+        ${ready.length
+          ? `<div class="roster-grid">${ready.map(renderReadyCard).join("")}</div>`
+          : `<div class="roster-card-notes">No Ready-to-Play blueprints saved yet. Create a character with <code>saveToRoster: true</code> or promote one with <code>character_roster</code> (<code>action: "save"</code>).</div>`}
+      </section>
+
+      <section class="dnd-panel">
+        <div class="roster-section-head">
+          <div>
+            <div class="eyebrow">Live &amp; Veteran Adventurers</div>
+            <h2 class="font-dnd" style="font-size:18px;margin:2px 0 0;">Evolved Characters (${evolved.length})</h2>
+          </div>
+          <span class="badge pill">Tracks levels, loot, campaigns &amp; snapshots</span>
+        </div>
+        ${evolved.length
+          ? `<div class="roster-grid">${evolved.map(renderEvolvedCard).join("")}</div>`
+          : `<div class="roster-card-notes">No evolved characters in play yet. Deploy a blueprint with <code>character_roster</code> (<code>action: "deploy"</code>).</div>`}
+      </section>
+    `
+  }
+
   function renderTabs(camp, party) {
     if (!party.length) return ""
     return `
@@ -2060,6 +2188,17 @@
                   }).join("")}
                 </div>
                 <div class="hero-sub">${esc(subtitle)}</div>
+                ${s.lineage && (s.lineage.originRosterName || (s.lineage.campaignsPlayed && s.lineage.campaignsPlayed.length)) ? (() => {
+                  const startLv = s.lineage.originLevel ?? (s.level ?? 1)
+                  const curLv = s.level ?? 1
+                  const delta = curLv - startLv
+                  return `
+                    <div class="hero-lineage">
+                      ${s.lineage.originRosterName ? `<span class="tip-pill">Origin Blueprint: ${esc(s.lineage.originRosterName)} (Started Lv ${startLv}${delta > 0 ? ` · +${delta}` : ""})</span>` : ""}
+                      ${(s.lineage.campaignsPlayed || []).map(c => `<span class="tip-pill">${esc(c)}</span>`).join("")}
+                    </div>
+                  `
+                })() : ""}
               </div>
               <div class="purse-xp font-mono">
                 <div class="dnd-inset purse-box">
@@ -2285,6 +2424,41 @@
           </div>
         </section>
       </div>
+
+      ${Array.isArray(s.chronicle) && s.chronicle.length ? `
+        <section class="dnd-panel">
+          <div class="sec-head">
+            <div>
+              <div class="eyebrow">Living Life Story · Post-Origin Deeds</div>
+              <h3 class="font-dnd sec-title">Adventure Chronicle (${s.chronicle.length})</h3>
+            </div>
+            ${s.lineage && s.lineage.backstoryDraftId ? `<span class="tip-pill">Origin Backstory: ${esc(s.lineage.backstoryDraftId)}</span>` : ""}
+          </div>
+          <div class="chronicle-list">
+            ${s.chronicle.map((ch, idx) => `
+              <article class="dnd-inset chronicle-card">
+                <div class="chronicle-head">
+                  <div class="font-dnd chronicle-title">Chapter ${idx + 1}: ${esc(ch.title)}</div>
+                  <div class="chronicle-tags font-mono">
+                    ${ch.campaign ? `<span class="tip-pill">${esc(ch.campaign)}</span>` : ""}
+                    ${ch.levelRange ? `<span class="badge pill" style="font-size:10.5px;">${esc(ch.levelRange)}</span>` : ""}
+                    ${ch.dates ? `<span class="tip-pill">${esc(ch.dates)}</span>` : ""}
+                    ${ch.snapshotId ? `<span class="tip-pill">Snapshot: ${esc(ch.snapshotId)}</span>` : ""}
+                  </div>
+                </div>
+                <p class="chronicle-summary">${esc(ch.summary)}</p>
+                ${((ch.titlesOrScars && ch.titlesOrScars.length) || (ch.notablePeople && ch.notablePeople.length) || (ch.signatureLoot && ch.signatureLoot.length)) ? `
+                  <div class="chronicle-tags">
+                    ${(ch.titlesOrScars || []).map(x => `<span class="badge pill" style="font-size:10.5px;">✦ ${esc(x)}</span>`).join("")}
+                    ${(ch.notablePeople || []).map(x => `<span class="tip-pill">👤 ${esc(x)}</span>`).join("")}
+                    ${(ch.signatureLoot || []).map(x => `<span class="tip-pill">⚔ ${esc(x)}</span>`).join("")}
+                  </div>
+                ` : ""}
+              </article>
+            `).join("")}
+          </div>
+        </section>
+      ` : ""}
     `
   }
 
@@ -2419,6 +2593,7 @@
     }
 
     if (!payload.hasCampaign) {
+      const roster = payload.roster || { readyToPlay: [], evolved: [] }
       root.innerHTML = `
         <div class="page">
           <div class="dnd-panel empty">
@@ -2426,6 +2601,7 @@
             <div>${esc(payload.message || "Start or switch to a campaign to open the live Party Grimoire.")}</div>
             <div style="margin-top:12px;"><button type="button" class="btn-ctrl" data-refresh="1">↻ Check Again</button></div>
           </div>
+          ${(roster.readyToPlay.length || roster.evolved.length) ? `<main style="display:flex;flex-direction:column;gap:18px;margin-top:16px;">${renderRosterView(roster)}</main>` : ""}
         </div>
       `
       return
@@ -2441,6 +2617,8 @@
 
     const armory = armoryData()
     const proposalCount = (armory.proposals || []).length
+    const roster = payload.roster || { readyToPlay: [], evolved: [] }
+    const rosterCount = (roster.readyToPlay || []).length + (roster.evolved || []).length
 
     root.innerHTML = `
       <div class="page">
@@ -2470,25 +2648,30 @@
 
           ${renderTabs(camp, party)}
 
-          ${party.length ? `
+          ${(party.length || rosterCount > 0) ? `
             <div class="armory-bar">
               <div class="armory-bar-group">
-                <button type="button" class="btn-ctrl ${viewMode === "hero" ? "is-active" : ""}" data-view-mode="hero">Hero Sheet</button>
-                <button type="button" class="btn-ctrl ${viewMode === "armory" ? "is-active" : ""}" data-view-mode="armory">🎒 Party Pack (${armory.items.length})</button>
+                ${party.length ? `<button type="button" class="btn-ctrl ${viewMode === "hero" ? "is-active" : ""}" data-view-mode="hero">Hero Sheet</button>` : ""}
+                ${party.length ? `<button type="button" class="btn-ctrl ${viewMode === "armory" ? "is-active" : ""}" data-view-mode="armory">🎒 Party Pack (${armory.items.length})</button>` : ""}
+                <button type="button" class="btn-ctrl ${viewMode === "roster" ? "is-active" : ""}" data-view-mode="roster">📜 Roster (${(roster.readyToPlay || []).length} Ready · ${(roster.evolved || []).length} Evolved)</button>
               </div>
-              <button type="button" class="btn-ctrl ${proposalCount > 0 ? "accent" : ""}" data-open-optimize="1" ${proposalCount === 0 ? "disabled" : ""}>
-                ✦ Optimize Gear${proposalCount > 0 ? ` (${proposalCount})` : ""}
-              </button>
+              ${party.length ? `
+                <button type="button" class="btn-ctrl ${proposalCount > 0 ? "accent" : ""}" data-open-optimize="1" ${proposalCount === 0 ? "disabled" : ""}>
+                  ✦ Optimize Gear${proposalCount > 0 ? ` (${proposalCount})` : ""}
+                </button>
+              ` : ""}
             </div>
           ` : ""}
         </header>
 
         <main style="display:flex;flex-direction:column;gap:18px;">
-          ${viewMode === "armory" && party.length
-            ? renderPartyArmoryView(camp, party)
-            : active
-              ? renderSheet(camp, active)
-              : `<div class="dnd-panel empty">No party members yet. Add characters with <code>party_member</code>.</div>`}
+          ${viewMode === "roster"
+            ? renderRosterView(roster)
+            : viewMode === "armory" && party.length
+              ? renderPartyArmoryView(camp, party)
+              : active
+                ? renderSheet(camp, active)
+                : `<div class="dnd-panel empty">No party members yet. Add characters with <code>party_member</code> or deploy one from the Ready-to-Play Roster.</div>`}
         </main>
       </div>
       ${renderLightbox()}

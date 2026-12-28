@@ -308,5 +308,107 @@ describe("server smoke", () => {
     const aoeJson = JSON.parse(aoeText.slice(aoeText.indexOf("\n") + 1))
     assert.equal("affected" in aoeJson, false)
     await call("discard_encounter")
+
+    // search_web canon enrichment hooks on travel_to, set_time (festival), run_downtime (faction), and srd_lookup (full monster + miss)
+    await call("upsert_map_pin", { name: "Luskan", x: 80, y: 20 })
+    const luskanTravel = await call("travel_to", { destination: "Luskan" })
+    const luskanJson = JSON.parse(luskanTravel.slice(luskanTravel.indexOf("\n") + 1))
+    assert.equal(luskanJson.canonLookup?.domain, "forgottenrealms.fandom.com")
+
+    const festTime = await call("set_time", { year: 1492, festival: "Highharvestide", hour: 9 })
+    const festJson = JSON.parse(festTime.slice(festTime.indexOf("\n") + 1))
+    assert.equal(festJson.festivalCanonLookup?.domain, "forgottenrealms.fandom.com")
+
+    const facRes = await call("run_downtime", { action: "adjust_renown", faction: "Zhentarim", renownDelta: 2 })
+    const facJson = JSON.parse(facRes.slice(facRes.indexOf("\n") + 1))
+    assert.equal(facJson.factionCanonLookup?.domain, "forgottenrealms.fandom.com")
+
+    const monFull = JSON.parse(await call("srd_lookup", { category: "monster", name: "Goblin", detail: "full" }))
+    assert.equal(monFull.ecologyLookup?.domain, "forgottenrealms.fandom.com")
+
+    const srdMiss = await client.callTool({ name: "srd_lookup", arguments: { category: "species", name: "Aasimar" } })
+    assert.ok(srdMiss.isError)
+    assert.match(((srdMiss.content as Array<{ text?: string }>)[0]?.text ?? ""), /search_web/i)
+
+    // Immutable Ready-to-Play Roster (supporting starting levels > 1) + Evolved deployment + Snapshots
+    const rosterCreate = JSON.parse(await call("create_character_from_srd", {
+      name: "Kaelen Frost",
+      species: "Human",
+      class: "Fighter",
+      background: "Soldier",
+      abilityScores: { str: 15, dex: 13, con: 14, int: 10, wis: 12, cha: 8 },
+      abilityScoreIncrease: { str: 2, con: 1 },
+      skillProficiencies: ["Athletics", "Perception"],
+      backgroundToolChoice: "Dice Set",
+      classEquipmentChoice: "A",
+      backgroundEquipmentChoice: "A",
+      isPlayerCharacter: true,
+      level: 3,
+      subclass: "Champion",
+      alignmentPreset: "Lawful Good",
+      saveToRoster: true,
+      backstoryDraftId: "kaelen-frost",
+      rosterTags: ["fighter", "level-3"],
+    }))
+    assert.equal(rosterCreate.savedToRoster, true)
+    assert.equal(rosterCreate.startingLevel, 3)
+
+    // Rolled companion saved directly to Ready-to-Play Roster at Level 4 does NOT join active party
+    const partyBeforeComp = JSON.parse(await call("get_campaign")).partyRoster.length
+    const rolledCompText = await call("generate_companion", { level: 4, saveToRoster: true })
+    const rolledComp = JSON.parse(rolledCompText.slice(rolledCompText.indexOf("\n") + 1))
+    assert.equal(rolledComp.savedToRoster, true)
+    assert.equal(rolledComp.blueprint.startingLevel, 4)
+    assert.equal(JSON.parse(await call("get_campaign")).partyRoster.length, partyBeforeComp)
+
+    // Deploy Kaelen Frost into play, mutate gold + XP, verify blueprint stays untouched
+    const depText = await call("character_roster", { action: "deploy", name: "Kaelen Frost", addToParty: true })
+    const depJson = JSON.parse(depText.slice(depText.indexOf("\n") + 1))
+    assert.equal(depJson.deployed.level, 3)
+    assert.equal(depJson.deployed.startingLevel, 3)
+    await call("character_adjust_gold", { name: "Kaelen Frost", amount: 500, reason: "Adventure reward" })
+    const bpAfter = JSON.parse(await call("character_roster", { action: "get", name: "Kaelen Frost" }))
+    assert.equal(bpAfter.blueprint.startingLevel, 3)
+    assert.notEqual(bpAfter.sheet.gold, JSON.parse(await call("get_character", { name: "Kaelen Frost" })).gold)
+
+    // Save milestone snapshot + linked Adventure Chronicle chapter in one call, update, list, and export Living Biography
+    const snapText = await call("character_snapshot", {
+      action: "save",
+      name: "Kaelen Frost",
+      label: "Post Smoke",
+      chronicleTitle: "Trial of the Smoke Bridge",
+      chronicleSummary: "Kaelen held the northern crossing and earned the gratitude of the local watch.",
+      titlesOrScars: ["Bridge-Warden"],
+      notablePeople: ["Captain Rhea (grateful ally)"],
+      signatureLoot: ["Silver Watch Signet"],
+    })
+    const snapJson = JSON.parse(snapText.slice(snapText.indexOf("\n") + 1))
+    assert.equal(snapJson.snapshot.level, 3)
+    assert.equal(snapJson.chapter.snapshotId, snapJson.snapshot.id)
+
+    const chList = JSON.parse(await call("character_chronicle", { action: "list", name: "Kaelen Frost" }))
+    assert.equal(chList.chapterCount, 1)
+
+    const chAddText = await call("character_chronicle", {
+      action: "add",
+      name: "Kaelen Frost",
+      title: "Return to Luskan",
+      summary: "Negotiated safe passage along the Open Shore without shedding blood.",
+    })
+    const chAddJson = JSON.parse(chAddText.slice(chAddText.indexOf("\n") + 1))
+    assert.equal(chAddJson.chapterCount, 2)
+
+    const bio = JSON.parse(await call("character_chronicle", { action: "export", name: "Kaelen Frost" }))
+    assert.equal(bio.chapterCount, 2)
+    assert.match(bio.markdown, /Trial of the Smoke Bridge/)
+    assert.match(bio.markdown, /Return to Luskan/)
+
+    const allScope = JSON.parse(await call("list_characters", { scope: "all" }))
+    assert.ok(allScope.readyToPlay.some((r: { name: string; startingLevel: number }) => r.name === "Kaelen Frost" && r.startingLevel === 3))
+    assert.ok(allScope.evolved.some((e: { name: string; snapshotCount: number; chronicleCount: number }) => e.name === "Kaelen Frost" && e.snapshotCount === 1 && e.chronicleCount === 2))
+
+    const rosterRes = JSON.parse(((await client.readResource({ uri: "dnd://roster" })).contents[0] as { text: string }).text)
+    assert.ok(rosterRes.readyToPlay.length >= 2)
+    assert.ok(rosterRes.evolved.some((e: { name: string }) => e.name === "Kaelen Frost"))
   })
 })
