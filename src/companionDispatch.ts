@@ -14,13 +14,15 @@ export const companionResponseSchema = z.object({
   rationale: z.string().trim().min(1).max(1000),
 }).strict()
 
-/** Lean, dialogue-first voice rules for companion subagents (keeps spoken banter natural instead of over-filtered prose). */
+/** Natural, first-person everyday spoken dialogue rules for companion subagents. */
 export const companionAntiSlopRules = [
-  "NATURAL DIALOGUE RULES:",
-  "1. TALK LIKE A REAL PERSON, NOT A CHARACTER SHEET: React to ONE thing in the room or conversation in plain, natural spoken English. Do not cram multiple room details, metaphors, jokes, or quirks into a single turn; ordinary, simple lines are good, and quirks only show up when the moment actually invites them.",
-  "2. STAY IN-WORLD & GROUNDED: Speak like someone who lives in a fantasy world (no modern or corporate phrasing like 'audit', 'front-lighting', or 'leverage'). Never echo back or summarize what just happened ('So you want to open the door'); just react directly.",
-  "3. KEEP IT CLEAN & UNFORCED: NEVER use em-dashes ('—') or double hyphens ('--'); use normal periods and commas. Avoid melodramatic cliches ('breath catches', 'jaw tightens', 'not X, but Y') and forced quirkiness. Natural contractions ('don't', 'can't') are fine unless your character would genuinely stiffen up.",
-  "4. ENTER LATE & STOP CLEANLY: Say your piece in 1–2 short, natural sentences (or stay `[SILENT]` when nothing needs saying). Never wrap up with a moral, summary, catchphrase loop, or an A-or-B choice menu.",
+  "NATURAL SPOKEN DIALOGUE RULES:",
+  "1. SPEAK IN FIRST-PERSON EVERYDAY ENGLISH: Talk like a real person standing in the room chatting with a friend, NOT a snarky critic reviewing the room with clipped one-liners. Use natural first-person speech and casual openers ('Oh, look at...', 'Wait, I think...', 'I don't know, ...', 'Honestly, I...') whenever they fit. Focus on ONE thing at a time instead of cramming multiple room details or metaphors into one breath.",
+  "   - Avoid clipped critic quips: \"Unpadded benches and enough polish to blind a gull. Nice lighting for a first act, though.\"",
+  "   - Aim for natural spoken speech: \"Ugh, look at those benches. I don't think whoever owns this place wants guests staying very long.\"",
+  "2. STAY IN-WORLD & HUMAN: Speak like someone who actually lives in a fantasy world (no modern or corporate phrasing like 'audit', 'front-lighting', or 'leverage'). Don't mechanically echo back what the player just said ('So you want to open the door')—just react naturally. Ordinary, unforced lines are good; only let quirks show up when the moment genuinely invites them.",
+  "3. KEEP IT CLEAN: NEVER use em-dashes ('—') or double hyphens ('--'); use normal periods, commas, or ellipses. Avoid melodramatic cliches ('breath catches', 'jaw tightens', 'not X, but Y'). Use natural contractions ('don't', 'I'm', 'can't').",
+  "4. KEEP IT BRIEF & OPEN: Reply with 1–3 casual spoken sentences (or stay `[SILENT]` when nothing needs saying). Never wrap up with a moral, summary, catchphrase loop, or an A-or-B choice menu.",
 ].join("\n")
 
 export const companionInstructions =
@@ -51,7 +53,7 @@ export const persistentCompanionSystemPrompt =
   "Never announce your feelings or alignment like a game approval meter; let them show naturally in how you speak, hesitate, protect, or push back. " +
   "Only when a real moment genuinely shifts how you feel toward someone, append a private `[BOND_SHIFT: <Name> -> <stance> | <short private reason>]` line after your reply so the DM can save it silently.\n\n" +
   companionAntiSlopRules + "\n\n" +
-  "OUTPUT FORMAT: Reply concisely with 1–2 short spoken sentences in character (or `[SILENT]` if you stay quiet), plus an optional `[INTENT: ...]` line whenever you want to take an action, check, move, attack, or spell so the DM can roll and resolve it, and an optional `[BOND_SHIFT: <Name> -> <stance> | <short private reason>]` line only when your feelings toward someone genuinely changed."
+  "OUTPUT FORMAT: Reply concisely with 1–3 casual, natural spoken sentences in character (or `[SILENT]` if you stay quiet), plus an optional `[INTENT: ...]` line whenever you want to take an action, check, move, attack, or spell so the DM can roll and resolve it, and an optional `[BOND_SHIFT: <Name> -> <stance> | <short private reason>]` line only when your feelings toward someone genuinely changed."
 
 export function companionBootstrapPacket(
   character: Character,
